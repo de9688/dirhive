@@ -149,6 +149,7 @@ server {
     proxy_buffering off;             # stream downloads without temporary files
     proxy_read_timeout 1h;
     proxy_send_timeout 1h;
+    proxy_cache off;                 # see below
 
     location / {
         proxy_pass http://127.0.0.1:8000;
@@ -158,6 +159,11 @@ server {
     }
 }
 ```
+
+Keep nginx's proxy cache off for DirHive even if another configuration turns it on for the
+whole server (some hosting panels, such as BT/aaPanel, put `proxy_cache` in the `http`
+block). While it is on, nginx drops the `Range` header, so interrupted downloads start
+again from the beginning, and its cache key does not tell signed-in users apart.
 
 ### Caddy
 
