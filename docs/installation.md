@@ -133,9 +133,11 @@ client sent before it is ignored. This assumes one proxy in front of DirHive. Wi
 setting, every client counts as the proxy, and DirHive logs a warning.
 
 **Share links** are opened by people without an account, at `/s/…` (the page) and
-`/api/s/…` (its data), and the page needs `/assets/…`. If the proxy puts DirHive behind
-its own sign-in or an IP allow-list, let those three paths through, or share links work
-only for people who can already reach DirHive. Answers on those paths carry
+`/api/s/…` (its data), and the page needs `/assets/…` and `/favicon.svg`. If the proxy
+puts DirHive behind its own sign-in or an IP allow-list, let those paths through, or share
+links work only for people who can already reach DirHive. Match them strictly (a share
+token is 22 characters of `A–Z a–z 0–9 _ -`) and refuse requests whose path holds `..`
+or encoded slashes, so nothing else can be reached through them. Answers on those paths carry
 `X-Robots-Tag: noindex`, so search engines do not list shared files.
 
 Uploads larger than 8 MB from the web interface are sent in 8 MB parts, so a 16 MB body
