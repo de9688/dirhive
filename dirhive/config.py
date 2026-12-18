@@ -84,6 +84,7 @@ class Settings:
     public_url: str = ""  # how people reach DirHive, e.g. https://files.example.com, for links in messages
     telegram_api: str = "https://api.telegram.org"  # or a local Bot API server, or a relay
     webhook_private_addresses: bool = False  # let webhooks reach private, loopback and link-local addresses
+    webdav: bool = True  # serve WebDAV at /dav/ (signed in with WebDAV passwords, never the account password)
     plugins: tuple[str, ...] = ()  # enabled plugins; "*" enables every installed one
     plugin_env: Mapping[str, str] = field(default_factory=dict)  # DIRHIVE_PLUGIN_* variables
     web_dir: Path | None = None  # built web interface; default: the copy inside the package
@@ -115,6 +116,7 @@ class Settings:
             "trust_proxy_headers": "DIRHIVE_TRUST_PROXY_HEADERS",
             "thumbnails": "DIRHIVE_THUMBNAILS",
             "webhook_private_addresses": "DIRHIVE_WEBHOOK_PRIVATE_ADDRESSES",
+            "webdav": "DIRHIVE_WEBDAV",
         }
         for attr, name in bools.items():
             if env.get(name):

@@ -40,6 +40,22 @@ upgrades the database).
   them, `DIRHIVE_TELEGRAM_API` points to another Bot API server, and webhooks reach
   private addresses only with `DIRHIVE_WEBHOOK_PRIVATE_ADDRESSES`.
 - Database revision 0008: notification channels and the messages to send.
+- WebDAV at `/dav/` (RFC 4918, classes 1 and 2), to use DirHive as a network drive in
+  Windows, macOS, Linux, phone apps and rclone. The top level lists the user's locations.
+  Clients sign in with WebDAV passwords (API tokens with the new scope `dav`, or
+  `dav_read` for reading only), made on the account page, which the REST API refuses; the
+  account password never works there, and wrong passwords are limited like sign-ins.
+  Access follows the grants; deleted and replaced files go to the trash (except empty
+  files and `.DS_Store`, `._*`, `Thumbs.db`, `desktop.ini`); copies and moves work within
+  and between locations; locks are kept in the database; Windows file times are kept.
+  Everything updates the index, the audit log (`"via": "webdav"`) and plugin events.
+  `DIRHIVE_WEBDAV=false` turns it off. See docs/webdav.md.
+- `POST /api/auth/tokens` takes a `scope` (`api`, `dav`, `dav_read`), and tokens are
+  listed with theirs.
+- Database revision 0009: WebDAV locks, and the scope of API tokens (existing tokens get
+  `api`).
+- Storage: `set_mtime` in the adapter interface, and a full disk is reported as
+  `507 no_space` instead of a general error.
 - New dependency: [segno](https://pypi.org/project/segno/) (BSD) draws the QR code for
   setting up two-step sign-in.
 

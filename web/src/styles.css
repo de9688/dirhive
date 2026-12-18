@@ -414,3 +414,12 @@ svg[class*='type-'] { color: var(--type); }
   .channel-row { flex-wrap: wrap; }
   .channel-actions { width: 100%; justify-content: flex-end; }
 }
+
+/* Network drive (WebDAV) card */
+.dav-connect { align-items: center; }
+.dav-connect dd.row { gap: 4px; }
+.dav-address { word-break: break-all; }
+.dav-help { margin-top: 16px; }
+.dav-help summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+.dav-help .segmented { margin: 12px 0 10px; }
+.dav-help .steps code { word-break: break-all; }

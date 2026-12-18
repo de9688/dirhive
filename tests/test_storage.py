@@ -119,3 +119,26 @@ def test_read_write_rename_and_trash(root):
         storage.move_to_trash("")
     with pytest.raises(PathError):
         storage.stat(".dirhive/trash")
+
+
+def test_a_full_disk_is_its_own_error():
+    import errno
+
+    from dirhive.storage.local import _translate
+
+    for code in (errno.ENOSPC, errno.EDQUOT):
+        exc = _translate(OSError(code, "No space left on device"), "a/b")
+        assert (exc.code, exc.status, exc.path) == ("no_space", 507, "a/b")
+
+
+def test_set_mtime(tmp_path):
+    (tmp_path / "f.txt").write_bytes(b"x")
+    (tmp_path / "d").mkdir()
+    os.symlink("f.txt", tmp_path / "link")
+    storage = LocalStorage(str(tmp_path))
+    assert storage.set_mtime("f.txt", 1_600_000_000 * 10**9).mtime_ns == 1_600_000_000 * 10**9
+    assert storage.set_mtime("d", 1_500_000_000 * 10**9).mtime_ns == 1_500_000_000 * 10**9
+    before = os.stat(tmp_path / "f.txt").st_mtime_ns
+    with pytest.raises(StorageError):
+        storage.set_mtime("link", 1)  # links are not followed, and keep their time
+    assert os.stat(tmp_path / "f.txt").st_mtime_ns == before

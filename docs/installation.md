@@ -140,9 +140,17 @@ token is 22 characters of `A–Z a–z 0–9 _ -`) and refuse requests whose pat
 or encoded slashes, so nothing else can be reached through them. Answers on those paths carry
 `X-Robots-Tag: noindex`, so search engines do not list shared files.
 
+**WebDAV** clients (network drives, see [WebDAV](webdav.md)) use `/dav/…`, and Windows also
+sends `OPTIONS /`. They cannot get through a sign-in page or an allow-list of the proxy's
+own, so let those through too if you want network drives; DirHive asks for a WebDAV
+password itself. The proxy must pass the WebDAV methods (PROPFIND, MKCOL, COPY, MOVE, LOCK
+and the others) and the headers `Destination`, `Depth`, `Overwrite`, `If`, `Lock-Token`
+and `Timeout` through unchanged, and serve DirHive at the root of its address.
+
 Uploads larger than 8 MB from the web interface are sent in 8 MB parts, so a 16 MB body
 limit is enough for it; API clients that upload large files in one request need a higher
-limit or none. Downloads and zip downloads are streamed and can run for a long time.
+limit or none, and so do WebDAV clients, which upload each file in one request.
+Downloads and zip downloads are streamed and can run for a long time.
 
 ### nginx
 

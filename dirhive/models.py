@@ -97,8 +97,16 @@ class AuthSession(Base):
     last_ip: Mapped[str] = mapped_column(String(64), default="")
 
 
+TOKEN_SCOPES = ("api", "dav", "dav_read")
+
+
 class ApiToken(Base):
-    """A token for scripts and other programs. Only a hash of the token is stored."""
+    """A token for scripts and other programs. Only a hash of the token is stored.
+
+    ``scope`` says what it opens: ``api`` the REST API (and WebDAV), ``dav`` WebDAV alone,
+    ``dav_read`` WebDAV for reading. WebDAV clients keep their password, so they get a
+    token of their own that can be revoked, and that does no more than they need.
+    """
 
     __tablename__ = "api_tokens"
 
@@ -111,6 +119,7 @@ class ApiToken(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    scope: Mapped[str] = mapped_column(String(16), default="api")
 
 
 class Location(Base):
@@ -432,3 +441,24 @@ class Notification(Base):
         CheckConstraint("state IN ('pending', 'sending', 'sent', 'failed')", name="state"),
         Index("ix_notifications_due", "state", "next_attempt_at"),
     )
+
+
+class DavLock(Base):
+    """A WebDAV lock (RFC 4918): while it lasts, only requests that send its token may
+    change the resource (and, with depth infinity, what is below it). Clients ask for
+    them before writing; they end when unlocked or when their time runs out."""
+
+    __tablename__ = "dav_locks"
+
+    token: Mapped[str] = mapped_column(String(80), primary_key=True)  # opaquelocktoken:<uuid>
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    location_id: Mapped[int] = mapped_column(ForeignKey("locations.id", ondelete="CASCADE"))
+    path: Mapped[str] = mapped_column(PathText)
+    infinite: Mapped[bool] = mapped_column(default=False)  # depth infinity: also what is below
+    exclusive: Mapped[bool] = mapped_column(default=True)
+    owner: Mapped[str] = mapped_column(Text, default="")  # the client's <owner> element, as sent
+    timeout_seconds: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
+
+    __table_args__ = (Index("ix_dav_locks_location_path", "location_id", "path"),)

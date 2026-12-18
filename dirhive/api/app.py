@@ -18,7 +18,7 @@ from ..db import Database
 from . import errors
 from .deps import Principal, principal
 from .routes import (archives, audit, auth, duplicates, files, jobs, locations, notifications, preview, search,
-                     shares, users)
+                     shares, users, webdav)
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 SECURITY_HEADERS = {
@@ -56,6 +56,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             response.headers.setdefault("X-Robots-Tag", "noindex, nofollow")
         if request.url.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
+        elif request.url.path == "/dav" or request.url.path.startswith("/dav/"):
+            response.headers.setdefault("Cache-Control", "private, no-cache")
         elif request.url.path.startswith("/assets/"):
             # Built file names contain a content hash, so they never change.
             response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
@@ -76,8 +78,10 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         from ..archives import formats
         from ..preview import thumbnail_kinds
 
-        return {"thumbnails": thumbnail_kinds(settings), "archives": formats(settings)}
+        return {"thumbnails": thumbnail_kinds(settings), "archives": formats(settings), "webdav": settings.webdav}
 
+    if settings.webdav:
+        app.include_router(webdav.router)
     _add_plugins(app, settings, db)
 
     _serve_web(app, settings.web_dir or Path(__file__).resolve().parent.parent / "web")
@@ -109,7 +113,7 @@ def _serve_web(app: FastAPI, web_dir: Path) -> None:
 
     @app.get("/{page:path}", include_in_schema=False)
     def web_page(page: str):
-        if page in ("api", "plugins") or page.startswith(("api/", "plugins/")):
+        if page in ("api", "plugins", "dav") or page.startswith(("api/", "plugins/", "dav/")):
             raise errors.ApiError(404, "not_found", "no such API endpoint")
         candidate = (root / page).resolve() if page else index
         if page and candidate.is_file() and root in candidate.parents and "/" not in page:

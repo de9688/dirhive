@@ -147,6 +147,8 @@ def _translate(exc: OSError, path: str) -> StorageError:
         return UnsafePath(path)
     if code in (errno.EACCES, errno.EPERM):
         return PermissionDenied(path)
+    if code in (errno.ENOSPC, errno.EDQUOT):
+        return StorageError(path, "the disk is full", code="no_space", status=507)
     if code == errno.EXDEV:
         return StorageError(path, "source and target are on different filesystems",
                             code="cross_device", status=409)
@@ -694,6 +696,17 @@ class LocalStorage(StorageAdapter):
                         raise
                     raise _translate(exc, drel) from exc
             return entry_info(drel, dname, os.stat(dname, dir_fd=dfd, follow_symlinks=False))
+
+    def set_mtime(self, path: str, mtime_ns: int) -> EntryInfo:
+        with self._parent(path) as (pfd, name, rel):
+            try:
+                st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+                if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                    raise StorageError(rel, "only files and folders have times set", code="not_a_file", status=400)
+                os.utime(name, ns=(st.st_atime_ns, mtime_ns), dir_fd=pfd, follow_symlinks=False)
+                return entry_info(rel, name, os.stat(name, dir_fd=pfd, follow_symlinks=False))
+            except OSError as exc:
+                raise _translate(exc, rel) from exc
 
     def free_space(self, path: str) -> int | None:
         space = self.disk_space(path)

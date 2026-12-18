@@ -216,10 +216,14 @@ export interface TrashItem {
   deleted_at: string
 }
 
+/** api: the REST API (and WebDAV); dav: WebDAV only; dav_read: WebDAV, reading only. */
+export type TokenScope = 'api' | 'dav' | 'dav_read'
+
 export interface Token {
   id: number
   name: string
   prefix: string
+  scope: TokenScope
   created_at: string
   last_used_at: string | null
   expires_at: string | null

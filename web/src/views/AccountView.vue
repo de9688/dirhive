@@ -8,6 +8,7 @@ import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import NotificationsCard from '../components/NotificationsCard.vue'
 import TwoFactorCard from '../components/TwoFactorCard.vue'
+import WebDavCard from '../components/WebDavCard.vue'
 import { formatDate } from '../format'
 import { errorText, t } from '../i18n'
 import { session, setupNeeded } from '../session'
@@ -51,7 +52,8 @@ async function changePassword() {
 async function loadTokens() {
   if (setupNeeded()) return // API tokens wait until two-step sign-in is on
   try {
-    tokens.value = (await api.get<{ items: Token[] }>('/auth/tokens')).items
+    // WebDAV passwords are listed on their own card.
+    tokens.value = (await api.get<{ items: Token[] }>('/auth/tokens')).items.filter((x) => x.scope === 'api')
   } catch (e) {
     notifyError(e)
   }
@@ -132,6 +134,7 @@ watch(() => session.twoFactor?.enabled, () => {
     <NotificationsCard v-if="!setupNeeded()" />
     <TwoFactorCard v-if="!setupNeeded()" />
     <BrowsersCard ref="browsers" />
+    <WebDavCard v-if="!setupNeeded() && session.features.webdav" />
 
     <div v-if="!setupNeeded()" class="card">
       <div class="row" style="margin-bottom: 4px">

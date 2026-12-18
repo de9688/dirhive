@@ -6,6 +6,7 @@ browsers and API tokens."""
 from __future__ import annotations
 
 from datetime import timedelta
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
@@ -60,6 +61,8 @@ class PasswordIn(BaseModel):
 class TokenIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     expires_days: int | None = Field(default=None, ge=1, le=3650)
+    # api: the REST API (and WebDAV); dav: WebDAV only; dav_read: WebDAV, reading only.
+    scope: Literal["api", "dav", "dav_read"] = "api"
 
 
 def _token_out(token: ApiToken) -> dict:
@@ -70,6 +73,7 @@ def _token_out(token: ApiToken) -> dict:
         "created_at": token.created_at,
         "last_used_at": token.last_used_at,
         "expires_at": token.expires_at,
+        "scope": token.scope,
     }
 
 
@@ -385,13 +389,13 @@ def create_token(body: TokenIn, request: Request, p: Principal = Depends(princip
     now = utcnow()
     token = ApiToken(
         user_id=p.user.id, name=body.name, prefix=raw[:10], token_hash=token_digest(raw),
-        created_at=now,
+        created_at=now, scope=body.scope,
         expires_at=now + timedelta(days=body.expires_days) if body.expires_days else None,
     )
     s.add(token)
     s.flush()
     audit(request, s, "token.create", p.user, target_type="token", target_id=token.id,
-          details={"name": body.name})
+          details={"name": body.name, "scope": body.scope})
     s.commit()
     # The only time the token itself is shown.
     return {**_token_out(token), "token": raw}

@@ -20,6 +20,12 @@ curl -H "Authorization: Bearer $TOKEN" $DIRHIVE/api/auth/me
 A token acts as the user who made it, with that user's access, until it expires or is
 revoked (`DELETE /api/auth/tokens/{id}`). Requests with a token need no CSRF header.
 
+`POST /api/auth/tokens` takes `{"name": ..., "expires_days": ..., "scope": ...}`. The scope
+is `api` (the default: the REST API, and WebDAV), `dav` (WebDAV only) or `dav_read`
+(WebDAV, reading only); the last two are the **WebDAV passwords** of the account page,
+and the API answers them with `401 invalid_token`. Tokens are made only from a signed-in
+browser session. See [WebDAV](webdav.md).
+
 Browsers sign in with `POST /api/auth/login` instead, which sets a session cookie and
 returns a `csrf_token`; every request that changes something must then send it back in
 the `X-CSRF-Token` header.

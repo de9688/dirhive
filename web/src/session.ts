@@ -10,7 +10,7 @@ export const session = reactive({
   user: null as User | null,
   twoFactor: null as TwoFactorStatus | null,
   locations: [] as Location[],
-  features: { thumbnails: [] as string[], archives: [] as string[] },
+  features: { thumbnails: [] as string[], archives: [] as string[], webdav: false },
 })
 
 interface Me { user: User; csrf_token: string | null; two_factor: TwoFactorStatus }
@@ -32,9 +32,9 @@ async function loadRest(): Promise<void> {
 
 async function loadFeatures(): Promise<void> {
   try {
-    session.features = await api.get<{ thumbnails: string[]; archives: string[] }>('/features')
+    session.features = await api.get<{ thumbnails: string[]; archives: string[]; webdav: boolean }>('/features')
   } catch {
-    session.features = { thumbnails: [], archives: [] }
+    session.features = { thumbnails: [], archives: [], webdav: false }
   }
 }
 

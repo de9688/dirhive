@@ -258,6 +258,11 @@ class StorageAdapter(ABC):
         ``expect_source`` describes."""
         raise StorageError(path, "this storage cannot make hard links", code="unsupported", status=400)
 
+    def set_mtime(self, path: str, mtime_ns: int) -> EntryInfo:
+        """Set the modification time of a file or folder (as clients that copy files keep
+        theirs). Links are not followed."""
+        raise StorageError(path, "this storage cannot set times", code="unsupported", status=400)
+
     def free_space(self, path: str) -> int | None:
         """Bytes free for this program at ``path``, if the backend knows."""
         return None

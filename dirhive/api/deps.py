@@ -83,6 +83,8 @@ def principal(request: Request, s: Session = Depends(db_session)) -> Principal:
         if (token.revoked_at is not None or not user.is_active
                 or (token.expires_at is not None and token.expires_at <= now)):
             raise ApiError(401, "invalid_token", "the API token is not valid")
+        if token.scope != "api":
+            raise ApiError(401, "invalid_token", "this is a WebDAV password; it does not open the API")
         if token.last_used_at is None or now - token.last_used_at > timedelta(minutes=5):
             token.last_used_at = now
             s.commit()

@@ -28,7 +28,7 @@ API never show either.
 | `DIRHIVE_LOGIN_MAX_FAILURES` | `10` | Failed sign-ins for one user name from one address before that is paused. One address may fail five times as often in all, and one user name ten times as often from all addresses together. Attempts made while paused do not count |
 | `DIRHIVE_LOGIN_WINDOW_MINUTES` | `15` | The window in which failed sign-ins are counted |
 | `DIRHIVE_ADMIN_PASSWORD` | none | Read by `dirhive create-admin` instead of asking for the password |
-| `DIRHIVE_TWO_FACTOR` | `optional` | Two-step sign-in: `optional` (each user decides), `admins` (required for administrators) or `all` (required for everyone). Until a required user turns it on, they can only reach their account page; API tokens keep working |
+| `DIRHIVE_TWO_FACTOR` | `optional` | Two-step sign-in: `optional` (each user decides), `admins` (required for administrators) or `all` (required for everyone). Until a required user turns it on, they can only reach their account page; API tokens and WebDAV passwords keep working |
 
 Two-step sign-in uses an authenticator app (time-based codes, RFC 6238, six digits every
 30 seconds) and gives ten recovery codes, each good for one sign-in. A code is accepted
@@ -112,6 +112,15 @@ channel shows its messages of the last two weeks.
 Telegram is reached through `HTTPS_PROXY` (and `NO_PROXY`) when they are set; webhooks
 are not, because DirHive connects to the very address it checked. Redirects are not
 followed.
+
+## WebDAV
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIRHIVE_WEBDAV` | `true` | Serve WebDAV at `/dav/`, for using DirHive as a network drive. Clients sign in with WebDAV passwords made on the account page; wrong ones count against limits like `DIRHIVE_LOGIN_MAX_FAILURES` |
+
+See [WebDAV](webdav.md) for clients and reverse proxies. `DIRHIVE_MAX_UPLOAD_BYTES`
+applies to WebDAV uploads too.
 
 ## Web interface
 
