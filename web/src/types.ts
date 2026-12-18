@@ -28,12 +28,14 @@ export interface Location {
   enabled: boolean
   access: Access
   last_indexed_at: string | null
+  last_full_indexed_at: string | null
+  index_every_minutes: number
   size: number | null
   files: number | null
   dirs: number | null
   index_job_id: number | null
   root?: string
-  options?: { one_filesystem?: boolean }
+  options?: { one_filesystem?: boolean; index_every_minutes?: number }
 }
 
 export type PreviewKind = 'image' | 'video' | 'audio' | 'pdf' | 'text'
@@ -62,6 +64,40 @@ export interface Listing {
   next_cursor: string | null
 }
 
+export type FileType = 'video' | 'image' | 'audio' | 'document' | 'archive' | 'text' | 'other'
+
+export interface SearchPage {
+  items: Entry[]
+  next_cursor: string | null
+}
+
+export interface SearchCount {
+  count: number
+  more: boolean
+  size: number | null
+}
+
+export interface SpaceOverview {
+  folder: Entry
+  disk: { total: number; free: number } | null
+  items: Entry[]
+  more: { count: number; size: number }
+}
+
+export interface SpaceTypes {
+  types: { type: FileType; count: number; size: number }[]
+  extensions: { ext: string; type: FileType; count: number; size: number }[]
+  files: number
+  size: number
+}
+
+export interface SpaceOld {
+  days: number
+  before: string
+  count: number
+  size: number
+}
+
 export interface Job {
   id: number
   kind: string
@@ -69,6 +105,8 @@ export interface Job {
   params: {
     location_id?: number
     path?: string
+    quick?: boolean
+    scheduled?: boolean
     op?: 'copy' | 'move'
     source_location_id?: number
     target_location_id?: number

@@ -696,10 +696,14 @@ class LocalStorage(StorageAdapter):
             return entry_info(drel, dname, os.stat(dname, dir_fd=dfd, follow_symlinks=False))
 
     def free_space(self, path: str) -> int | None:
+        space = self.disk_space(path)
+        return space[1] if space else None
+
+    def disk_space(self, path: str) -> tuple[int, int] | None:
         fd = self._open_dir(self._parts(path))
         try:
             st = os.fstatvfs(fd)
-            return st.f_bavail * st.f_frsize
+            return st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
         except OSError:
             return None
         finally:

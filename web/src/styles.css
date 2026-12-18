@@ -294,3 +294,54 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
 .dup-pick { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; }
 .dup-pick a { min-width: 0; }
 .dup-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+
+/* Search */
+.search-box { display: flex; align-items: center; gap: 10px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 0 14px; height: 46px; }
+.search-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.search-box input { border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; font-size: 15px; height: 100%; min-width: 0; }
+.search-filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 12px 0 4px; }
+.search-filters .select { width: auto; }
+.search-summary { margin: 8px 0 10px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 10px; border-radius: 999px; background: var(--hover); font-size: 13px; color: var(--muted); }
+.chip strong { color: var(--text); font-weight: 600; }
+.result-name { gap: 1px; min-width: 0; display: flex; flex-direction: column; }
+.result-path { font-size: 12px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.result-path:hover { color: var(--accent-strong); text-decoration: underline; }
+.select-sm { height: 30px; padding-top: 0; padding-bottom: 0; font-size: 13px; }
+
+/* Space */
+.space-summary { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+.space-summary .card + .card { margin-top: 0; }
+.space-total { min-width: 200px; }
+.space-big { font-size: 28px; font-weight: 700; margin: 2px 0; }
+.disk-bar { display: flex; height: 12px; border-radius: 6px; background: var(--hover); overflow: hidden; margin: 12px 0 10px; }
+.disk-bar .here { background: var(--accent); }
+.disk-bar .other { background: var(--border-strong); }
+.legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; background: var(--hover); border: 1px solid var(--border); margin-right: 6px; vertical-align: -1px; }
+.legend i.here { background: var(--accent); border-color: var(--accent); }
+.legend i.other { background: var(--border-strong); border-color: var(--border-strong); }
+.space-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; align-items: start; }
+.space-grid .card + .card { margin-top: 0; }
+.card-title { font-size: 15px; font-weight: 600; margin: 0 0 12px; }
+.card-head { margin-bottom: 4px; }
+.card-head .card-title { margin: 0; }
+.space-row { display: block; padding: 6px 0; color: inherit; }
+.space-label { gap: 8px; font-size: 14px; min-width: 0; }
+.space-label .num { min-width: 70px; text-align: right; }
+.space-label .share { min-width: 40px; text-align: right; font-size: 12px; }
+.bar { height: 5px; border-radius: 3px; background: var(--hover); margin-top: 5px; overflow: hidden; }
+.bar > div { height: 100%; background: var(--accent); border-radius: 3px; }
+.link-row:hover .space-label { color: var(--accent-strong); }
+.space-more { font-size: 13px; padding-top: 6px; }
+.ext-title { font-size: 12px; margin: 12px 0 6px; }
+.ext-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.ext-chips .chip { padding: 3px 10px; }
+.file-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--border); font-size: 14px; min-width: 0; }
+.file-row:first-of-type { border-top: 0; }
+.old-summary { margin: 4px 0 8px; font-size: 14px; }
+.type-video { --type: #7c3aed; } .type-image { --type: #0891b2; } .type-audio { --type: #db2777; }
+.type-document { --type: #2563eb; } .type-archive { --type: #d97706; } .type-text { --type: #15803d; } .type-other { --type: #a8a29e; }
+svg[class*='type-'] { color: var(--type); }
+.bar[class*='type-'] > div { background: var(--type); }
+@media (max-width: 860px) { .space-grid { grid-template-columns: 1fr; } }

@@ -3,6 +3,7 @@
 const props = withDefaults(defineProps<{ name: string; size?: number }>(), { size: 18 })
 
 const PATHS: Record<string, string> = {
+  pie: 'M11 3.1A9 9 0 1 0 20.9 13H11z M14 2.6V10h7.4A8 8 0 0 0 14 2.6z',
   hive: 'M12 2.5 20.5 7.3v9.4L12 21.5l-8.5-4.8V7.3z M8.5 10.5h3l1.2 1.2h3v4.3h-7.2z',
   folder: 'M3 7.5A2 2 0 0 1 5 5.5h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
   file: 'M6.5 3h7.5l4 4v14h-11.5z M14 3v4h4',

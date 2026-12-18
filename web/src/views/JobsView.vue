@@ -103,7 +103,9 @@ function target(job: Job): string {
     return t('jobs.transferTarget', { n: job.params.paths?.length ?? 0, from: locName(job.params.source_location_id), to })
   }
   const loc = locName(job.location_id)
-  return job.params.path ? `${loc} / ${job.params.path}` : `${loc} (${t('jobs.wholeLocation')})`
+  const how = [job.params.scheduled ? t('jobs.scheduled') : '', job.params.quick ? t('jobs.quick') : ''].filter(Boolean).join(', ')
+  const target = job.params.path ? `${loc} / ${job.params.path}` : `${loc} (${t('jobs.wholeLocation')})`
+  return how ? `${target} · ${how}` : target
 }
 
 function duration(job: Job): string {
@@ -135,10 +137,11 @@ function summary(job: Job): string {
   }
   const r = job.result as Record<string, number> | null
   if (!r || job.kind !== 'index') return ''
+  const reused = r.reused_dirs ? t('jobs.reusedDirs', { n: formatCount(r.reused_dirs) }) : ''
   return t('jobs.summary', {
     files: formatCount(r.files), dirs: formatCount(r.dirs), inserted: formatCount(r.inserted),
     updated: formatCount(r.updated), deleted: formatCount(r.deleted),
-  })
+  }) + reused
 }
 
 const canControl = (job: Job) =>

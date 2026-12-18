@@ -40,7 +40,7 @@ function toggleLanguage() {
           :key="loc.id"
           :to="{ name: 'files', params: { id: loc.id, path: [] } }"
           class="nav-item"
-          :class="{ active: (route.name === 'files' || route.name === 'trash' || route.name === 'duplicates') && Number(route.params.id) === loc.id }"
+          :class="{ active: ['files', 'trash', 'duplicates', 'search', 'space'].includes(String(route.name)) && Number(route.params.id) === loc.id }"
         >
           <Icon name="database" />
           <span class="grow">{{ loc.name }}</span>
@@ -49,6 +49,22 @@ function toggleLanguage() {
         <div v-if="!session.locations.length" class="nav-item faint">{{ t('nav.noLocations') }}</div>
 
         <div class="nav-title">{{ t('nav.activity') }}</div>
+        <router-link
+          v-if="currentLocation"
+          :to="{ name: 'search', params: { id: currentLocation } }"
+          class="nav-item"
+          active-class="active"
+        >
+          <Icon name="search" />{{ t('nav.search') }}
+        </router-link>
+        <router-link
+          v-if="currentLocation"
+          :to="{ name: 'space', params: { id: currentLocation, path: [] } }"
+          class="nav-item"
+          :class="{ active: route.name === 'space' }"
+        >
+          <Icon name="pie" />{{ t('nav.space') }}
+        </router-link>
         <router-link :to="{ name: 'jobs' }" class="nav-item" active-class="active"><Icon name="activity" />{{ t('nav.jobs') }}</router-link>
         <router-link
           v-if="currentLocation"

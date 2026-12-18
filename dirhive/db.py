@@ -9,8 +9,18 @@ import os
 from pathlib import Path
 
 from sqlalchemy import create_engine, event
+from sqlalchemy.dialects.sqlite.base import SQLiteCompiler
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import sessionmaker
+
+
+class _SQLiteCompiler(SQLiteCompiler):
+    """Renders ``select().with_hint(table, "INDEXED BY ix_name", "sqlite")`` after the table
+    name, which SQLAlchemy's own SQLite compiler leaves out. Searches use it to pick an index
+    SQLite cannot choose well by itself (see dirhive.search)."""
+
+    def get_from_hint_text(self, table, text):
+        return text
 
 
 class Database:
@@ -32,6 +42,7 @@ class Database:
                 connect_args={"timeout": 30, "check_same_thread": False},
             )
             event.listen(self.engine, "connect", _sqlite_on_connect)
+            self.engine.dialect.statement_compiler = _SQLiteCompiler
         else:
             self.engine = create_engine(
                 self.url, echo=echo, pool_pre_ping=True, pool_size=10, max_overflow=30

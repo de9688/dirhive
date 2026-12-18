@@ -6,14 +6,15 @@ import ConfirmDialog from '../../components/ConfirmDialog.vue'
 import Icon from '../../components/Icon.vue'
 import Modal from '../../components/Modal.vue'
 import { formatCount, formatDate, formatSize } from '../../format'
-import { errorText, t } from '../../i18n'
+import { errorText, hasKey, t } from '../../i18n'
 import { refreshLocations, session } from '../../session'
 import { notify, notifyError } from '../../toast'
 import type { Job, Location } from '../../types'
 
 const editing = ref<Location | null>(null)
 const isNew = ref(false)
-const form = ref({ name: '', root: '', one_filesystem: true, enabled: true })
+const SCHEDULES = [0, 15, 30, 60, 360, 720, 1440, 10080]
+const form = ref({ name: '', root: '', one_filesystem: true, enabled: true, index_every_minutes: 0 })
 const error = ref('')
 const busy = ref(false)
 const deleting = ref<Location | null>(null)
@@ -22,14 +23,17 @@ let timer = 0
 function startNew() {
   isNew.value = true
   editing.value = {} as Location
-  form.value = { name: '', root: '', one_filesystem: true, enabled: true }
+  form.value = { name: '', root: '', one_filesystem: true, enabled: true, index_every_minutes: 0 }
   error.value = ''
 }
 
 function startEdit(loc: Location) {
   isNew.value = false
   editing.value = loc
-  form.value = { name: loc.name, root: loc.root ?? '', one_filesystem: loc.options?.one_filesystem ?? true, enabled: loc.enabled }
+  form.value = {
+    name: loc.name, root: loc.root ?? '', one_filesystem: loc.options?.one_filesystem ?? true, enabled: loc.enabled,
+    index_every_minutes: loc.index_every_minutes ?? 0,
+  }
   error.value = ''
 }
 
@@ -45,6 +49,7 @@ async function save() {
     } else {
       await api.patch(`/locations/${editing.value.id}`, {
         name: form.value.name, enabled: form.value.enabled, one_filesystem: form.value.one_filesystem,
+        index_every_minutes: form.value.index_every_minutes,
       })
       notify(t('users.saved'), 'success')
     }
@@ -55,6 +60,11 @@ async function save() {
   } finally {
     busy.value = false
   }
+}
+
+function scheduleText(minutes: number): string {
+  const key = `locations.every.${minutes}`
+  return hasKey(key) ? t(key) : t('locations.everyMinutes', { n: minutes })
 }
 
 async function index(loc: Location) {
@@ -126,7 +136,10 @@ onBeforeUnmount(() => window.clearTimeout(timer))
                 {{ t('files.contents', { files: formatCount(loc.files), dirs: formatCount(loc.dirs) }) }}
               </div>
             </td>
-            <td class="hide-narrow muted nowrap">{{ loc.last_indexed_at ? formatDate(loc.last_indexed_at) : t('home.notIndexed') }}</td>
+            <td class="hide-narrow muted nowrap">
+              {{ loc.last_indexed_at ? formatDate(loc.last_indexed_at) : t('home.notIndexed') }}
+              <div v-if="loc.index_every_minutes" class="faint" style="font-size: 12px"><Icon name="refresh" :size="11" /> {{ scheduleText(loc.index_every_minutes) }}</div>
+            </td>
             <td>
               <span v-if="loc.index_job_id" class="badge running">{{ t('jobs.state.running') }}</span>
               <span v-else-if="loc.enabled" class="badge ok">{{ t('common.enabled') }}</span>
@@ -155,6 +168,14 @@ onBeforeUnmount(() => window.clearTimeout(timer))
         <label for="l-root">{{ t('locations.root') }}</label>
         <input id="l-root" v-model="form.root" class="input mono" :disabled="!isNew" placeholder="/srv/files" required />
         <span v-if="isNew" class="hint">{{ t('locations.rootHint') }}</span>
+      </div>
+      <div class="field">
+        <label for="l-schedule">{{ t('locations.schedule') }}</label>
+        <select id="l-schedule" v-model.number="form.index_every_minutes" class="select">
+          <option v-for="minutes in SCHEDULES" :key="minutes" :value="minutes">{{ scheduleText(minutes) }}</option>
+          <option v-if="!SCHEDULES.includes(form.index_every_minutes)" :value="form.index_every_minutes">{{ scheduleText(form.index_every_minutes) }}</option>
+        </select>
+        <span class="hint">{{ t('locations.scheduleHint') }}</span>
       </div>
       <label class="check"><input v-model="form.one_filesystem" type="checkbox" />{{ t('locations.oneFilesystem') }}</label>
       <label v-if="!isNew" class="check"><input v-model="form.enabled" type="checkbox" />{{ t('locations.enabled') }}</label>

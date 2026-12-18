@@ -17,18 +17,18 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
-from ...jobs import ACTIVE, active_job, enqueue
+from ...jobs import ACTIVE, QUEUED, active_job, enqueue
 from ...models import Entry, Grant, Job, Location, UploadSession
 from ...paths import join, normalize
 from ...preview import INLINE, PDF, thumb_dir
 from ...roots import RootError, check_root
 from ...storage import adapter_for
 from ...storage.base import StorageError
-from ...tasks import INDEX, TRANSFER, index_key
+from ...tasks import INDEX, SCHEDULE_MAX_MINUTES, SCHEDULE_MIN_MINUTES, TRANSFER, index_key, schedule_minutes
 from ..deps import RANK_NAME, Principal, audit, db_session, load_location, principal, require_admin
 from ..errors import ApiError
 from ..out import entry_out, job_out
@@ -39,21 +39,35 @@ _SORT_COLUMNS = {"name": Entry.name, "size": Entry.size, "mtime": Entry.mtime_ns
 _SORT_ATTRS = {"name": "name", "size": "size", "mtime": "mtime_ns"}
 
 
+def _check_schedule(minutes: int | None) -> int | None:
+    if minutes and not SCHEDULE_MIN_MINUTES <= minutes <= SCHEDULE_MAX_MINUTES:
+        raise ValueError(f"index at most every {SCHEDULE_MIN_MINUTES} minutes and at least "
+                         f"once a week ({SCHEDULE_MAX_MINUTES} minutes), or 0 for never")
+    return minutes
+
+
 class LocationIn(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     root: str = Field(min_length=1, max_length=4096)
     enabled: bool = True
     one_filesystem: bool = True
+    index_every_minutes: int = Field(default=0, ge=0)
+
+    _schedule = field_validator("index_every_minutes")(_check_schedule)
 
 
 class IndexIn(BaseModel):
     path: str = Field(default="", max_length=4096)
+    quick: bool = False  # skip folders whose own times are unchanged (see dirhive.indexer)
 
 
 class LocationPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     enabled: bool | None = None
     one_filesystem: bool | None = None
+    index_every_minutes: int | None = Field(default=None, ge=0)
+
+    _schedule = field_validator("index_every_minutes")(_check_schedule)
 
 
 def _summaries(s: Session, locations: list[Location]) -> tuple[dict, dict]:
@@ -80,6 +94,8 @@ def _location_out(loc: Location, rank: int, root: Entry | None, job_id: int | No
         "enabled": loc.enabled,
         "access": RANK_NAME[rank],
         "last_indexed_at": loc.last_indexed_at,
+        "last_full_indexed_at": loc.last_full_indexed_at,
+        "index_every_minutes": schedule_minutes(loc),
         "size": root.size if root else None,
         "files": root.tree_files if root else None,
         "dirs": root.tree_dirs if root else None,
@@ -135,7 +151,9 @@ def create_location(body: LocationIn, request: Request, p: Principal = Depends(r
     if s.scalar(select(Location.id).where(Location.name == name)) is not None:
         raise ApiError(409, "name_taken", "another location already has this name")
     location = Location(name=name, kind="local", root=_check_root(request, s, body.root),
-                        enabled=body.enabled, options={"one_filesystem": body.one_filesystem})
+                        enabled=body.enabled,
+                        options={"one_filesystem": body.one_filesystem,
+                                 "index_every_minutes": body.index_every_minutes})
     s.add(location)
     s.flush()
     audit(request, s, "location.create", p.user, target_type="location", target_id=location.id,
@@ -167,6 +185,9 @@ def update_location(location_id: int, body: LocationPatch, request: Request,
     if body.one_filesystem is not None:
         location.options = {**(location.options or {}), "one_filesystem": body.one_filesystem}
         changed.append("one_filesystem")
+    if body.index_every_minutes is not None:
+        location.options = {**(location.options or {}), "index_every_minutes": body.index_every_minutes}
+        changed.append("index_every_minutes")
     audit(request, s, "location.update", p.user, target_type="location", target_id=location.id,
           details={"changed": changed})
     s.commit()
@@ -215,9 +236,14 @@ def start_index(location_id: int, request: Request, response: Response,
             raise ApiError(404, "not_found", "this folder is not in the index")
     existing = active_job(s, index_key(location.id))
     if existing is not None:
+        params = existing.params or {}
+        if existing.state == QUEUED and params.get("quick") and not (body and body.quick):
+            existing.params = {**params, "quick": False}  # asked for a full run: make it one
+            s.commit()
         response.status_code = 200
         return {"job": job_out(existing), "existing": True}
-    params = {"location_id": location.id, **({"path": path} if path else {})}
+    params = {"location_id": location.id, **({"path": path} if path else {}),
+              **({"quick": True} if body and body.quick else {})}
     job = enqueue(s, INDEX, params, location_id=location.id,
                   created_by=p.user.id, concurrency_key=index_key(location.id))
     audit(request, s, "location.index", p.user, target_type="location", target_id=location.id,

@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, ApiError, downloadUrl, zipUrl } from '../api'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
@@ -89,6 +89,7 @@ async function load(more = false) {
     parent.value = page.parent
     items.value = more ? [...items.value, ...page.items] : page.items
     cursor.value = page.next_cursor
+    if (!more) void reveal(gen)
   } catch (e) {
     if (gen !== generation) return
     if (!more) {
@@ -99,6 +100,23 @@ async function load(more = false) {
     else notifyError(e)
   } finally {
     if (gen === generation) loading.value = false
+  }
+}
+
+/** Coming from search or the space page: select the named entry and scroll to it. */
+async function reveal(gen: number) {
+  const name = typeof route.query.select === 'string' ? route.query.select : ''
+  if (!name) return
+  for (let page = 0; page < 10 && gen === generation; page++) {
+    const found = items.value.find((e) => e.name === name)
+    if (found) {
+      selected.value = new Set([found.path])
+      await nextTick()
+      scroller.value?.querySelector(`[data-name="${CSS.escape(name)}"]`)?.scrollIntoView({ block: 'center' })
+      return
+    }
+    if (!cursor.value) return
+    await load(true)
   }
 }
 
@@ -494,6 +512,12 @@ function goUp() {
         <button class="btn icon-btn" :class="{ active: view === 'list' }" :title="t('files.viewList')" :aria-pressed="view === 'list'" @click="setView('list')"><Icon name="list" :size="17" /></button>
         <button class="btn icon-btn" :class="{ active: view === 'grid' }" :title="t('files.viewGrid')" :aria-pressed="view === 'grid'" @click="setView('grid')"><Icon name="grid" :size="17" /></button>
       </div>
+      <router-link class="btn icon-btn" :title="t('space.searchHere')" :to="{ name: 'search', params: { id: locationId }, query: path ? { path } : {} }">
+        <Icon name="search" :size="17" />
+      </router-link>
+      <router-link class="btn icon-btn" :title="t('nav.space')" :to="{ name: 'space', params: { id: locationId, path: segments } }">
+        <Icon name="pie" :size="17" />
+      </router-link>
       <button v-if="canRefresh" class="btn icon-btn" :title="t('files.refresh')" :disabled="!!job" @click="refreshFolder">
         <Icon name="refresh" :size="17" />
       </button>
@@ -600,6 +624,7 @@ function goUp() {
           :key="entry.id"
           class="tile"
           :class="{ selected: selected.has(entry.path) }"
+          :data-name="entry.name"
           @click="openTile($event, entry, index)"
         >
           <input type="checkbox" class="tile-check" :checked="selected.has(entry.path)" :aria-label="entry.name" @click="toggle(entry, index, $event)" />
@@ -633,7 +658,7 @@ function goUp() {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="(entry, index) in items" :key="entry.id" :class="{ selected: selected.has(entry.path) }">
+          <tr v-for="(entry, index) in items" :key="entry.id" :class="{ selected: selected.has(entry.path) }" :data-name="entry.name">
             <td class="col-check">
               <input type="checkbox" :checked="selected.has(entry.path)" :aria-label="entry.name" @click="toggle(entry, index, $event)" />
             </td>

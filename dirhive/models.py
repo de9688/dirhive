@@ -116,7 +116,8 @@ class Location(Base):
     options: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     enabled: Mapped[bool] = mapped_column(default=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
-    last_indexed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    last_indexed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)  # any whole-location run
+    last_full_indexed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)  # not a quick one
 
 
 class Grant(Base):
@@ -173,6 +174,12 @@ class Entry(Base):
         Index("ix_entries_parent_name", "parent_id", "sort_group", "name"),
         Index("ix_entries_parent_size", "parent_id", "sort_group", "size"),
         Index("ix_entries_parent_mtime", "parent_id", "sort_group", "mtime_ns"),
+        # Search and space analysis, one index per sort order. Each also holds every column a
+        # search can filter on, so filters are checked in the index and only the rows that
+        # match are read from the table (see dirhive.search).
+        Index("ix_entries_location_name", "location_id", "name", "id", "kind", "ext", "size", "mtime_ns"),
+        Index("ix_entries_location_size", "location_id", "kind", "size", "mtime_ns", "ext"),
+        Index("ix_entries_location_mtime", "location_id", "kind", "mtime_ns", "size", "ext"),
     )
 
 

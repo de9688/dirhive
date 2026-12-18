@@ -261,3 +261,8 @@ class StorageAdapter(ABC):
     def free_space(self, path: str) -> int | None:
         """Bytes free for this program at ``path``, if the backend knows."""
         return None
+
+    def disk_space(self, path: str) -> tuple[int, int] | None:
+        """(total, free) bytes of the disk ``path`` is on, if the backend knows. Free is what
+        this program may use."""
+        return None

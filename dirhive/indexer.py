@@ -11,6 +11,14 @@ written only when they differ. A rescan of an unchanged tree writes nothing.
 Work is committed folder by folder, so the API keeps serving reads, and a cancelled run
 leaves a consistent index: finished folders are up to date, and the totals of folders
 that were not finished keep their previous values.
+
+A quick run (``quick=True``, used by scheduled scans) does not list a folder whose own
+times, inode and link count are what the index recorded: nothing was added to it, removed
+from it or renamed in it since, so its children are taken from the index and only its
+subfolders are looked at. Changes inside existing files (a file that grew in place) do not
+touch the folder's times, so quick runs miss them; a full run picks them up. A folder's own
+row is updated only after its contents have been listed, so a run that stops halfway never
+leaves a folder looking up to date when its contents were not checked.
 """
 
 from __future__ import annotations
@@ -35,6 +43,12 @@ _CHILD_COLUMNS = (
 )
 _PROBLEM_SAMPLES = 20
 _DELETE_CHUNK = 500
+# SQLite: before reading a folder from disk, commit when the write lock has been held this
+# long, or when the folder looks big (a folder's own size grows with the names in it:
+# 64 KiB is about 2,000 names on ext4), so other writers never wait for a slow read.
+_HOLD_SECONDS = 0.25
+_BIG_FOLDER_BYTES = 64 * 1024
+_BIG_FOLDER_ENTRIES = 2000
 
 
 def _i64(value: int) -> int:
@@ -84,6 +98,7 @@ class IndexStats:
     skipped_names: int = 0
     skipped_mounts: int = 0
     unreadable_dirs: int = 0
+    reused_dirs: int = 0  # quick runs: folders taken from the index without listing them
     problems: list[str] = field(default_factory=list)
 
     @property
@@ -108,6 +123,9 @@ class _Frame:
     dirs: int = 0
     pending: list[_Frame] | None = None
     keep_old: bool = False
+    unchanged: bool = False  # the folder's own row matches what is on disk
+    defer: dict | None = None  # changes to the folder's own row, written once it is listed
+    own_size: int = 0  # the folder's size on disk (not its contents'), a hint of how many names it has
 
     def add(self, child: _Frame) -> None:
         self.size += child.size
@@ -128,8 +146,10 @@ class Indexer:
         commit_seconds: float = 1.0,
         commit_rows: int = 5000,
         path: str = "",
+        quick: bool = False,
     ):
         self.start = normalize(path)
+        self.quick = quick
         self.sessions = sessions
         self.location_id = location_id
         self.adapter = adapter
@@ -152,6 +172,10 @@ class Indexer:
             raise StorageError(self.start, "not a folder", code="not_a_directory", status=400)
         self.now = utcnow()
         self.session = self.sessions()
+        # SQLite lets one connection write at a time: holding the write lock while reading
+        # the disk (which can take minutes for a big folder on a slow disk) would make every
+        # other write wait, up to failing: sign-ins, file operations, the job's own lease.
+        self.commit_before_reading = self.session.get_bind().dialect.name == "sqlite"
         self._uncommitted = 0
         self._last_commit = self._last_report = time.monotonic()
         try:
@@ -199,6 +223,9 @@ class Indexer:
     def _report(self, path: str) -> None:
         if self.progress and time.monotonic() - self._last_report >= 1.0:
             self._last_report = time.monotonic()
+            # Progress is saved by another connection: on SQLite it would wait for this one's
+            # write lock. Between folders the work done so far is consistent, so commit it.
+            self._commit()
             self.progress(self.stats, path)
 
     def _maybe_commit(self) -> None:
@@ -206,9 +233,20 @@ class Indexer:
             self._uncommitted >= self.commit_rows
             or time.monotonic() - self._last_commit >= self.commit_seconds
         ):
-            self.session.commit()
-            self._uncommitted = 0
-            self._last_commit = time.monotonic()
+            self._commit()
+
+    def _before_reading(self, frame: _Frame, *, entries: int = 0) -> None:
+        if not (self.commit_before_reading and self._uncommitted):
+            return
+        if (time.monotonic() - self._last_commit >= _HOLD_SECONDS
+                or frame.own_size >= _BIG_FOLDER_BYTES
+                or max(entries, frame.old[1] + frame.old[2]) >= _BIG_FOLDER_ENTRIES):
+            self._commit()
+
+    def _commit(self) -> None:
+        self.session.commit()
+        self._uncommitted = 0
+        self._last_commit = time.monotonic()
 
     # -- one folder ---------------------------------------------------------------
 
@@ -229,11 +267,19 @@ class Indexer:
                 ).returning(Entry.id)
             ).scalar_one()
             self.stats.inserted += 1
-            return _Frame("", entry_id, (0, 0, 0))
+            self._uncommitted += 1
+            return _Frame("", entry_id, (0, 0, 0), own_size=info.size)
+        frame = _Frame(self.start, row.id, (row.size, row.tree_files, row.tree_dirs), own_size=info.size)
+        self._compare(frame, row, values)
+        return frame
+
+    @staticmethod
+    def _compare(frame: _Frame, row, values: dict) -> None:
         if _differs(row, values):
             values.pop("size")
-            self._update(row.id, values)
-        return _Frame(self.start, row.id, (row.size, row.tree_files, row.tree_dirs))
+            frame.defer = values
+        else:
+            frame.unchanged = True
 
     def _new_row(self, parent: _Frame, info: EntryInfo, values: dict) -> dict:
         is_dir = values["kind"] == "dir"
@@ -252,7 +298,12 @@ class Indexer:
         }
 
     def _sync_children(self, frame: _Frame) -> list[_Frame]:
+        if self.quick and frame.unchanged:
+            children = self._reuse_children(frame)
+            if children is not None:
+                return children
         s = self.session
+        self._before_reading(frame)
         try:
             listing = list(self.adapter.list_dir(frame.path))
         except StorageError as exc:
@@ -268,7 +319,7 @@ class Indexer:
         seen: set[str] = set()
         inserts: list[dict] = []
         updates: list[dict] = []
-        dir_updates: list[dict] = []
+        dir_rows: dict[str, tuple[object, dict]] = {}  # name -> (stored row, values on disk)
         doomed_trees: list[str] = []
         doomed_ids: list[int] = []
         dirs: dict[str, tuple[EntryInfo, object]] = {}  # name -> (info, stored row or None)
@@ -292,12 +343,10 @@ class Indexer:
                 row = None
             if row is None:
                 inserts.append(self._new_row(frame, info, values))
+            elif kind == "dir":
+                dir_rows[name] = (row, values)  # its own row is updated when it is listed
             elif _differs(row, values):
-                if kind == "dir":
-                    values.pop("size")
-                    dir_updates.append({"id": row.id, **values, "indexed_at": self.now})
-                else:
-                    updates.append({"id": row.id, **values, "indexed_at": self.now})
+                updates.append({"id": row.id, **values, "indexed_at": self.now})
             if kind == "dir":
                 self.stats.dirs += 1
                 frame.dirs += 1
@@ -330,28 +379,79 @@ class Indexer:
             result = s.execute(insert(Entry).returning(Entry.id, Entry.name), inserts)
             new_ids = {name: entry_id for entry_id, name in result}
             self.stats.inserted += len(inserts)
-        for batch in (updates, dir_updates):
-            if batch:
-                s.execute(update(Entry), batch)
-                self.stats.updated += len(batch)
-        self._uncommitted += len(inserts) + len(updates) + len(dir_updates) + len(doomed_ids)
+        if updates:
+            s.execute(update(Entry), updates)
+            self.stats.updated += len(updates)
+        self._uncommitted += len(inserts) + len(updates) + len(doomed_ids)
+        if frame.defer:  # this folder has now been listed: record its own new times
+            self._update(frame.entry_id, frame.defer)
+            frame.defer = None
 
         children: list[_Frame] = []
         for name, (info, row) in dirs.items():
             path = join(frame.path, name)
             if row is None:
-                child = _Frame(path, new_ids[name], (0, 0, 0))
+                child = _Frame(path, new_ids[name], (0, 0, 0), own_size=info.size)
             else:
-                child = _Frame(path, row.id, (row.size, row.tree_files, row.tree_dirs))
-            if self.one_filesystem and info.dev != self.root_dev:
-                # Another filesystem is mounted here: record the folder, don't go inside.
-                self.stats.skipped_mounts += 1
-                self.stats.note(f"{path}: another filesystem is mounted here; not indexed")
-                if row is not None:
-                    self._delete_tree(path, include_self=False)
-                child.pending = []
+                child = _Frame(path, row.id, (row.size, row.tree_files, row.tree_dirs), own_size=info.size)
+                self._compare(child, *dir_rows[name])
+            self._skip_if_mount(child, info, existed=row is not None)
             children.append(child)
         # Walk children in name order (the stack pops from the end).
+        children.sort(key=lambda c: c.path, reverse=True)
+        self._maybe_commit()
+        return children
+
+    def _skip_if_mount(self, child: _Frame, info: EntryInfo, *, existed: bool) -> None:
+        if not (self.one_filesystem and info.dev != self.root_dev):
+            return
+        # Another filesystem is mounted here: record the folder, don't go inside.
+        self.stats.skipped_mounts += 1
+        self.stats.note(f"{child.path}: another filesystem is mounted here; not indexed")
+        if existed:
+            self._delete_tree(child.path, include_self=False)
+        if child.defer:  # it will not be listed, so record its own row now
+            self._update(child.entry_id, child.defer)
+            child.defer = None
+        child.pending = []
+
+    def _reuse_children(self, frame: _Frame) -> list[_Frame] | None:
+        """Quick runs, for a folder whose own row matches the disk: take its children from the
+        index and look only at its subfolders. None when a subfolder is not what the index
+        says (the caller then lists the folder as usual)."""
+        rows = self.session.execute(
+            select(*_CHILD_COLUMNS).where(Entry.parent_id == frame.entry_id)
+        ).all()
+        subfolders = sum(row.kind == "dir" for row in rows)
+        if subfolders:
+            self._before_reading(frame, entries=subfolders * 20)  # a stat costs less than a listing
+        children: list[_Frame] = []
+        size = files = others = 0
+        for row in rows:
+            if row.kind == "file":
+                files += 1
+                size += row.size
+                continue
+            if row.kind != "dir":
+                others += 1
+                continue
+            try:
+                info = self.adapter.stat(row.path)
+            except StorageError:
+                return None
+            if info.kind != "dir":
+                return None
+            child = _Frame(row.path, row.id, (row.size, row.tree_files, row.tree_dirs), own_size=info.size)
+            self._compare(child, row, _values(info))
+            self._skip_if_mount(child, info, existed=True)
+            children.append(child)
+        frame.size += size
+        frame.files += files
+        frame.dirs += len(children)
+        self.stats.files += files
+        self.stats.dirs += len(children)
+        self.stats.others += others
+        self.stats.reused_dirs += 1
         children.sort(key=lambda c: c.path, reverse=True)
         self._maybe_commit()
         return children

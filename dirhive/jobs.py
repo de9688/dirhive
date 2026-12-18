@@ -408,6 +408,7 @@ class Worker:
         self.worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:6]}"
         self.poll_seconds = poll_seconds
         self.maintenance_seconds = 600.0
+        self.schedule_seconds = 60.0  # how often to look for locations due to be indexed
         self.heartbeat_seconds = min(5.0, settings.job_lease_seconds / 3)
         # Leases last job_lease_seconds, so looking for expired ones every few seconds is enough.
         self.reap_seconds = self.heartbeat_seconds
@@ -425,6 +426,7 @@ class Worker:
         log.info("worker %s started; job kinds: %s", self.worker_id, self.limits)
         try:
             next_maintenance = time.monotonic() + 30
+            next_schedule = time.monotonic() + 15
             next_reap = 0.0
             while not self.stopping.is_set():
                 try:
@@ -437,6 +439,9 @@ class Worker:
                 if time.monotonic() >= next_maintenance:
                     next_maintenance = time.monotonic() + self.maintenance_seconds
                     self._maintenance()
+                if time.monotonic() >= next_schedule:
+                    next_schedule = time.monotonic() + self.schedule_seconds
+                    self._schedule()
                 self.stopping.wait(self.poll_seconds)
         finally:
             self.join(timeout=60)
@@ -531,6 +536,18 @@ class Worker:
                 log.info("maintenance: %s", done)
         except Exception:
             log.exception("maintenance failed")
+
+    def _schedule(self) -> None:
+        from .tasks import INDEX, queue_scheduled_indexes
+
+        if INDEX not in self.limits:  # this worker does not run index jobs
+            return
+        try:
+            queued = queue_scheduled_indexes(self.sessions, self.settings)
+            if queued:
+                log.info("scheduled index jobs queued: %s", queued)
+        except Exception:
+            log.exception("scheduling index runs failed")
 
     def _kinds_with_room(self) -> list[str]:
         with self._lock:

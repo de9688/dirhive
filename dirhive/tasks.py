@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime, timedelta
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -12,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from . import events, index_ops
 from .indexer import Indexer, IndexStats
-from .jobs import QUEUED, JobContext, enqueue, register
+from .jobs import QUEUED, JobContext, active_job, enqueue, register
 from .models import Entry, Job, Location
 from .paths import PathError, join, normalize
 from .storage import adapter_for
@@ -26,6 +27,48 @@ CONFLICT_CHOICES = ("rename", "skip", "fail")
 
 def index_key(location_id: int) -> str:
     return f"index:{location_id}"
+
+
+# -- scheduled indexing ------------------------------------------------------------------
+#
+# A location's options may hold "index_every_minutes": the worker then indexes it again that
+# long after its last index run ended. Scheduled runs are quick (folders whose own times are
+# unchanged are not listed again), but one is full whenever the last full run is older than
+# settings.full_index_hours, so changes inside files are picked up at least that often.
+
+SCHEDULE_MIN_MINUTES = 5
+SCHEDULE_MAX_MINUTES = 7 * 24 * 60
+
+
+def schedule_minutes(location: Location) -> int:
+    try:
+        return max(0, int((location.options or {}).get("index_every_minutes") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def queue_scheduled_indexes(sessions, settings, now: datetime | None = None) -> list[int]:
+    """Queue an index run for every location whose schedule says it is due; returns the
+    new jobs' ids."""
+    now = now or utcnow()
+    queued = []
+    with sessions() as s:
+        for location in s.scalars(select(Location).where(Location.enabled.is_(True))):
+            minutes = schedule_minutes(location)
+            if not minutes or active_job(s, index_key(location.id)) is not None:
+                continue
+            last = s.scalars(select(Job).where(Job.kind == INDEX, Job.location_id == location.id)
+                             .order_by(Job.id.desc()).limit(1)).first()
+            if last is not None and now - (last.finished_at or last.created_at) < timedelta(minutes=minutes):
+                continue
+            full = (location.last_full_indexed_at is None
+                    or now - location.last_full_indexed_at >= timedelta(hours=settings.full_index_hours))
+            job = enqueue(s, INDEX, {"location_id": location.id, "path": "", "quick": not full,
+                                     "scheduled": True},
+                          location_id=location.id, concurrency_key=index_key(location.id))
+            queued.append(job.id)
+        s.commit()
+    return queued
 
 
 def queue_index(s: Session, location_id: int, path: str, user_id: int | None) -> Job:
@@ -59,12 +102,16 @@ def index_location(ctx: JobContext, params: dict) -> dict:
         ctx.progress(done=stats.dirs + stats.files + stats.others, message=current or "/")
 
     path = params.get("path") or ""
+    quick = bool(params.get("quick"))
+    started = utcnow()
     stats = Indexer(ctx.sessions, location_id, adapter, check=ctx.check, progress=report,
-                    one_filesystem=one_filesystem, path=path).run()
+                    one_filesystem=one_filesystem, path=path, quick=quick).run()
     if not path:
+        # The times the run started: anything changed after that may not have been seen.
+        values = {"last_indexed_at": started} if quick else {
+            "last_indexed_at": started, "last_full_indexed_at": started}
         with ctx.sessions() as s:
-            s.execute(update(Location).where(Location.id == location_id)
-                      .values(last_indexed_at=utcnow()))
+            s.execute(update(Location).where(Location.id == location_id).values(**values))
             s.commit()
     ctx.progress(done=stats.dirs + stats.files + stats.others, message="done", force=True)
     return stats.as_dict()

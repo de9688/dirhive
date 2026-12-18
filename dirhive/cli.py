@@ -109,9 +109,9 @@ def cmd_index(db: Database, settings: Settings, args) -> int:
         location = s.scalar(select(Location).where(Location.name == args.location))
         if location is None:
             raise SystemExit(f"no location named {args.location}")
+        params = {"location_id": location.id, **({"quick": True} if args.quick else {})}
         job = active_job(s, index_key(location.id)) or enqueue(
-            s, INDEX, {"location_id": location.id}, location_id=location.id,
-            concurrency_key=index_key(location.id))
+            s, INDEX, params, location_id=location.id, concurrency_key=index_key(location.id))
         s.commit()
         job_id = job.id
     print(f"index job {job_id} queued")
@@ -121,7 +121,7 @@ def cmd_index(db: Database, settings: Settings, args) -> int:
             job = s.get(Job, job_id)
             print(f"job {job_id}: {job.state}")
             if job.result:
-                for key in ("dirs", "files", "inserted", "updated", "deleted", "total_size"):
+                for key in ("dirs", "files", "inserted", "updated", "deleted", "total_size", "reused_dirs"):
                     print(f"  {key}: {job.result.get(key)}")
             return 0 if job.state == "succeeded" else 1
     return 0
@@ -171,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("index", help="queue an index job for a location")
     p.add_argument("location", help="location name")
     p.add_argument("--wait", action="store_true", help="run it in this process and wait")
+    p.add_argument("--quick", action="store_true",
+                   help="do not list folders whose own times are unchanged (misses edits inside files)")
     p = sub.add_parser("serve", help="run the API server")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)

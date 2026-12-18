@@ -67,6 +67,7 @@ class Settings:
     ffmpeg: str = "ffmpeg"  # for video thumbnails; "off" turns them off
     sevenzip: str = "7z"  # for 7z, RAR and split archives; "off" turns them off
     archive_timeout_minutes: int = 360  # an extraction running longer is stopped
+    full_index_hours: int = 24  # scheduled scans are quick, but one at least this often is full
     plugins: tuple[str, ...] = ()  # enabled plugins; "*" enables every installed one
     plugin_env: Mapping[str, str] = field(default_factory=dict)  # DIRHIVE_PLUGIN_* variables
     web_dir: Path | None = None  # built web interface; default: the copy inside the package
@@ -86,6 +87,7 @@ class Settings:
             "thumbnail_workers": "DIRHIVE_THUMBNAIL_WORKERS",
             "thumbnail_days": "DIRHIVE_THUMBNAIL_DAYS",
             "archive_timeout_minutes": "DIRHIVE_ARCHIVE_TIMEOUT_MINUTES",
+            "full_index_hours": "DIRHIVE_FULL_INDEX_HOURS",
         }
         for attr, name in ints.items():
             if env.get(name):
