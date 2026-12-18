@@ -207,7 +207,7 @@ const summary = computed(() => {
           </thead>
           <tbody>
             <tr v-for="entry in items" :key="entry.id">
-              <td>
+              <td class="result-cell">
                 <div class="name-cell">
                   <template v-if="entry.kind === 'dir'">
                     <Icon name="folder" class="icon-folder" />

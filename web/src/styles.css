@@ -304,6 +304,8 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
 .search-summary { margin: 8px 0 10px; }
 .chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 10px; border-radius: 999px; background: var(--hover); font-size: 13px; color: var(--muted); }
 .chip strong { color: var(--text); font-weight: 600; }
+/* Takes the width left by the other columns, so long names shorten instead of widening the table. */
+.result-cell { width: 100%; max-width: 0; }
 .result-name { gap: 1px; min-width: 0; display: flex; flex-direction: column; }
 .result-path { font-size: 12px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .result-path:hover { color: var(--accent-strong); text-decoration: underline; }
@@ -312,7 +314,10 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
 /* Space */
 .space-summary { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
 .space-summary .card + .card { margin-top: 0; }
-.space-total { min-width: 200px; }
+.space-total { flex: 1 1 200px; max-width: 360px; }
+.space-disk { flex: 1000 1 300px; }
+.space-disk .row { flex-wrap: wrap; row-gap: 2px; }
+@media (max-width: 640px) { .space-total { max-width: none; } }
 .space-big { font-size: 28px; font-weight: 700; margin: 2px 0; }
 .disk-bar { display: flex; height: 12px; border-radius: 6px; background: var(--hover); overflow: hidden; margin: 12px 0 10px; }
 .disk-bar .here { background: var(--accent); }

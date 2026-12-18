@@ -157,8 +157,8 @@ const disk = computed(() => {
           <div class="space-big">{{ formatSize(overview.folder.size) }}</div>
           <div class="muted">{{ t('files.contents', { files: formatCount(overview.folder.files), dirs: formatCount(overview.folder.dirs) }) }}</div>
         </div>
-        <div v-if="disk" class="card grow">
-          <div class="row"><span class="faint grow">{{ t('space.disk') }}</span>
+        <div v-if="disk" class="card space-disk">
+          <div class="row"><span class="faint grow nowrap">{{ t('space.disk') }}</span>
             <span class="muted">{{ t('space.diskLine', { used: formatSize(disk.used), total: formatSize(disk.total), free: formatSize(disk.free) }) }}</span></div>
           <div class="disk-bar" role="img" :aria-label="t('space.diskLine', { used: formatSize(disk.used), total: formatSize(disk.total), free: formatSize(disk.free) })">
             <div class="here" :style="{ width: width(disk.here, disk.total) }" />
