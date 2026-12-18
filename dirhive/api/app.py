@@ -17,7 +17,8 @@ from ..config import Settings
 from ..db import Database
 from . import errors
 from .deps import Principal, principal
-from .routes import archives, audit, auth, duplicates, files, jobs, locations, preview, search, shares, users
+from .routes import (archives, audit, auth, duplicates, files, jobs, locations, notifications, preview, search,
+                     shares, users)
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 SECURITY_HEADERS = {
@@ -61,7 +62,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         return response
 
     errors.install(app)
-    for module in (auth, users, locations, search, files, preview, archives, duplicates, shares, jobs, audit):
+    for module in (auth, users, locations, search, files, preview, archives, duplicates, shares, jobs, notifications,
+                   audit):
         app.include_router(module.router)
 
     @app.get("/api/health", tags=["meta"])

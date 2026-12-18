@@ -31,8 +31,22 @@ upgrades the database).
   and signs out any of them; administrators can sign a user out everywhere.
 - Database revision 0007: the shares table, the two-step columns of users, and the last
   activity of sign-ins.
+- Notifications: each user can have messages sent to a Telegram chat, through their own
+  bot (the setup finds the chat ID), or to a webhook (DirHive JSON or Slack-style text,
+  signed with HMAC-SHA256 if wanted), when jobs fail, finish after running at least a set
+  time, or are cancelled, for their own jobs or every job they can see, and when files
+  arrive through their share links. Messages wait in the database; the worker sends them
+  within seconds and tries again for about an hour. `DIRHIVE_PUBLIC_URL` adds links to
+  them, `DIRHIVE_TELEGRAM_API` points to another Bot API server, and webhooks reach
+  private addresses only with `DIRHIVE_WEBHOOK_PRIVATE_ADDRESSES`.
+- Database revision 0008: notification channels and the messages to send.
 - New dependency: [segno](https://pypi.org/project/segno/) (BSD) draws the QR code for
   setting up two-step sign-in.
+
+### Changed
+
+- The `job.finished` event is now also sent for jobs given up on because their worker
+  stopped responding, and for queued jobs that are cancelled before they start.
 
 ### Fixed
 

@@ -327,3 +327,62 @@ export interface Page<T> {
   items: T[]
   next_before_id?: number | null
 }
+
+export type ChannelKind = 'telegram' | 'webhook'
+
+export interface ChannelOptions {
+  scope: 'mine' | 'all'
+  failed: boolean
+  succeeded: boolean
+  cancelled: boolean
+  min_minutes: number
+  uploads: boolean
+  language: 'en' | 'zh'
+}
+
+export interface NotificationChannel {
+  id: number
+  kind: ChannelKind
+  name: string
+  enabled: boolean
+  options: ChannelOptions
+  // Never the secrets themselves: the end of the bot token, the webhook's host.
+  target: {
+    chat_id?: string
+    chat_title?: string
+    bot_username?: string
+    token_hint?: string
+    url_hint?: string
+    format?: 'json' | 'slack'
+    has_secret?: boolean
+  }
+  created_at: string
+  updated_at: string
+  last_sent_at: string | null
+  last_error: string
+  last_error_at: string | null
+}
+
+export interface NotificationEntry {
+  id: number
+  topic: 'job' | 'uploads' | 'test'
+  state: 'pending' | 'sending' | 'sent' | 'failed'
+  attempts: number
+  title: string
+  created_at: string
+  sent_at: string | null
+  next_attempt_at: string | null
+  error: string
+}
+
+export interface TelegramChat {
+  id: string
+  type: string
+  title: string
+  username: string
+}
+
+export interface TelegramChats {
+  bot: { username: string; name: string }
+  chats: TelegramChat[]
+}

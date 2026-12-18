@@ -6,6 +6,7 @@ import BrowsersCard from '../components/BrowsersCard.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import NotificationsCard from '../components/NotificationsCard.vue'
 import TwoFactorCard from '../components/TwoFactorCard.vue'
 import { formatDate } from '../format'
 import { errorText, t } from '../i18n'
@@ -128,6 +129,7 @@ watch(() => session.twoFactor?.enabled, () => {
       <div><button class="btn btn-primary" type="submit" :disabled="changing">{{ t('account.changePassword') }}</button></div>
     </form>
 
+    <NotificationsCard v-if="!setupNeeded()" />
     <TwoFactorCard v-if="!setupNeeded()" />
     <BrowsersCard ref="browsers" />
 

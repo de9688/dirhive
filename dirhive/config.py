@@ -8,6 +8,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Mapping
+from urllib.parse import urlsplit
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -49,6 +50,14 @@ def parse_concurrency(value: str) -> dict[str, int]:
 TWO_FACTOR_POLICIES = ("optional", "admins", "all")
 
 
+def _base_url(value: str, name: str) -> str:
+    value = value.strip().rstrip("/")
+    parts = urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.netloc or parts.query or parts.fragment:
+        raise ValueError(f"{name} should be an address like https://files.example.com, got {value!r}")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path
@@ -72,6 +81,9 @@ class Settings:
     sevenzip: str = "7z"  # for 7z, RAR and split archives; "off" turns them off
     archive_timeout_minutes: int = 360  # an extraction running longer is stopped
     full_index_hours: int = 24  # scheduled scans are quick, but one at least this often is full
+    public_url: str = ""  # how people reach DirHive, e.g. https://files.example.com, for links in messages
+    telegram_api: str = "https://api.telegram.org"  # or a local Bot API server, or a relay
+    webhook_private_addresses: bool = False  # let webhooks reach private, loopback and link-local addresses
     plugins: tuple[str, ...] = ()  # enabled plugins; "*" enables every installed one
     plugin_env: Mapping[str, str] = field(default_factory=dict)  # DIRHIVE_PLUGIN_* variables
     web_dir: Path | None = None  # built web interface; default: the copy inside the package
@@ -102,6 +114,7 @@ class Settings:
             "cookie_secure": "DIRHIVE_COOKIE_SECURE",
             "trust_proxy_headers": "DIRHIVE_TRUST_PROXY_HEADERS",
             "thumbnails": "DIRHIVE_THUMBNAILS",
+            "webhook_private_addresses": "DIRHIVE_WEBHOOK_PRIVATE_ADDRESSES",
         }
         for attr, name in bools.items():
             if env.get(name):
@@ -117,6 +130,9 @@ class Settings:
                 raise ValueError(f"DIRHIVE_TWO_FACTOR must be one of {', '.join(TWO_FACTOR_POLICIES)}, "
                                  f"got {env['DIRHIVE_TWO_FACTOR']!r}")
             kw["two_factor"] = policy
+        for attr, name in (("public_url", "DIRHIVE_PUBLIC_URL"), ("telegram_api", "DIRHIVE_TELEGRAM_API")):
+            if env.get(name):
+                kw[attr] = _base_url(env[name], name)
         if env.get("DIRHIVE_FFMPEG"):
             kw["ffmpeg"] = env["DIRHIVE_FFMPEG"]
         if env.get("DIRHIVE_7Z"):

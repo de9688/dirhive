@@ -442,7 +442,8 @@ def test_empty_trash_and_retention(db, two, tree, settings):
         old.deleted_at = old.deleted_at - timedelta(days=31)
         s.commit()
     done = maintenance.run(db.sessions, settings)
-    assert done == {"trash_purged": 1, "uploads_expired": 0, "thumbnails_purged": 0}
+    assert done == {"trash_purged": 1, "uploads_expired": 0, "thumbnails_purged": 0,
+                    "notifications_purged": 0}
     items = admin.get(f"/api/locations/{loc}/trash").json()["items"]
     assert [i["original_path"] for i in items] == ["top.txt"]
     assert maintenance.run(db.sessions, dataclasses.replace(settings, trash_days=0))["trash_purged"] == 0

@@ -7,6 +7,7 @@
   with their temporary files.
 - Thumbnails not shown for ``DIRHIVE_THUMBNAIL_DAYS`` days, and those of deleted
   locations, are deleted.
+- Notifications sent or given up on more than two weeks ago are deleted.
 """
 
 from __future__ import annotations
@@ -33,7 +34,14 @@ def run(sessions: sessionmaker[Session], settings) -> dict:
         "trash_purged": purge_old_trash(sessions, settings.trash_days),
         "uploads_expired": expire_uploads(sessions, settings.upload_expire_hours),
         "thumbnails_purged": purge_thumbnails(sessions, settings),
+        "notifications_purged": _purge_notifications(sessions),
     }
+
+
+def _purge_notifications(sessions: sessionmaker[Session]) -> int:
+    from .notify import purge
+
+    return purge(sessions)
 
 
 def purge_thumbnails(sessions: sessionmaker[Session], settings) -> int:

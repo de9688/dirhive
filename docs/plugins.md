@@ -93,7 +93,7 @@ classes are kept stable for plugins: `topbar`, `content`, `stack`, `section-titl
 ## Events
 
 Sent after the change is saved, in the process that made it: the API server for requests,
-the worker for jobs. Handlers run in that thread, so keep them short; a handler that
+the worker for jobs (the API server when a job is cancelled before it started). Handlers run in that thread, so keep them short; a handler that
 raises is logged and ignored.
 
 | Event | Data |
@@ -101,7 +101,7 @@ raises is logged and ignored.
 | `file.created` | `location_id`, `path`, `kind`, `user_id` (upload, new folder, restore, copy) |
 | `file.moved` | `location_id`, `path`, `to`, `to_location_id`, `user_id` |
 | `file.removed` | `location_id`, `path`, `user_id`, `trashed` |
-| `job.finished` | `job_id`, `kind`, `state`, `location_id` |
+| `job.finished` | `job_id`, `kind`, `state`, `location_id` (also for jobs given up on because their worker stopped responding) |
 
 Changes made outside DirHive are found by the indexer and do not send events.
 

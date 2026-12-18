@@ -151,6 +151,36 @@ def retry(session: Session, job: Job, created_by: int | None) -> Job:
     return new
 
 
+def visible_to(session: Session, user, job: Job) -> bool:
+    """Whether the user may see the job: administrators, whoever started it, and anyone with
+    access to its location; a copy or move also needs access to the location it reads from,
+    whose paths it shows."""
+    from .shares import owner_rank
+
+    if not user.is_active:
+        return False
+    if user.is_admin or job.created_by == user.id:
+        return True
+    if job.location_id is None or owner_rank(session, user, job.location_id) == 0:
+        return False
+    if job.kind == "transfer":
+        source = (job.params or {}).get("source_location_id")
+        return source is not None and owner_rank(session, user, int(source)) > 0
+    return True
+
+
+def announce_finished(sessions, job_id: int, kind: str, state: str, location_id: int | None) -> None:
+    """A job ended: tell plugins, and queue the notifications that want it. Call it after the
+    commit that ended the job."""
+    from . import events, notify
+
+    events.emit("job.finished", job_id=job_id, kind=kind, state=state, location_id=location_id)
+    try:
+        notify.job_finished(sessions, job_id)
+    except Exception:
+        log.exception("could not queue notifications for job %s", job_id)
+
+
 # -- the queue as workers see it -----------------------------------------------------
 
 
@@ -224,14 +254,22 @@ class Queue:
             return s.get(Job, job_id)
 
     def reap(self) -> int:
+        handled, ended = self._reap()
+        for job_id, kind, state, location_id in ended:  # gave up on: tell plugins and channels
+            announce_finished(self.sessions, job_id, kind, state, location_id)
+        return handled
+
+    def _reap(self) -> tuple[int, list[tuple[int, str, str, int | None]]]:
         """Handle running jobs whose worker stopped renewing the lease."""
         now = utcnow()
         handled = 0
         with self.sessions() as s:
             rows = s.execute(
-                select(Job.id, Job.attempts, Job.max_attempts, Job.cancel_requested, Job.lease_owner)
+                select(Job.id, Job.attempts, Job.max_attempts, Job.cancel_requested, Job.lease_owner,
+                       Job.kind, Job.location_id)
                 .where(Job.state == RUNNING, Job.lease_expires_at < now)
             ).all()
+            ended = []
             for r in rows:
                 if r.cancel_requested:
                     state, message = CANCELLED, "cancelled (its worker stopped responding)"
@@ -257,8 +295,10 @@ class Queue:
                 if result.rowcount:
                     add_event(s, r.id, message, level="warning")
                     handled += 1
+                    if state != QUEUED:
+                        ended.append((r.id, r.kind, state, r.location_id))
             s.commit()
-        return handled
+        return handled, ended
 
     def heartbeat(self, job_id: int, worker_id: str) -> tuple[bool, bool]:
         """Renew the lease. Returns (still ours, cancellation requested)."""
@@ -412,6 +452,7 @@ class Worker:
         self.heartbeat_seconds = min(5.0, settings.job_lease_seconds / 3)
         # Leases last job_lease_seconds, so looking for expired ones every few seconds is enough.
         self.reap_seconds = self.heartbeat_seconds
+        self.notify_seconds = 3.0  # how often to send the notifications that are due
         self.stopping = threading.Event()
         self._lock = threading.Lock()
         self._running: dict[int, tuple[threading.Thread, JobContext]] = {}
@@ -423,6 +464,9 @@ class Worker:
         beat = threading.Thread(target=self._heartbeat_loop, args=(heartbeat_stop,),
                                 name="dirhive-heartbeat", daemon=True)
         beat.start()
+        notifier = threading.Thread(target=self._notify_loop, args=(heartbeat_stop,),
+                                    name="dirhive-notify", daemon=True)
+        notifier.start()
         log.info("worker %s started; job kinds: %s", self.worker_id, self.limits)
         try:
             next_maintenance = time.monotonic() + 30
@@ -447,6 +491,7 @@ class Worker:
             self.join(timeout=60)
             heartbeat_stop.set()
             beat.join(timeout=10)
+            notifier.join(timeout=20)
             log.info("worker %s stopped", self.worker_id)
 
     def stop(self) -> None:
@@ -554,6 +599,15 @@ class Worker:
             running = Counter(ctx.kind for _, ctx in self._running.values())
         return [kind for kind, limit in self.limits.items() if running[kind] < limit]
 
+    def _notify_loop(self, stop: threading.Event) -> None:
+        from . import notify
+
+        while not stop.wait(self.notify_seconds):
+            try:
+                notify.send_due(self.sessions, self.settings)
+            except Exception:
+                log.exception("sending notifications failed")
+
     def _heartbeat_loop(self, stop: threading.Event) -> None:
         while not stop.wait(self.heartbeat_seconds):
             self.heartbeat_once()
@@ -585,10 +639,7 @@ class Worker:
                 job = s.get(Job, ctx.job_id)
                 state = job.state if job is not None else "unknown"
             if state in (SUCCEEDED, FAILED, CANCELLED):
-                from . import events
-
-                events.emit("job.finished", job_id=ctx.job_id, kind=ctx.kind, state=state,
-                            location_id=ctx.location_id)
+                announce_finished(self.sessions, ctx.job_id, ctx.kind, state, ctx.location_id)
         except Exception:
             # Could not even record the outcome; the lease will expire and the reaper takes over.
             log.exception("could not record the outcome of job %s", ctx.job_id)

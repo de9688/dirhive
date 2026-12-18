@@ -376,3 +376,59 @@ class AuditEvent(Base):
         Index("ix_audit_action_user", "action", "username", "created_at"),
         Index("ix_audit_action_ip", "action", "ip", "created_at"),
     )
+
+
+NOTIFY_KINDS = ("telegram", "webhook")
+NOTIFICATION_STATES = ("pending", "sending", "sent", "failed")
+
+
+class NotificationChannel(Base):
+    """Somewhere a user's notifications go: a Telegram chat or a webhook.
+
+    ``config`` holds what is needed to send (the bot token, the webhook address): it is a
+    secret and never shown back in full. ``options`` says what to send (see notify.py).
+    """
+
+    __tablename__ = "notification_channels"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    name: Mapped[str] = mapped_column(String(128), default="")
+    config: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    options: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    last_sent_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    last_error_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+
+    __table_args__ = (CheckConstraint("kind IN ('telegram', 'webhook')", name="kind"),)
+
+
+class Notification(Base):
+    """A message waiting to be sent, or sent: the worker sends what is due and retries."""
+
+    __tablename__ = "notifications"
+
+    id: Mapped[int] = mapped_column(BigId, primary_key=True)
+    channel_id: Mapped[int] = mapped_column(
+        ForeignKey("notification_channels.id", ondelete="CASCADE"), index=True
+    )
+    topic: Mapped[str] = mapped_column(String(16))  # job, uploads, test
+    # Messages with the same key are sent as one while the first is still waiting.
+    group_key: Mapped[str | None] = mapped_column(String(128))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    state: Mapped[str] = mapped_column(String(16), default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    # When it is due; while it is being sent, when another worker may take it over.
+    next_attempt_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    sent_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    error: Mapped[str] = mapped_column(Text, default="")
+
+    __table_args__ = (
+        CheckConstraint("state IN ('pending', 'sending', 'sent', 'failed')", name="state"),
+        Index("ix_notifications_due", "state", "next_attempt_at"),
+    )

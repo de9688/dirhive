@@ -37,8 +37,9 @@ for that name. Someone who lost both their phone and their recovery codes can be
 an administrator (Users → Reset two-step sign-in); for the last administrator, run
 `dirhive reset-two-factor USERNAME` on the server, which also ends that user's sign-ins.
 
-**The database holds secrets**: the keys for two-step sign-in and the share links
-themselves (so their owners can copy them again). Keep backups of it as private as the
+**The database holds secrets**: the keys for two-step sign-in, the share links
+themselves (so their owners can copy them again), and the Telegram bot tokens and webhook
+addresses of notifications. Keep backups of it as private as the
 server.
 
 ## Behind a reverse proxy
@@ -87,6 +88,30 @@ locations at the same paths).
 |---|---|---|
 | `DIRHIVE_7Z` | `7z` | The 7-Zip program for 7z, RAR and split archives; `off` for none. It must be 7-Zip 22 or newer, which refuses links that point out of the folder it extracts into: p7zip and older versions are not used, and `7zz` is tried instead. Zip and tar need nothing extra |
 | `DIRHIVE_ARCHIVE_TIMEOUT_MINUTES` | `360` | An extraction running longer is stopped |
+
+## Notifications
+
+Each user sets up their own notifications on the account page: a Telegram chat, through a
+bot they make with @BotFather, or a webhook. They choose what is sent: failed jobs,
+finished jobs that ran at least a few minutes, cancelled jobs, and files uploaded through
+their share links (one message a minute after the last file). Scheduled index runs are
+sent only when they fail.
+
+The worker sends the messages, a few seconds after they are queued; it needs to reach
+`api.telegram.org` and the webhooks. A message that cannot be sent is tried again after
+30 seconds, 2, 10 and 60 minutes, then given up on; answers that will not change (a wrong
+token, a chat the bot cannot write to, a webhook that answers 4xx) give up at once. Each
+channel shows its messages of the last two weeks.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIRHIVE_PUBLIC_URL` | none | The address people use to reach DirHive, such as `https://files.example.com`. Messages then link to the jobs page, or to the folder where the files arrived |
+| `DIRHIVE_TELEGRAM_API` | `https://api.telegram.org` | Where the Telegram Bot API is: a [local Bot API server](https://github.com/tdlib/telegram-bot-api), or a relay where Telegram is blocked |
+| `DIRHIVE_WEBHOOK_PRIVATE_ADDRESSES` | `false` | Let webhooks reach private, loopback and link-local addresses (a chat server on your own network). Off, DirHive looks up each webhook's name before sending and refuses any that points to such an address, so that users cannot make it reach services only the server can see |
+
+Telegram is reached through `HTTPS_PROXY` (and `NO_PROXY`) when they are set; webhooks
+are not, because DirHive connects to the very address it checked. Redirects are not
+followed.
 
 ## Web interface
 

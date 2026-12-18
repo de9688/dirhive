@@ -44,6 +44,10 @@ web interface and a REST API, for several users with access per folder.
   date, a password and a download limit if you like, or make a link that collects files
   from others into a folder. Links survive renames and moves, and the owner sees how often
   each was used.
+- **Notifications**: a message on Telegram (through your own bot) or at a webhook (JSON,
+  or Slack-style text) when a job fails, when one finishes after running a while, or when
+  files arrive through your share links. Each user sets up their own on the account page;
+  messages that cannot be sent are tried again.
 - **Space analysis**: for any folder, what takes the space (folder totals include
   everything below them), the disk's free space, totals by file type and extension, the
   largest files and the files not changed for one to five years.
@@ -165,7 +169,8 @@ DirHive 是一款自托管的文件管理和索引系统，面向本地盘很大
 压缩包（zip、tar 直接读，7z、RAR 和分卷需要 7-Zip；包内浏览、预览，后台解压，链接和不安全的文件名不会解压出来，
 不覆盖已有文件，加密的只提示、不打开）；重复文件（按内容查找，多余副本移到回收站或换成硬链接，动手前逐字节再比一次）；
 分享链接（文件或文件夹发给没有账号的人，可设有效期、密码、下载次数；也可以生成「收集文件」链接让别人上传到指定文件夹，
-看不到已有文件、不覆盖；重命名和移动后链接照常可用）；按文件名搜索（整个位置或某个文件夹，可按类型、大小、修改时间筛选，结果里直接预览、下载或打开所在文件夹，几百万个文件也不到一秒）；
+看不到已有文件、不覆盖；重命名和移动后链接照常可用）；
+任务通知（任务失败、较长的任务完成、有人通过分享链接传文件时，发到自己的 Telegram 机器人或 Webhook，发不出去会重试）；按文件名搜索（整个位置或某个文件夹，可按类型、大小、修改时间筛选，结果里直接预览、下载或打开所在文件夹，几百万个文件也不到一秒）；
 空间分析（文件夹按大小排序、磁盘剩余、按类型和扩展名统计、最大的文件、很久没动过的文件）；
 定时重新建立索引（每个位置单独设置，没改动的文件夹直接跳过，每天至少完整检查一次）；
 大文件分片续传和断点下载；不跟随符号链接的安全文件访问；只写变化的增量索引；带租约和心跳的任务队列；

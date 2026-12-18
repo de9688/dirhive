@@ -28,6 +28,7 @@ above it. A password can also be sent in an X-Share-Password header, for scripts
 from __future__ import annotations
 
 import hmac
+import logging
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -38,7 +39,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from ... import events, index_ops, shares
+from ... import events, index_ops, notify, shares
 from ...models import AuditEvent, Location, Share, UploadSession, User
 from ...paths import PathError, join, normalize
 from ...preview import TEXT_DEFAULT, TEXT_MAX, thumbnail_kinds
@@ -53,6 +54,8 @@ from ..out import entry_out
 from .files import _UPLOAD_BUFFER, _check_limit, _name
 from .locations import file_response, folder_page, zip_response
 from .preview import text_of, thumb_response
+
+log = logging.getLogger("dirhive.shares")
 
 router = APIRouter(tags=["shares"])
 
@@ -514,6 +517,11 @@ def _finish(request: Request, s: Session, share: Share, location: Location, uplo
     s.commit()
     events.emit("file.created", location_id=location.id, path=info.path, kind="file",
                 user_id=share.created_by, share_id=share.id)
+    try:
+        notify.share_upload(s, share, _relative(share, info.path), info.size)
+    except Exception:  # the file is saved; a missing message must not fail the upload
+        s.rollback()
+        log.exception("could not queue the notification for an upload to share %s", share.id)
     return {"name": _relative(share, info.path), "size": info.size}
 
 

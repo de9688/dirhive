@@ -14,6 +14,7 @@ from ... import jobs as jobqueue
 from ... import plugins
 from ...archives import EXTRACT
 from ...duplicates import RESOLVE, SCAN
+from ...jobs import visible_to
 from ...models import Grant, Job, JobEvent
 from ...tasks import INDEX, TRANSFER
 from ..deps import RANK, Principal, access_rank, audit, db_session, load_location, principal
@@ -24,16 +25,7 @@ router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
 
 def _can_see(s: Session, p: Principal, job: Job) -> bool:
-    """Admins, whoever started the job, and anyone with access to its location; a copy or
-    move also needs access to the location it reads from, whose paths it shows."""
-    if p.user.is_admin or job.created_by == p.user.id:
-        return True
-    if job.location_id is None or access_rank(s, p.user, job.location_id) == 0:
-        return False
-    if job.kind == TRANSFER:
-        source = (job.params or {}).get("source_location_id")
-        return source is not None and access_rank(s, p.user, int(source)) > 0
-    return True
+    return visible_to(s, p.user, job)
 
 
 def _load(s: Session, p: Principal, job_id: int, *, manage: bool = False) -> Job:
@@ -133,6 +125,8 @@ def cancel_job(job_id: int, request: Request, p: Principal = Depends(principal),
     jobqueue.request_cancel(s, job)
     audit(request, s, "job.cancel", p.user, target_type="job", target_id=job.id)
     s.commit()
+    if job.state == jobqueue.CANCELLED:  # it had not started: no worker will report it
+        jobqueue.announce_finished(request.app.state.db.sessions, job.id, job.kind, job.state, job.location_id)
     return job_out(job)
 
 

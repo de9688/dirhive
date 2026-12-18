@@ -173,6 +173,43 @@ The browsers signed in: `GET /api/auth/sessions`, `DELETE /api/auth/sessions/{id
 `POST /api/auth/sessions/end-others`. Administrators: `POST /api/users/{id}/2fa/reset`
 and `POST /api/users/{id}/sign-out`.
 
+## Notifications
+
+Each user's own channels, under `/api/notifications`; nobody else sees them, administrators
+included. `GET /channels` lists them. `POST /channels` makes one, with `kind`
+(`telegram` or `webhook`), a `name`, `options`, and either
+`"telegram": {"bot_token": ..., "chat_id": ...}` or
+`"webhook": {"url": ..., "format": "json" | "slack", "secret": ...}`. `PATCH
+/channels/{id}` changes what it is given (a webhook `secret` of `""` removes it),
+`DELETE /channels/{id}` deletes it. Answers never contain the bot token, the webhook's
+path or its secret.
+
+```json
+"options": {"scope": "mine", "failed": true, "succeeded": true, "min_minutes": 1,
+            "cancelled": false, "uploads": true, "language": "en"}
+```
+
+`scope` is `mine` (jobs the user started) or `all` (every job they can see).
+`POST /channels/{id}/test` sends a test message at once and answers `502 delivery_failed`
+with the reason when it does not go; `GET /channels/{id}/history` lists the latest
+messages and their state. `POST /telegram/chats` with `bot_token` (or the `channel_id` of a
+saved channel) lists the chats that wrote to the bot lately, to find the chat ID.
+
+A webhook gets a `POST` with this JSON (with `"format": "slack"`, only `{"text": ...}`):
+
+```json
+{"event": "job.finished", "channel": "Team chat",
+ "text": "✅ Copy finished\n3 items: Photos → Backup / 2026\n…",
+ "url": "https://files.example.com/jobs",
+ "data": {"job_id": 42, "kind": "transfer", "op": "copy", "state": "succeeded",
+          "location_id": 1, "location": "Photos", "seconds": 75, "...": "..."}}
+```
+
+`event` is `job.finished`, `share.uploads` or `test`. With a secret, the request carries
+`X-DirHive-Signature: sha256=` and the hex HMAC-SHA256 of the body. Any `2xx` answer is a
+success; `408`, `425`, `429` and `5xx` are tried again (after `Retry-After`, if given);
+anything else, redirects included, gives up.
+
 ## Jobs
 
 Long work (indexing, copies and moves between disks or locations, extraction, duplicate
