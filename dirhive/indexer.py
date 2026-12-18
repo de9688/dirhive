@@ -1,0 +1,394 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+"""The indexer: walks a location and writes only what changed.
+
+Each folder's children are compared with what the database already has, by kind, size,
+times, device, inode, link count and mode. New entries are inserted, changed ones updated,
+missing ones deleted (a missing folder takes its whole subtree with it). Folder totals
+(size, file and folder counts below it) are rebuilt bottom-up during the same walk and
+written only when they differ. A rescan of an unchanged tree writes nothing.
+
+Work is committed folder by folder, so the API keeps serving reads, and a cancelled run
+leaves a consistent index: finished folders are up to date, and the totals of folders
+that were not finished keep their previous values.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from dataclasses import asdict, dataclass, field
+from collections.abc import Callable
+
+from sqlalchemy import and_, delete, func, insert, or_, select, update
+from sqlalchemy.orm import Session, sessionmaker
+
+from .models import Entry
+from .paths import join, normalize
+from .storage.base import EntryInfo, StorageAdapter, StorageError
+from .types import utcnow
+
+_COMPARED = ("kind", "size", "mtime_ns", "ctime_ns", "dev", "inode", "nlink", "mode")
+_CHILD_COLUMNS = (
+    Entry.id, Entry.name, Entry.path, Entry.size, Entry.tree_files, Entry.tree_dirs,
+    Entry.kind, Entry.mtime_ns, Entry.ctime_ns, Entry.dev, Entry.inode, Entry.nlink, Entry.mode,
+)
+_PROBLEM_SAMPLES = 20
+_DELETE_CHUNK = 500
+
+
+def _i64(value: int) -> int:
+    """Fit an unsigned 64-bit number (device, inode) into a signed BIGINT."""
+    return value - (1 << 64) if value >= (1 << 63) else value
+
+
+def _utf8(name: str) -> bool:
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _values(info: EntryInfo) -> dict:
+    return {
+        "kind": info.kind,
+        "size": 0 if info.kind == "dir" else info.size,
+        "mtime_ns": info.mtime_ns,
+        "ctime_ns": info.ctime_ns,
+        "dev": _i64(info.dev),
+        "inode": _i64(info.inode),
+        "nlink": info.nlink,
+        "mode": info.mode,
+    }
+
+
+def _differs(row, values: dict) -> bool:
+    for key in _COMPARED:
+        if key == "size" and values["kind"] == "dir":
+            continue  # a folder's size is its subtree total, maintained separately
+        if getattr(row, key) != values[key]:
+            return True
+    return False
+
+
+@dataclass
+class IndexStats:
+    dirs: int = 0
+    files: int = 0
+    others: int = 0
+    inserted: int = 0
+    updated: int = 0
+    deleted: int = 0
+    total_size: int = 0
+    skipped_names: int = 0
+    skipped_mounts: int = 0
+    unreadable_dirs: int = 0
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def writes(self) -> int:
+        return self.inserted + self.updated + self.deleted
+
+    def note(self, message: str) -> None:
+        if len(self.problems) < _PROBLEM_SAMPLES:
+            self.problems.append(message)
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class _Frame:
+    path: str
+    entry_id: int
+    old: tuple[int, int, int]  # stored (size, tree_files, tree_dirs)
+    size: int = 0
+    files: int = 0
+    dirs: int = 0
+    pending: list[_Frame] | None = None
+    keep_old: bool = False
+
+    def add(self, child: _Frame) -> None:
+        self.size += child.size
+        self.files += child.files
+        self.dirs += child.dirs
+
+
+class Indexer:
+    def __init__(
+        self,
+        sessions: sessionmaker[Session],
+        location_id: int,
+        adapter: StorageAdapter,
+        *,
+        check: Callable[[], None] | None = None,
+        progress: Callable[[IndexStats, str], None] | None = None,
+        one_filesystem: bool = True,
+        commit_seconds: float = 1.0,
+        commit_rows: int = 5000,
+        path: str = "",
+    ):
+        self.start = normalize(path)
+        self.sessions = sessions
+        self.location_id = location_id
+        self.adapter = adapter
+        self.check = check or (lambda: None)
+        self.progress = progress
+        self.one_filesystem = one_filesystem
+        self.commit_seconds = commit_seconds
+        self.commit_rows = commit_rows
+        self.stats = IndexStats()
+
+    # -- driver -------------------------------------------------------------------
+
+    def run(self) -> IndexStats:
+        root_info = self.adapter.stat("")
+        if root_info.kind != "dir":
+            raise StorageError("", "the location root is not a folder", code="not_a_directory")
+        self.root_dev = root_info.dev
+        start_info = self.adapter.stat(self.start) if self.start else root_info
+        if start_info.kind != "dir":
+            raise StorageError(self.start, "not a folder", code="not_a_directory", status=400)
+        self.now = utcnow()
+        self.session = self.sessions()
+        self._uncommitted = 0
+        self._last_commit = self._last_report = time.monotonic()
+        try:
+            root = self._sync_root(start_info)
+            stack = [root]
+            while stack:
+                frame = stack[-1]
+                if frame.pending is None:
+                    self._check()
+                    frame.pending = self._sync_children(frame)
+                    self._report(frame.path)
+                if frame.pending:
+                    stack.append(frame.pending.pop())
+                    continue
+                stack.pop()
+                self._finish(frame)
+                if stack:
+                    stack[-1].add(frame)
+            self.stats.total_size = root.size
+            if self.start:
+                # Only part of the tree was walked: pass the change on to the folders above it.
+                from .index_ops import adjust_ancestors
+
+                adjust_ancestors(self.session, self.location_id, self.start,
+                                 root.size - root.old[0], root.files - root.old[1],
+                                 root.dirs - root.old[2])
+            self.session.commit()
+        except BaseException:
+            self.session.rollback()
+            raise
+        finally:
+            self.session.close()
+        if self.progress:
+            self.progress(self.stats, "")
+        return self.stats
+
+    def _check(self) -> None:
+        try:
+            self.check()
+        except BaseException:
+            # Stopping between folders: everything done so far is consistent, keep it.
+            self.session.commit()
+            raise
+
+    def _report(self, path: str) -> None:
+        if self.progress and time.monotonic() - self._last_report >= 1.0:
+            self._last_report = time.monotonic()
+            self.progress(self.stats, path)
+
+    def _maybe_commit(self) -> None:
+        if (
+            self._uncommitted >= self.commit_rows
+            or time.monotonic() - self._last_commit >= self.commit_seconds
+        ):
+            self.session.commit()
+            self._uncommitted = 0
+            self._last_commit = time.monotonic()
+
+    # -- one folder ---------------------------------------------------------------
+
+    def _sync_root(self, info: EntryInfo) -> _Frame:
+        s = self.session
+        row = s.execute(
+            select(*_CHILD_COLUMNS).where(Entry.location_id == self.location_id, Entry.path == self.start)
+        ).first()
+        values = _values(info)
+        if row is None and self.start:
+            raise StorageError(self.start, "this folder is not in the index yet", code="not_indexed",
+                               status=404)
+        if row is None:
+            entry_id = s.execute(
+                insert(Entry).values(
+                    location_id=self.location_id, parent_id=None, path="", name="", ext="",
+                    sort_group=0, tree_files=0, tree_dirs=0, indexed_at=self.now, **values,
+                ).returning(Entry.id)
+            ).scalar_one()
+            self.stats.inserted += 1
+            return _Frame("", entry_id, (0, 0, 0))
+        if _differs(row, values):
+            values.pop("size")
+            self._update(row.id, values)
+        return _Frame(self.start, row.id, (row.size, row.tree_files, row.tree_dirs))
+
+    def _new_row(self, parent: _Frame, info: EntryInfo, values: dict) -> dict:
+        is_dir = values["kind"] == "dir"
+        ext = "" if values["kind"] != "file" else os.path.splitext(info.name)[1][1:].lower()[:32]
+        return {
+            "location_id": self.location_id,
+            "parent_id": parent.entry_id,
+            "path": join(parent.path, info.name),
+            "name": info.name,
+            "ext": ext,
+            "sort_group": 0 if is_dir else 1,
+            "tree_files": 0,
+            "tree_dirs": 0,
+            "indexed_at": self.now,
+            **values,
+        }
+
+    def _sync_children(self, frame: _Frame) -> list[_Frame]:
+        s = self.session
+        try:
+            listing = list(self.adapter.list_dir(frame.path))
+        except StorageError as exc:
+            # Leave what we knew about this folder alone and reuse its old totals.
+            self.stats.unreadable_dirs += 1
+            self.stats.note(f"{frame.path or '/'}: {exc.message}")
+            frame.keep_old = True
+            return []
+
+        stored = {r.name: r for r in s.execute(
+            select(*_CHILD_COLUMNS).where(Entry.parent_id == frame.entry_id)
+        )}
+        seen: set[str] = set()
+        inserts: list[dict] = []
+        updates: list[dict] = []
+        dir_updates: list[dict] = []
+        doomed_trees: list[str] = []
+        doomed_ids: list[int] = []
+        dirs: dict[str, tuple[EntryInfo, object]] = {}  # name -> (info, stored row or None)
+
+        for info in listing:
+            name = info.name
+            if not _utf8(name):
+                self.stats.skipped_names += 1
+                self.stats.note(f"{frame.path or '/'}: skipped a name that is not valid UTF-8")
+                continue
+            seen.add(name)
+            values = _values(info)
+            kind = values["kind"]
+            row = stored.get(name)
+            if row is not None and (row.kind == "dir") != (kind == "dir"):
+                # A folder became a file or the other way round: replace the entry.
+                if row.kind == "dir":
+                    doomed_trees.append(row.path)
+                else:
+                    doomed_ids.append(row.id)
+                row = None
+            if row is None:
+                inserts.append(self._new_row(frame, info, values))
+            elif _differs(row, values):
+                if kind == "dir":
+                    values.pop("size")
+                    dir_updates.append({"id": row.id, **values, "indexed_at": self.now})
+                else:
+                    updates.append({"id": row.id, **values, "indexed_at": self.now})
+            if kind == "dir":
+                self.stats.dirs += 1
+                frame.dirs += 1
+                dirs[name] = (info, row)
+            elif kind == "file":
+                self.stats.files += 1
+                frame.files += 1
+                frame.size += info.size
+            else:
+                self.stats.others += 1
+
+        for name, row in stored.items():
+            if name not in seen:
+                if row.kind == "dir":
+                    doomed_trees.append(row.path)
+                else:
+                    doomed_ids.append(row.id)
+
+        # Deletes first, so a replaced entry's path is free for its new row.
+        for path in doomed_trees:
+            self._delete_tree(path, include_self=True)
+        for i in range(0, len(doomed_ids), _DELETE_CHUNK):
+            chunk = doomed_ids[i : i + _DELETE_CHUNK]
+            result = s.execute(
+                delete(Entry).where(Entry.id.in_(chunk)).execution_options(synchronize_session=False)
+            )
+            self.stats.deleted += result.rowcount
+        new_ids: dict[str, int] = {}
+        if inserts:
+            result = s.execute(insert(Entry).returning(Entry.id, Entry.name), inserts)
+            new_ids = {name: entry_id for entry_id, name in result}
+            self.stats.inserted += len(inserts)
+        for batch in (updates, dir_updates):
+            if batch:
+                s.execute(update(Entry), batch)
+                self.stats.updated += len(batch)
+        self._uncommitted += len(inserts) + len(updates) + len(dir_updates) + len(doomed_ids)
+
+        children: list[_Frame] = []
+        for name, (info, row) in dirs.items():
+            path = join(frame.path, name)
+            if row is None:
+                child = _Frame(path, new_ids[name], (0, 0, 0))
+            else:
+                child = _Frame(path, row.id, (row.size, row.tree_files, row.tree_dirs))
+            if self.one_filesystem and info.dev != self.root_dev:
+                # Another filesystem is mounted here: record the folder, don't go inside.
+                self.stats.skipped_mounts += 1
+                self.stats.note(f"{path}: another filesystem is mounted here; not indexed")
+                if row is not None:
+                    self._delete_tree(path, include_self=False)
+                child.pending = []
+            children.append(child)
+        # Walk children in name order (the stack pops from the end).
+        children.sort(key=lambda c: c.path, reverse=True)
+        self._maybe_commit()
+        return children
+
+    def _finish(self, frame: _Frame) -> None:
+        if frame.keep_old:
+            frame.size, frame.files, frame.dirs = frame.old
+            return
+        totals = (frame.size, frame.files, frame.dirs)
+        if totals != frame.old:
+            self._update(frame.entry_id, {
+                "size": frame.size, "tree_files": frame.files, "tree_dirs": frame.dirs,
+            })
+            self._maybe_commit()
+
+    # -- writes -----------------------------------------------------------------
+
+    def _update(self, entry_id: int, values: dict) -> None:
+        self.session.execute(
+            update(Entry)
+            .where(Entry.id == entry_id)
+            .values(indexed_at=self.now, **values)
+            .execution_options(synchronize_session=False)
+        )
+        self.stats.updated += 1
+        self._uncommitted += 1
+
+    def _delete_tree(self, path: str, *, include_self: bool) -> None:
+        # Byte order: every path under "a/b" sorts between "a/b/" and "a/b0".
+        below = and_(Entry.path >= path + "/", Entry.path < path + "0")
+        condition = and_(Entry.location_id == self.location_id,
+                         or_(Entry.path == path, below) if include_self else below)
+        # Count first: the parent_id cascade removes children before the DELETE reaches them,
+        # so the statement's own row count is too low.
+        count = self.session.scalar(select(func.count()).select_from(Entry).where(condition))
+        self.session.execute(
+            delete(Entry).where(condition).execution_options(synchronize_session=False)
+        )
+        self.stats.deleted += count
+        self._uncommitted += count

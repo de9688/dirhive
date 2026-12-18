@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Shapes of API responses.
+
+export type Access = 'read' | 'write' | 'manage'
+export type EntryKind = 'dir' | 'file' | 'symlink' | 'other'
+export type JobState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+
+export interface User {
+  id: number
+  username: string
+  display_name: string
+  is_admin: boolean
+  is_active: boolean
+  created_at: string
+  permissions: string[]
+}
+
+export interface Grant {
+  location_id: number
+  location?: string
+  level: Access
+}
+
+export interface Location {
+  id: number
+  name: string
+  kind: string
+  enabled: boolean
+  access: Access
+  last_indexed_at: string | null
+  size: number | null
+  files: number | null
+  dirs: number | null
+  index_job_id: number | null
+  root?: string
+  options?: { one_filesystem?: boolean }
+}
+
+export type PreviewKind = 'image' | 'video' | 'audio' | 'pdf' | 'text'
+
+export interface Entry {
+  id: number
+  path: string
+  name: string
+  kind: EntryKind
+  ext: string
+  preview: PreviewKind | null
+  thumb: 'image' | 'video' | null
+  archive: 'zip' | 'tar' | '7z' | 'rar' | null
+  size: number
+  files: number | null
+  dirs: number | null
+  mtime: string
+  mtime_ns: number
+  nlink: number
+  indexed_at: string
+}
+
+export interface Listing {
+  parent: Entry
+  items: Entry[]
+  next_cursor: string | null
+}
+
+export interface Job {
+  id: number
+  kind: string
+  state: JobState
+  params: {
+    location_id?: number
+    path?: string
+    op?: 'copy' | 'move'
+    source_location_id?: number
+    target_location_id?: number
+    target?: string
+    dest?: string
+    into_folder?: boolean
+    keep?: string
+    others?: string[]
+    action?: 'trash' | 'link'
+    paths?: string[]
+  }
+  result: Record<string, unknown> | null
+  error: string
+  progress: { done: number | null; total: number | null; message: string }
+  location_id: number | null
+  created_by: number | null
+  attempts: number
+  max_attempts: number
+  cancel_requested: boolean
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+  updated_at: string
+}
+
+export interface JobEvent {
+  id: number
+  created_at: string
+  level: string
+  message: string
+}
+
+export interface TrashItem {
+  id: number
+  original_path: string
+  name: string
+  kind: EntryKind
+  size: number
+  files: number
+  deleted_by: number | null
+  deleted_at: string
+}
+
+export interface Token {
+  id: number
+  name: string
+  prefix: string
+  created_at: string
+  last_used_at: string | null
+  expires_at: string | null
+  token?: string
+}
+
+export interface AuditEvent {
+  id: number
+  created_at: string
+  user_id: number | null
+  username: string
+  action: string
+  outcome: string
+  target_type: string
+  target_id: string
+  ip: string
+  request_id: string
+  details: Record<string, unknown>
+}
+
+export interface TransferItem {
+  path: string
+  state: 'pending' | 'copied' | 'done' | 'skipped' | 'failed'
+  to?: string
+  error?: { code: string; message: string }
+  not_copied?: number
+}
+
+export interface ArchiveEntry {
+  path: string
+  kind: 'dir' | 'file' | 'link' | 'special'
+  size: number
+  mtime: string | null
+  encrypted: boolean
+}
+
+export interface ArchiveListing {
+  format: string
+  volumes: string[]
+  encrypted: boolean
+  truncated: boolean
+  entries: ArchiveEntry[]
+  files: number
+  total_size: number
+  encrypted_entries: number
+}
+
+export interface ExtractResult {
+  target?: string
+  created?: string[]
+  files?: number
+  dirs?: number
+  bytes?: number
+  skipped?: [string, string][]
+  skipped_count?: number
+  errors?: string[]
+  error?: { code: string; message: string }
+}
+
+export interface DuplicateItem {
+  path: string
+  name: string
+  mtime_ns: number
+  linked: boolean
+  copy: number
+}
+
+export interface DuplicateGroup {
+  hash: string
+  size: number
+  copies: number
+  files: number
+  wasted: number
+  items: DuplicateItem[]
+}
+
+export interface DuplicateList {
+  groups: number
+  files: number
+  wasted_bytes: number
+  items: DuplicateGroup[]
+  scan: Job | null
+  last_scan: Job | null
+}
+
+export interface TransferResult {
+  op: 'copy' | 'move'
+  items: TransferItem[]
+  done?: number
+  skipped?: number
+  failed?: number
+  bytes?: number
+}
+
+export interface OpResult {
+  path: string
+  ok: boolean
+  queued?: boolean
+  to?: string
+  trash_id?: number
+  error?: { code: string; message: string }
+}
+
+export interface Page<T> {
+  items: T[]
+  next_before_id?: number | null
+}

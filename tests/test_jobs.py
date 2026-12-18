@@ -1,0 +1,232 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+import dataclasses
+import threading
+import time
+from contextlib import contextmanager
+from datetime import timedelta
+
+from sqlalchemy import event, select, update
+
+from dirhive.jobs import Queue, Worker, enqueue, request_cancel, retry
+from dirhive.models import Job, JobEvent
+from dirhive.types import utcnow
+
+
+def job(db, job_id) -> Job:
+    with db.sessions() as s:
+        return s.get(Job, job_id)
+
+
+def events(db, job_id) -> list[str]:
+    with db.sessions() as s:
+        return list(s.scalars(select(JobEvent.message).where(JobEvent.job_id == job_id).order_by(JobEvent.id)))
+
+
+def queue(db, **kw) -> int:
+    with db.sessions() as s:
+        j = enqueue(s, kw.pop("kind", "demo"), kw.pop("params", {}), **kw)
+        s.commit()
+        return j.id
+
+
+def expire(db, job_id):
+    with db.sessions() as s:
+        s.execute(update(Job).where(Job.id == job_id).values(lease_expires_at=utcnow() - timedelta(seconds=1)))
+        s.commit()
+
+
+@contextmanager
+def recorded_sql(db):
+    """The first word of every statement the engine sends while the block runs."""
+    seen: list[str] = []
+
+    def record(conn, cursor, statement, params, context, executemany):
+        seen.append(statement.split(None, 1)[0].upper())
+
+    event.listen(db.engine, "before_cursor_execute", record)
+    try:
+        yield seen
+    finally:
+        event.remove(db.engine, "before_cursor_execute", record)
+
+
+def test_job_runs_and_records_result(db, settings):
+    def demo(ctx, params):
+        ctx.progress(1, 1, "half way", force=True)
+        return {"double": params["n"] * 2}
+
+    jid = queue(db, params={"n": 21})
+    assert Worker(db, settings, handlers={"demo": demo}).run_until_idle() == 1
+    j = job(db, jid)
+    assert (j.state, j.result, j.attempts, j.lease_owner) == ("succeeded", {"double": 42}, 1, None)
+    assert (j.progress_done, j.message) == (1, "half way")
+    assert j.started_at <= j.finished_at
+    assert events(db, jid)[0] == "queued" and events(db, jid)[-1] == "finished"
+
+
+def test_errors_fail_the_job(db, settings):
+    def broken(ctx, params):
+        raise ValueError("boom")
+
+    jid = queue(db, kind="broken")
+    Worker(db, settings, handlers={"broken": broken}).run_until_idle()
+    j = job(db, jid)
+    assert j.state == "failed" and j.error == "ValueError: boom" and j.attempts == 1
+
+
+def test_same_concurrency_key_never_runs_twice(db):
+    q = Queue(db.sessions, 60)
+    a = queue(db, concurrency_key="k")
+    b = queue(db, concurrency_key="k")
+    c = queue(db)
+    assert q.claim("w1", ["demo"]).id == a
+    assert q.claim("w2", ["demo"]).id == c  # b waits: its key is busy
+    assert q.claim("w3", ["demo"]) is None
+    assert q.finish(a, "w1", "succeeded")
+    assert q.claim("w3", ["demo"]).id == b
+
+
+def test_priority_then_age(db):
+    q = Queue(db.sessions, 60)
+    low = queue(db)
+    high = queue(db, priority=5)
+    assert q.claim("w", ["demo"]).id == high
+    assert q.claim("w", ["demo"]).id == low
+
+
+def test_lost_lease_requeues_then_gives_up(db):
+    q = Queue(db.sessions, 60)
+    jid = queue(db, max_attempts=2)
+    assert q.claim("w1", ["demo"]).id == jid
+    expire(db, jid)
+    assert q.reap() == 1
+    assert (job(db, jid).state, job(db, jid).attempts) == ("queued", 1)
+    assert q.claim("w2", ["demo"]).id == jid
+    assert not q.finish(jid, "w1", "succeeded")  # the first worker no longer owns it
+    assert q.heartbeat(jid, "w1") == (False, False)
+    expire(db, jid)
+    q.reap()
+    j = job(db, jid)
+    assert j.state == "failed" and "gave up after 2 attempts" in j.error
+
+
+def test_cancel_queued_job_at_once(db):
+    jid = queue(db)
+    with db.sessions() as s:
+        j = request_cancel(s, s.get(Job, jid))
+        s.commit()
+        assert j.state == "cancelled"
+    assert Queue(db.sessions).claim("w", ["demo"]) is None
+
+
+def _slow(started: threading.Event):
+    def handler(ctx, params):
+        started.set()
+        for _ in range(1000):
+            ctx.check()
+            time.sleep(0.01)
+        return {}
+    return handler
+
+
+def test_cancel_running_job(db, settings):
+    started = threading.Event()
+    worker = Worker(db, settings, handlers={"slow": _slow(started)})
+    jid = queue(db, kind="slow")
+    assert worker.start_available() == 1
+    assert started.wait(5)
+    with db.sessions() as s:
+        request_cancel(s, s.get(Job, jid))
+        s.commit()
+    worker.heartbeat_once()  # the heartbeat brings the cancellation to the job
+    assert worker.join(timeout=10)
+    assert job(db, jid).state == "cancelled"
+
+
+def test_stopping_worker_requeues_without_using_an_attempt(db, settings):
+    started = threading.Event()
+    worker = Worker(db, settings, handlers={"slow": _slow(started)})
+    jid = queue(db, kind="slow")
+    worker.start_available()
+    assert started.wait(5)
+    worker.stop()
+    assert worker.join(timeout=10)
+    j = job(db, jid)
+    assert (j.state, j.attempts, j.lease_owner) == ("queued", 0, None)
+
+
+def test_retry_makes_a_new_job(db):
+    jid = queue(db, concurrency_key="k", params={"x": 1})
+    q = Queue(db.sessions)
+    q.claim("w", ["demo"])
+    q.finish(jid, "w", "failed", error="nope")
+    with db.sessions() as s:
+        new = retry(s, s.get(Job, jid), None)
+        s.commit()
+        assert (new.kind, new.params, new.concurrency_key, new.state) == ("demo", {"x": 1}, "k", "queued")
+    assert f"retried as job {new.id}" in events(db, jid)
+
+
+def test_idle_worker_makes_one_read_per_round(db, settings):
+    worker = Worker(db, settings, handlers={kind: lambda ctx, params: {} for kind in "abcde"})
+    worker.start_available()  # the first round may open the connection
+    with recorded_sql(db) as seen:
+        assert worker.start_available() == 0
+    # One query for all five kinds, and a read: on SQLite an UPDATE would take the write lock.
+    assert seen == ["SELECT"]
+
+
+def test_claim_does_not_write_while_the_only_job_waits_for_its_key(db):
+    q = Queue(db.sessions)
+    first = queue(db, concurrency_key="k")
+    assert q.claim("w", ["demo"]).id == first
+    queue(db, concurrency_key="k")
+    with recorded_sql(db) as seen:
+        assert q.claim("w", ["demo"]) is None
+    assert seen == ["SELECT"]
+
+
+def test_one_pass_fills_every_kind_up_to_its_limit(db, settings):
+    release = threading.Event()
+
+    def wait(ctx, params):
+        release.wait(10)
+        return {}
+
+    settings = dataclasses.replace(settings, worker_concurrency={"a": 1, "b": 2})
+    worker = Worker(db, settings, handlers={"a": wait, "b": wait})
+    ids = {kind: [queue(db, kind=kind) for _ in range(3)] for kind in ("a", "b")}
+    try:
+        assert worker.start_available() == 3
+        assert worker.start_available() == 0
+        running = {kind: [job(db, i).state for i in jids].count("running") for kind, jids in ids.items()}
+        assert running == {"a": 1, "b": 2}
+    finally:
+        release.set()
+        assert worker.join(timeout=10)
+
+
+def test_worker_loop_looks_for_expired_leases_every_few_seconds(db, settings):
+    worker = Worker(db, settings, handlers={"demo": lambda ctx, params: {}}, poll_seconds=0.01)
+    worker.reap_seconds = 60
+    calls = {"reap": 0, "rounds": 0}
+    reap, start = worker.queue.reap, worker.start_available
+
+    def counted_reap():
+        calls["reap"] += 1
+        return reap()
+
+    def counted_start():
+        calls["rounds"] += 1
+        return start()
+
+    worker.queue.reap = counted_reap
+    worker.start_available = counted_start
+    loop = threading.Thread(target=worker.run_forever)
+    loop.start()
+    time.sleep(0.3)
+    worker.stop()
+    loop.join(timeout=10)
+    assert calls["reap"] == 1
+    assert calls["rounds"] > 5

@@ -1,0 +1,150 @@
+# DirHive
+
+DirHive is a self-hosted file manager and indexer for servers with large local disks:
+hundreds of thousands to millions of files, browsed and sorted without waiting, through a
+web interface and a REST API, for several users with access per folder.
+
+> **Status: 0.1, the first release.** Until 1.0 the API and the database schema may
+> change between minor versions. `dirhive migrate` (run by the Docker image on start)
+> brings the database up to date; read the [changelog](CHANGELOG.md) before upgrading.
+
+## Features
+
+- **Web interface** (Vue 3, English and Chinese, light and dark, works on phones): browse
+  with folder sizes, sort, select, upload files or whole folders (by button or drag and
+  drop, with a choice when a name is taken), new folder, rename, move and copy (also to
+  another location, with progress and cancel), move to trash, restore, empty the trash,
+  download files or a zip of several, refresh one folder; a list or a thumbnail grid;
+  jobs; account and API tokens; administration of users, access, locations and the audit
+  log.
+- **Previews**: images, video and audio play in the browser, PDF files open in the
+  browser's viewer, and text files are shown with their encoding detected (UTF-8, UTF-16,
+  GB18030), with previous / next through the folder. Thumbnails of images (Pillow) and
+  videos (ffmpeg, if installed) are made in child processes with memory, CPU and time
+  limits, from a file the server opened itself, and cached in the data folder.
+- **Archives**: zip and tar (also .tar.gz, .bz2, .xz) are read by DirHive itself; 7z,
+  RAR and archives split into volumes (`.7z.001`, `.part1.rar`, `.r00`, `.z01`) need the
+  7-Zip program. Browse inside an archive, look at its text files and images, and extract
+  it in the background into a new folder or the current one. Extraction runs in a limited
+  child process into a hidden folder that is checked before it appears: links, special
+  files and unsafe names are left out and nothing is replaced. Zip files with Chinese
+  names written by Windows tools are read correctly. Encrypted archives are shown as
+  encrypted and not opened.
+- **Duplicate files**: a background search per location finds files with the same
+  contents. Only files that share a size are read, first their start and end, and in full
+  only when those match; hard links to one file count as one copy, and hashes are kept, so
+  the next search reads only what changed. The extra copies can be moved to the trash or
+  replaced with hard links; each one is compared byte by byte again right before, and
+  left alone if it differs.
+- **File operations** through the API, each one checked, logged and reflected in the
+  index at once: nothing is ever replaced unless asked, uploads and copies are written
+  under a hidden temporary name first, and deleting moves things to a per-location trash.
+- **Large files**: uploads bigger than 8 MB go up in parts that are retried after a
+  network break and can be resumed later (`POST/PATCH /api/locations/{id}/uploads`); this
+  also gets them past proxies that limit one request. Downloads support byte ranges, so
+  they can be resumed. Folders and selections download as a zip built on the fly.
+- **Copy and move in the background**: copies, and moves to another disk or location,
+  run as jobs that report bytes done, can be cancelled without leaving partial files, and
+  continue where they stopped when retried. A move deletes the originals only after
+  everything was copied and flushed to disk.
+- **Trash upkeep**: trash older than `DIRHIVE_TRASH_DAYS` is deleted by the worker, and
+  abandoned resumable uploads are cleaned up (`dirhive maintenance` does it at once).
+- **Locations**: local folders, each one added by an administrator.
+- **Safe file access**: every path is walked one component at a time with `O_NOFOLLOW`,
+  so symbolic links are never followed and nothing outside a location can be reached.
+- **Incremental indexer**: only changed entries are written; a rescan of an unchanged
+  tree writes nothing. Folder sizes and counts are kept for every folder.
+- **Job queue** in the database: leases with heartbeats, cancel, retry, recovery after a
+  worker crash, and at most one job per target (such as one index run per location).
+- **Accounts**: users, administrators, read / write / manage access per location,
+  sessions with CSRF protection, API tokens, sign-in rate limiting, an audit log.
+- **REST API**, described at `/api/openapi.json`. Listings use cursor pagination, so the
+  last page is as fast as the first.
+- **SQLite** (default) or **PostgreSQL**, with Alembic migrations.
+- **Plugins**: Python packages that add API routes, menu pages, job kinds, permissions
+  that administrators give to users, event handlers, and tables of their own. See
+  the [plugin guide](docs/plugins.md) and the example in `examples/dirhive-example`.
+
+## Requirements
+
+- **Linux.** File access relies on Linux features (`O_PATH` directory handles,
+  `renameat2`, `syncfs`, `/proc/self/fd`); other systems are not supported.
+- Python 3.11 or newer, or Docker.
+- Optional: **ffmpeg** for video thumbnails, and **7-Zip 22 or newer** (`7z` or `7zz`; on
+  Debian and Ubuntu the `7zip` package) for 7z, RAR and split archives. The old p7zip is
+  not used. The Docker image includes both.
+- Optional: **PostgreSQL** instead of the built-in SQLite (tested with PostgreSQL 17).
+
+## Quick start
+
+### Docker Compose
+
+```bash
+git clone https://github.com/dirhive/dirhive.git && cd dirhive
+# Edit docker-compose.yml first: mount the folders DirHive should manage.
+docker compose up -d --build
+docker compose exec api dirhive create-admin --username admin
+```
+
+Then open http://127.0.0.1:8000, sign in and add a location under **Administration →
+Locations**. The compose file explains PostgreSQL, ownership of the mounted folders and
+HTTPS.
+
+### With pip
+
+```bash
+python3 -m venv /opt/dirhive && . /opt/dirhive/bin/activate
+pip install dirhive                 # or 'dirhive[postgres]' for PostgreSQL
+export DIRHIVE_DATA_DIR=/var/lib/dirhive
+dirhive migrate
+dirhive create-admin --username admin
+dirhive add-location --name media --root /srv/media
+dirhive worker &                    # runs background jobs
+dirhive index media                 # queue the first index run
+dirhive serve --port 8000           # web interface and API on 127.0.0.1:8000
+```
+
+Put a reverse proxy with HTTPS in front of `dirhive serve`: session cookies are sent over
+HTTPS only unless `DIRHIVE_COOKIE_SECURE=false`. [Installation](docs/installation.md) has
+systemd units, nginx and Caddy examples, backups and upgrades.
+
+## Documentation
+
+- [Installation](docs/installation.md): Docker, pip, systemd, reverse proxy, backups, upgrades
+- [Configuration](docs/configuration.md): every setting
+- [API](docs/api.md): tokens, examples, the OpenAPI description
+- [Plugins](docs/plugins.md): extending DirHive
+- [Contributing](CONTRIBUTING.md) and [security](SECURITY.md)
+
+## Known limitations
+
+- Locations are local folders only; remote storage (S3, WebDAV, SFTP) is planned.
+- There is no search by name or content yet.
+- Job progress is polled every one or two seconds; there is no live push.
+- With PostgreSQL, a path longer than about 2,700 bytes cannot be indexed (a limit of
+  PostgreSQL's B-tree indexes); SQLite has no such limit.
+- Encrypted archives are not opened, and previews are chosen by file extension.
+
+## License
+
+DirHive is free software under the GNU Affero General Public License v3.0 only
+(`AGPL-3.0-only`). See [LICENSE](LICENSE).
+
+---
+
+## 中文简介
+
+DirHive 是一款自托管的文件管理和索引系统，面向本地盘很大、文件很多（几十万到上百万个）的 Linux 服务器，
+提供网页界面和 REST 接口，支持多用户、按存储位置授权。当前是第一个版本 0.1，1.0 之前接口和数据库结构可能变化，
+升级前请看更新日志。
+
+功能：网页界面（中英文、深浅色、手机可用；浏览、文件夹大小、排序、上传文件和整个文件夹、新建、重命名、
+移动和复制（可跨存储位置，后台进行，可看进度、可取消）、回收站、下载和打包下载、刷新单个文件夹、任务、账号、
+用户和权限、存储位置、操作日志）；预览（图片、视频、音频、PDF、文本，自动识别编码）和缩略图（在受限的子进程里生成）；
+压缩包（zip、tar 直接读，7z、RAR 和分卷需要 7-Zip；包内浏览、预览，后台解压，链接和不安全的文件名不会解压出来，
+不覆盖已有文件，加密的只提示、不打开）；重复文件（按内容查找，多余副本移到回收站或换成硬链接，动手前逐字节再比一次）；
+大文件分片续传和断点下载；不跟随符号链接的安全文件访问；只写变化的增量索引；带租约和心跳的任务队列；API 令牌；
+审计日志；插件接口；SQLite 或 PostgreSQL；Docker 部署。
+
+安装和配置见 [docs/installation.md](docs/installation.md) 和 [docs/configuration.md](docs/configuration.md)。
+许可证为 AGPL-3.0。

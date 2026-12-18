@@ -1,0 +1,299 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+"""What can be previewed, text previews, and cached thumbnails.
+
+Thumbnails are made in limited child processes (see limits.py) from a file the parent
+opened, and kept in ``<data dir>/thumbs/<location id>/``, named after the file's path,
+inode, size and modification time, so a changed file gets a new one. The worker deletes
+thumbnails nobody asked for in ``thumbnail_days``.
+"""
+
+from __future__ import annotations
+
+import codecs
+import hashlib
+import importlib.util
+import logging
+import os
+import shutil
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import limits
+from .paths import new_temp_name
+
+log = logging.getLogger("dirhive.preview")
+
+THUMB_SIZE = 320
+THUMB_VERSION = "1"  # change to make every thumbnail again
+_FAIL_RETRY_SECONDS = 24 * 3600
+
+IMAGE = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "jfif": "image/jpeg", "png": "image/png",
+         "gif": "image/gif", "webp": "image/webp", "avif": "image/avif", "bmp": "image/bmp",
+         "ico": "image/x-icon", "svg": "image/svg+xml"}
+# What Pillow reads (it cannot draw SVG; AVIF needs Pillow 11.2+, checked at run time).
+THUMB_IMAGE = {"jpg", "jpeg", "jfif", "png", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif"}
+VIDEO = {"mp4": "video/mp4", "m4v": "video/mp4", "webm": "video/webm", "mov": "video/quicktime",
+         "mkv": "video/x-matroska", "ogv": "video/ogg"}
+THUMB_VIDEO = {*VIDEO, "avi", "wmv", "flv", "ts", "m2ts", "mpg", "mpeg", "3gp"}
+_DEMUXERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,flv,mpegts,mpeg,ogg"
+AUDIO = {"mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac", "wav": "audio/wav",
+         "flac": "audio/flac", "ogg": "audio/ogg", "oga": "audio/ogg", "opus": "audio/ogg"}
+PDF = {"pdf": "application/pdf"}
+TEXT = {
+    "txt", "text", "md", "markdown", "rst", "log", "csv", "tsv", "json", "jsonl", "ndjson",
+    "yaml", "yml", "toml", "ini", "conf", "cfg", "properties", "env", "xml", "html", "htm",
+    "css", "scss", "less", "js", "mjs", "cjs", "ts", "tsx", "jsx", "vue", "svelte", "py", "rb",
+    "go", "rs", "java", "kt", "kts", "scala", "c", "h", "cc", "cpp", "hpp", "cxx", "cs", "swift",
+    "php", "pl", "lua", "r", "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd", "sql", "srt",
+    "vtt", "ass", "ssa", "nfo", "diff", "patch", "tex", "bib", "gradle", "dockerfile", "make",
+    "proto", "graphql", "lock", "gitignore", "editorconfig", "service", "desktop", "m3u", "m3u8",
+}
+TEXT_NAMES = {"readme", "license", "copying", "makefile", "dockerfile", "changelog", "authors",
+              "notice", "todo", "vagrantfile", "procfile", "gemfile"}
+INLINE = {**IMAGE, **VIDEO, **AUDIO, **PDF}
+
+TEXT_DEFAULT = 256 * 1024
+TEXT_MAX = 2 * 1024 * 1024
+
+
+def preview_kind(name: str, ext: str) -> str | None:
+    """image, video, audio, pdf or text: how the web interface can show the file."""
+    ext = ext.lower()
+    if ext in IMAGE:
+        return "image"
+    if ext in VIDEO:
+        return "video"
+    if ext in AUDIO:
+        return "audio"
+    if ext in PDF:
+        return "pdf"
+    if ext in TEXT or (not ext and name.lower().lstrip(".") in TEXT_NAMES):
+        return "text"
+    return None
+
+
+# -- text -----------------------------------------------------------------------------
+
+
+@dataclass
+class TextPreview:
+    text: str
+    encoding: str
+    truncated: bool
+    binary: bool
+    size: int
+
+
+_BOMS = ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16-le"),
+         (codecs.BOM_UTF16_BE, "utf-16-be"))
+
+
+def read_text(handle, limit: int) -> TextPreview:
+    size = os.fstat(handle.fileno()).st_size
+    raw = handle.read(limit)
+    return decode_text(raw, size)
+
+
+def decode_text(raw: bytes, size: int) -> TextPreview:
+    """``raw`` is the start of a file of ``size`` bytes."""
+    truncated = size > len(raw)
+    for bom, encoding in _BOMS:
+        if raw.startswith(bom):
+            body = raw[len(bom):]
+            if encoding.startswith("utf-16") and len(body) % 2:
+                body = body[:-1]
+            return TextPreview(body.decode(encoding.replace("-sig", ""), errors="replace"),
+                               encoding.replace("-sig", ""), truncated, False, size)
+    if b"\x00" in raw[:8192]:
+        return TextPreview("", "", truncated, True, size)
+    for encoding in ("utf-8", "gb18030"):
+        try:
+            return TextPreview(_decode(raw, encoding, truncated), encoding, truncated, False, size)
+        except UnicodeDecodeError:
+            continue
+    text = raw.decode("utf-8", errors="replace")
+    binary = text.count("�") > max(16, len(text) // 20)
+    return TextPreview("" if binary else text, "" if binary else "utf-8", truncated, binary, size)
+
+
+def _decode(raw: bytes, encoding: str, truncated: bool) -> str:
+    try:
+        return raw.decode(encoding)
+    except UnicodeDecodeError as exc:
+        # The cut may have split the last character.
+        if truncated and exc.start >= len(raw) - 4:
+            return raw[: exc.start].decode(encoding)
+        raise
+
+
+# -- thumbnails -------------------------------------------------------------------------
+
+
+class NoThumbnail(Exception):
+    pass
+
+
+class Busy(Exception):
+    pass
+
+
+_slots: threading.BoundedSemaphore | None = None
+_slots_lock = threading.Lock()
+
+
+def _semaphore(settings) -> threading.BoundedSemaphore:
+    global _slots
+    with _slots_lock:
+        if _slots is None:
+            _slots = threading.BoundedSemaphore(max(1, settings.thumbnail_workers))
+        return _slots
+
+
+def ffmpeg_path(settings) -> str | None:
+    if settings.ffmpeg in ("off", "none", ""):
+        return None
+    return shutil.which(settings.ffmpeg)
+
+
+def pillow_available() -> bool:
+    return importlib.util.find_spec("PIL") is not None
+
+
+def thumbnail_kinds(settings) -> list[str]:
+    if not settings.thumbnails:
+        return []
+    kinds = []
+    if pillow_available():
+        kinds.append("image")
+    if ffmpeg_path(settings):
+        kinds.append("video")
+    return kinds
+
+
+def thumb_dir(settings, location_id: int) -> Path:
+    return settings.data_dir / "thumbs" / str(location_id)
+
+
+def thumb_source(ext: str) -> str | None:
+    """image or video: which thumbnailer could handle the file (if the server has it)."""
+    ext = ext.lower()
+    if ext in THUMB_IMAGE:
+        return "image"
+    if ext in THUMB_VIDEO:
+        return "video"
+    return None
+
+
+def thumbnail(settings, location_id: int, adapter, rel: str) -> tuple[Path, str]:
+    """The cached thumbnail of ``rel`` (made now if needed) and its media type."""
+    ext = rel.rsplit("/", 1)[-1].rpartition(".")[2] if "." in rel.rsplit("/", 1)[-1] else ""
+    source = thumb_source(ext)
+    if source is None or source not in thumbnail_kinds(settings):
+        raise NoThumbnail()
+    handle = adapter.open_read(rel)
+    try:
+        st = os.fstat(handle.fileno())
+        if st.st_size == 0:
+            raise NoThumbnail()
+        key = hashlib.sha256(
+            f"{rel}\0{st.st_ino}\0{st.st_size}\0{st.st_mtime_ns}\0{THUMB_SIZE}\0{THUMB_VERSION}".encode()
+        ).hexdigest()
+        folder = thumb_dir(settings, location_id) / key[:2]
+        for suffix, media_type in ((".webp", "image/webp"), (".jpg", "image/jpeg")):
+            cached = folder / (key + suffix)
+            if cached.is_file():
+                _touch(cached)
+                return cached, media_type
+        failed = folder / (key + ".fail")
+        if failed.is_file() and time.time() - failed.stat().st_mtime < _FAIL_RETRY_SECONDS:
+            raise NoThumbnail()
+        slots = _semaphore(settings)
+        if not slots.acquire(timeout=20):
+            raise Busy()
+        try:
+            data, suffix, media_type = _make(settings, source, handle.fileno())
+        except (NoThumbnail, limits.LimitExceeded, OSError) as exc:
+            log.info("no thumbnail for %s:%s (%s)", location_id, rel, exc)
+            folder.mkdir(parents=True, exist_ok=True)
+            failed.touch()
+            raise NoThumbnail() from exc
+        finally:
+            slots.release()
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / (key + suffix)
+        temp = folder / new_temp_name()
+        temp.write_bytes(data)
+        os.replace(temp, target)
+        return target, media_type
+    finally:
+        handle.close()
+
+
+def _touch(path: Path) -> None:
+    """Mark a thumbnail as used, at most once a day (it is how old ones are found)."""
+    try:
+        if time.time() - path.stat().st_mtime > 86400:
+            os.utime(path)
+    except OSError:
+        pass
+
+
+def _make(settings, source: str, fd: int) -> tuple[bytes, str, str]:
+    if source == "image":
+        result = limits.run(
+            [sys.executable, "-I", "-m", "dirhive.thumbnail_child", str(fd), str(THUMB_SIZE),
+             str(settings.thumbnail_max_pixels), "1024"],
+            pass_fds=(fd,), timeout=30, max_output=4 * 1024 * 1024,
+        )
+        if result.returncode != 0 or not result.output:
+            raise NoThumbnail(result.errors.decode(errors="replace")[-300:])
+        return result.output, ".webp", "image/webp"
+    ffmpeg = ffmpeg_path(settings)
+    if ffmpeg is None:
+        raise NoThumbnail("ffmpeg is not available")
+    scale = f"scale={THUMB_SIZE}:{THUMB_SIZE}:force_original_aspect_ratio=decrease"
+    # Only video containers, read from the open file: playlists and concat lists, which could
+    # point ffmpeg at other files, are refused.
+    only = ["-format_whitelist", _DEMUXERS, "-protocol_whitelist", "file"]
+    for seek in (["-ss", "1"], []):  # a frame after the first second, or the first frame of short clips
+        os.lseek(fd, 0, os.SEEK_SET)
+        result = limits.run(
+            [sys.executable, "-I", "-m", "dirhive.limits", "--memory", "2048", "--cpu", "30", "--",
+             ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-threads", "2", *seek, *only,
+             "-i", f"/dev/fd/{fd}", "-frames:v", "1", "-vf", scale, "-f", "image2pipe",
+             "-c:v", "mjpeg", "-q:v", "5", "-"],
+            pass_fds=(fd,), timeout=45, max_output=4 * 1024 * 1024,
+        )
+        if result.returncode == 0 and result.output:
+            return result.output, ".jpg", "image/jpeg"
+    raise NoThumbnail(result.errors.decode(errors="replace")[-300:])
+
+
+def purge_thumbnails(settings, location_ids: set[int]) -> int:
+    """Delete thumbnails not used for ``thumbnail_days`` and those of deleted locations."""
+    root = settings.data_dir / "thumbs"
+    if not root.is_dir():
+        return 0
+    cutoff = time.time() - settings.thumbnail_days * 86400
+    removed = 0
+    for location_dir in root.iterdir():
+        if not location_dir.is_dir():
+            continue
+        if not location_dir.name.isdigit() or int(location_dir.name) not in location_ids:
+            shutil.rmtree(location_dir, ignore_errors=True)
+            continue
+        for bucket in location_dir.iterdir():
+            if not bucket.is_dir():
+                continue
+            for item in bucket.iterdir():
+                try:
+                    if item.stat().st_mtime < cutoff:
+                        item.unlink()
+                        removed += 1
+                except FileNotFoundError:
+                    pass
+    return removed

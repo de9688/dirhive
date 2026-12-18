@@ -1,0 +1,995 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+"""Local folders.
+
+Every operation walks from the root one component at a time with ``openat``-style calls
+and ``O_NOFOLLOW``, so a symbolic link anywhere in a path is refused instead of followed,
+even if someone swaps a folder for a link while DirHive is working.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import errno
+import fcntl
+import os
+import shutil
+import stat
+import uuid
+from datetime import datetime, UTC
+from typing import BinaryIO
+from collections.abc import Callable, Iterable, Iterator
+
+from ..paths import RESERVED_DIR, PathError, is_temp_name, join, new_temp_name, normalize
+from .base import (
+    AlreadyExists,
+    CopyStats,
+    EntryInfo,
+    IsADirectory,
+    NotADirectory,
+    NotFound,
+    OffsetMismatch,
+    PermissionDenied,
+    StagingStats,
+    StorageAdapter,
+    StorageError,
+    UnsafePath,
+    entry_info,
+)
+
+_O_PATH = getattr(os, "O_PATH", 0)
+_WALK = (_O_PATH or os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_LIST = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+_CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+_APPEND = os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+_RENAME_NOREPLACE = 1
+_BUFFER = 1024 * 1024
+_COPY_CHUNK = 8 * 1024 * 1024
+
+
+def _load_renameat2():
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).renameat2
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+_renameat2 = _load_renameat2()
+
+
+def _load_syncfs():
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).syncfs
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ctypes.c_int]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+_syncfs = _load_syncfs()
+
+
+def _sync_filesystem(dir_fd: int) -> None:
+    """Flush the filesystem that holds ``dir_fd`` to disk, so a copy is safe before the
+    original is deleted. Only where syncfs is missing (not Linux) are all filesystems synced."""
+    if _syncfs is None:
+        os.sync()
+        return
+    # syncfs needs a real handle; ours are often O_PATH ones.
+    fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        if _syncfs(fd) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+    finally:
+        os.close(fd)
+
+
+def _exists(dir_fd: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _remove_entry(dir_fd: int, name: str) -> None:
+    """Delete a file, link or folder tree for good, without following links."""
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        shutil.rmtree(name, dir_fd=dir_fd)  # fd-based, never follows links (Python >= 3.11)
+    else:
+        os.unlink(name, dir_fd=dir_fd)
+
+
+def _check_temp(temp: str) -> None:
+    if not is_temp_name(temp):
+        raise PathError("not a temporary file name")
+
+
+def _rename_noreplace(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
+    """Rename without ever replacing ``dst``; atomic where the kernel and filesystem allow."""
+    if _renameat2 is not None:
+        if _renameat2(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), _RENAME_NOREPLACE) == 0:
+            return
+        err = ctypes.get_errno()
+        # EINVAL/ENOSYS/EOPNOTSUPP: this filesystem cannot do it; fall back below.
+        if err not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+            raise OSError(err, os.strerror(err))
+    try:
+        os.stat(dst, dir_fd=dst_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        os.rename(src, dst, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+    else:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dst)
+
+
+def _translate(exc: OSError, path: str) -> StorageError:
+    code = exc.errno
+    if code == errno.ENOENT:
+        return NotFound(path)
+    if code in (errno.EEXIST, errno.ENOTEMPTY):
+        return AlreadyExists(path)
+    if code == errno.ENOTDIR:
+        return NotADirectory(path)
+    if code == errno.EISDIR:
+        return IsADirectory(path)
+    if code == errno.ELOOP:
+        return UnsafePath(path)
+    if code in (errno.EACCES, errno.EPERM):
+        return PermissionDenied(path)
+    if code == errno.EXDEV:
+        return StorageError(path, "source and target are on different filesystems",
+                            code="cross_device", status=409)
+    if code == errno.EINVAL:
+        return StorageError(path, "a folder cannot be moved into itself", code="invalid_move",
+                            status=400)
+    return StorageError(path, exc.strerror or str(exc), code="io_error")
+
+
+def _check_target(pfd: int, name: str, rel: str, overwrite: bool) -> None:
+    """May a new file be written at ``name``?"""
+    try:
+        st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise _translate(exc, rel) from exc
+    if stat.S_ISDIR(st.st_mode):
+        raise IsADirectory(rel)
+    if not overwrite:
+        raise AlreadyExists(rel)
+    if not stat.S_ISREG(st.st_mode):
+        raise UnsafePath(rel, "only regular files can be replaced")
+
+
+class LocalStorage(StorageAdapter):
+    kind = "local"
+
+    def __init__(self, root: str):
+        if not os.path.isabs(root):
+            raise ValueError("the root of a local location must be an absolute path")
+        # Links in the configured root itself are resolved once, here; below it none are followed.
+        self.root = os.path.realpath(root)
+
+    # -- path walking ---------------------------------------------------------
+
+    def _parts(self, path: str, *, internal: bool = False) -> list[str]:
+        rel = normalize(path, allow_reserved=internal)
+        return rel.split("/") if rel else []
+
+    def _component_error(self, exc: OSError, dir_fd: int, name: str, rel: str) -> StorageError:
+        if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+            try:
+                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                st = None
+            if st is not None and stat.S_ISLNK(st.st_mode):
+                return UnsafePath(rel)
+        return _translate(exc, rel)
+
+    def _open_dir(self, parts: list[str], *, listable: bool = False) -> int:
+        """Open the folder at ``parts`` and return its fd; the caller closes it."""
+        try:
+            fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError as exc:
+            raise _translate(exc, "") from exc
+        try:
+            for i, part in enumerate(parts):
+                rel = "/".join(parts[: i + 1])
+                flags = _LIST if listable and i == len(parts) - 1 else _WALK
+                try:
+                    nfd = os.open(part, flags, dir_fd=fd)
+                except OSError as exc:
+                    raise self._component_error(exc, fd, part, rel) from exc
+                os.close(fd)
+                fd = nfd
+                # O_PATH|O_NOFOLLOW can hand back the link itself; make sure it is a folder.
+                if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise UnsafePath(rel, "not a folder (or a symbolic link)")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @contextlib.contextmanager
+    def _parent(self, path: str, *, internal: bool = False):
+        parts = self._parts(path, internal=internal)
+        if not parts:
+            raise PathError("this needs a path inside the location, not the root")
+        fd = self._open_dir(parts[:-1])
+        try:
+            yield fd, parts[-1], "/".join(parts)
+        finally:
+            os.close(fd)
+
+    def _makedirs(self, parts: list[str]) -> None:
+        fd = self._open_dir([])
+        try:
+            for i, part in enumerate(parts):
+                rel = "/".join(parts[: i + 1])
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                try:
+                    nfd = os.open(part, _WALK, dir_fd=fd)
+                except OSError as exc:
+                    raise self._component_error(exc, fd, part, rel) from exc
+                os.close(fd)
+                fd = nfd
+                if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise UnsafePath(rel, "not a folder (or a symbolic link)")
+        finally:
+            os.close(fd)
+
+    # -- reading ----------------------------------------------------------------
+
+    def stat(self, path: str = "") -> EntryInfo:
+        if not self._parts(path):
+            fd = self._open_dir([])
+            try:
+                return entry_info("", "", os.fstat(fd))
+            finally:
+                os.close(fd)
+        with self._parent(path) as (pfd, name, rel):
+            try:
+                st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+            except OSError as exc:
+                raise _translate(exc, rel) from exc
+            return entry_info(rel, name, st)
+
+    def list_dir(self, path: str = "") -> Iterator[EntryInfo]:
+        parts = self._parts(path)
+        rel = "/".join(parts)
+        fd = self._open_dir(parts, listable=True)
+        try:
+            with os.scandir(fd) as it:
+                for de in it:
+                    if (not rel and de.name.casefold() == RESERVED_DIR) or is_temp_name(de.name):
+                        continue
+                    try:
+                        st = de.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue  # removed while we were listing
+                    except OSError as exc:
+                        raise _translate(exc, join(rel, de.name)) from exc
+                    yield entry_info(join(rel, de.name), de.name, st)
+        except OSError as exc:
+            raise _translate(exc, rel) from exc
+        finally:
+            os.close(fd)
+
+    def open_read(self, path: str) -> BinaryIO:
+        with self._parent(path) as (pfd, name, rel):
+            try:
+                fd = os.open(name, _READ, dir_fd=pfd)
+            except OSError as exc:
+                raise self._component_error(exc, pfd, name, rel) from exc
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                raise IsADirectory(rel)
+            if not stat.S_ISREG(st.st_mode):
+                raise StorageError(rel, "only regular files can be read", code="not_a_file",
+                                   status=400)
+            os.set_blocking(fd, True)
+            return os.fdopen(fd, "rb", buffering=_BUFFER)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    # -- writing ----------------------------------------------------------------
+
+    def mkdir(self, path: str) -> EntryInfo:
+        with self._parent(path) as (pfd, name, rel):
+            try:
+                os.mkdir(name, 0o755, dir_fd=pfd)
+                return entry_info(rel, name, os.stat(name, dir_fd=pfd, follow_symlinks=False))
+            except OSError as exc:
+                raise _translate(exc, rel) from exc
+
+    def begin_write(self, path: str, *, overwrite: bool = False) -> PendingWrite:
+        parts = self._parts(path)
+        if not parts:
+            raise PathError("this needs a path inside the location, not the root")
+        rel = "/".join(parts)
+        pfd = self._open_dir(parts[:-1])
+        try:
+            _check_target(pfd, parts[-1], rel, overwrite)
+            tmp = new_temp_name()
+            try:
+                fd = os.open(tmp, _CREATE, 0o644, dir_fd=pfd)
+            except OSError as exc:
+                raise _translate(exc, rel) from exc
+        except BaseException:
+            os.close(pfd)
+            raise
+        return PendingWrite(pfd, parts[-1], rel, tmp, fd, overwrite)
+
+    def write(self, path: str, chunks: Iterable[bytes], *, overwrite: bool = False) -> EntryInfo:
+        pending = self.begin_write(path, overwrite=overwrite)
+        try:
+            for chunk in chunks:
+                pending.write(chunk)
+            return pending.commit()
+        except BaseException:
+            pending.abort()
+            raise
+
+    def rename(self, src: str, dst: str) -> EntryInfo:
+        with self._parent(src) as (sfd, sname, srel), self._parent(dst) as (dfd, dname, drel):
+            try:
+                _rename_noreplace(sfd, sname, dfd, dname)
+                return entry_info(drel, dname, os.stat(dname, dir_fd=dfd, follow_symlinks=False))
+            except OSError as exc:
+                raise _translate(exc, drel if exc.errno == errno.EEXIST else srel) from exc
+
+    def move_to_trash(self, path: str) -> str:
+        if not self._parts(path):
+            raise PathError("the location root cannot be moved to the trash")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        bucket = [RESERVED_DIR, "trash", f"{stamp}-{uuid.uuid4().hex[:12]}"]
+        self._makedirs(bucket)
+        with self._parent(path) as (sfd, name, rel):
+            dfd = self._open_dir(bucket)
+            try:
+                _rename_noreplace(sfd, name, dfd, name)
+            except OSError as exc:
+                raise _translate(exc, rel) from exc
+            finally:
+                os.close(dfd)
+        return "/".join([*bucket, name])
+
+    def restore_from_trash(self, trash_path: str, dst: str) -> EntryInfo:
+        """Move an entry out of the trash back into the location (never replacing anything)."""
+        tparts = self._parts(trash_path, internal=True)
+        if len(tparts) != 4 or tparts[:2] != [RESERVED_DIR, "trash"]:
+            raise PathError("not a trash path")
+        with self._parent(trash_path, internal=True) as (sfd, sname, srel), \
+                self._parent(dst) as (dfd, dname, drel):
+            try:
+                _rename_noreplace(sfd, sname, dfd, dname)
+                info = entry_info(drel, dname, os.stat(dname, dir_fd=dfd, follow_symlinks=False))
+            except OSError as exc:
+                raise _translate(exc, drel if exc.errno == errno.EEXIST else srel) from exc
+        self.purge_trash(trash_path)  # remove the now-empty bucket
+        return info
+
+    def purge_trash(self, trash_path: str) -> None:
+        """Delete a trash entry for good, together with its bucket folder."""
+        tparts = self._parts(trash_path, internal=True)
+        if len(tparts) != 4 or tparts[:2] != [RESERVED_DIR, "trash"]:
+            raise PathError("not a trash path")
+        fd = self._open_dir(tparts[:2])
+        try:
+            # fd-based and never follows links (Python >= 3.11).
+            shutil.rmtree(tparts[2], dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise _translate(exc, "/".join(tparts[:3])) from exc
+        finally:
+            os.close(fd)
+
+
+    def clear_trash(self) -> None:
+        fd = self._open_dir([])
+        try:
+            try:
+                rfd = os.open(RESERVED_DIR, _LIST, dir_fd=fd)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise self._component_error(exc, fd, RESERVED_DIR, RESERVED_DIR) from exc
+            try:
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.rmtree("trash", dir_fd=rfd)
+            except OSError as exc:
+                raise _translate(exc, f"{RESERVED_DIR}/trash") from exc
+            finally:
+                os.close(rfd)
+            with contextlib.suppress(OSError):  # not empty: something else of ours is there
+                os.rmdir(RESERVED_DIR, dir_fd=fd)
+        finally:
+            os.close(fd)
+
+    def makedirs(self, path: str) -> list[EntryInfo]:
+        parts = self._parts(path)
+        created: list[EntryInfo] = []
+        fd = self._open_dir([])
+        try:
+            for i, part in enumerate(parts):
+                rel = "/".join(parts[: i + 1])
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                    made = True
+                except FileExistsError:
+                    made = False
+                except OSError as exc:
+                    raise _translate(exc, rel) from exc
+                try:
+                    nfd = os.open(part, _WALK, dir_fd=fd)
+                except OSError as exc:
+                    raise self._component_error(exc, fd, part, rel) from exc
+                os.close(fd)
+                fd = nfd
+                if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise NotADirectory(rel, "a file with this name is in the way")
+                if made:
+                    created.append(entry_info(rel, part, os.fstat(fd)))
+            return created
+        finally:
+            os.close(fd)
+
+    def remove(self, path: str) -> None:
+        with self._parent(path) as (pfd, name, rel):
+            if not _exists(pfd, name):
+                raise NotFound(rel)
+            try:
+                _remove_entry(pfd, name)
+            except OSError as exc:
+                raise _translate(exc, rel) from exc
+
+    def _same_kind(self, dest: StorageAdapter) -> LocalStorage:
+        if not isinstance(dest, LocalStorage):
+            raise StorageError("", "both locations must be local folders", code="unsupported_storage")
+        return dest
+
+    def _inside(self, src: str, dest: LocalStorage, dst: str) -> bool:
+        """Is ``dst`` (in ``dest``) the same as, or inside, ``src`` (here)? Roots are real paths
+        and nothing below them is a link we follow, so comparing strings is enough."""
+        a = os.path.join(self.root, src)
+        b = os.path.join(dest.root, dst)
+        return b == a or b.startswith(a + os.sep)
+
+    def move_to(self, src: str, dest: StorageAdapter, dst: str) -> EntryInfo:
+        dest = self._same_kind(dest)
+        if self._inside(normalize(src), dest, normalize(dst)):
+            raise StorageError(dst, "a folder cannot be moved into itself", code="invalid_move", status=400)
+        with self._parent(src) as (sfd, sname, srel), dest._parent(dst) as (dfd, dname, drel):
+            try:
+                _rename_noreplace(sfd, sname, dfd, dname)
+                return entry_info(drel, dname, os.stat(dname, dir_fd=dfd, follow_symlinks=False))
+            except OSError as exc:
+                raise _translate(exc, drel if exc.errno == errno.EEXIST else srel) from exc
+
+    def copy_to(self, src: str, dest: StorageAdapter, dst: str, *,
+                on_bytes: Callable[[int], None] | None = None,
+                check: Callable[[], None] | None = None,
+                one_filesystem: bool = True) -> tuple[EntryInfo, CopyStats]:
+        dest = self._same_kind(dest)
+        sparts, dparts = self._parts(src), dest._parts(dst)
+        if not sparts or not dparts:
+            raise PathError("this needs a path inside the location, not the root")
+        srel, drel = "/".join(sparts), "/".join(dparts)
+        if os.path.join(self.root, srel) == os.path.join(dest.root, drel):
+            raise AlreadyExists(drel)
+        if self._inside(srel, dest, drel):
+            raise StorageError(drel, "a folder cannot be copied into itself", code="invalid_move", status=400)
+        stats = CopyStats()
+        copier = _Copier(stats, on_bytes, check or (lambda: None), one_filesystem)
+        spfd = self._open_dir(sparts[:-1])
+        try:
+            dpfd = dest._open_dir(dparts[:-1])
+            try:
+                sname, dname = sparts[-1], dparts[-1]
+                try:
+                    st = os.stat(sname, dir_fd=spfd, follow_symlinks=False)
+                except OSError as exc:
+                    raise _translate(exc, srel) from exc
+                if _exists(dpfd, dname):
+                    raise AlreadyExists(drel)
+                tmp = new_temp_name()
+                try:
+                    copier.copy(spfd, sname, st, dpfd, tmp, srel)
+                    _sync_filesystem(dpfd)
+                    _rename_noreplace(dpfd, tmp, dpfd, dname)
+                except OSError as exc:
+                    raise _translate(exc, drel if exc.errno == errno.EEXIST else srel) from exc
+                finally:
+                    with contextlib.suppress(OSError):
+                        _remove_entry(dpfd, tmp)  # only there if something went wrong
+                info = entry_info(drel, dname, os.stat(dname, dir_fd=dpfd, follow_symlinks=False))
+                return info, stats
+            finally:
+                os.close(dpfd)
+        finally:
+            os.close(spfd)
+
+    def walk(self, path: str, *, one_filesystem: bool = True,
+             skipped: list[tuple[str, str]] | None = None) -> Iterator[EntryInfo]:
+        start = self.stat(path)
+        if start.kind != "dir":
+            raise NotADirectory(start.path)
+        stack = [start.path]
+        while stack:
+            current = stack.pop()
+            try:
+                children = sorted(self.list_dir(current), key=lambda e: e.name)
+            except StorageError as exc:
+                if skipped is not None:
+                    skipped.append((current, exc.message))
+                continue
+            below = []
+            for info in children:
+                if info.kind == "dir" and one_filesystem and info.dev != start.dev:
+                    if skipped is not None:
+                        skipped.append((info.path, "another filesystem is mounted here"))
+                    continue
+                yield info
+                if info.kind == "dir":
+                    below.append(info.path)
+            stack.extend(reversed(below))
+
+    # -- resumable uploads ---------------------------------------------------------
+
+    def create_temp(self, path: str, *, overwrite: bool = False) -> str:
+        with self._parent(path) as (pfd, name, rel):
+            _check_target(pfd, name, rel, overwrite)
+            temp = new_temp_name()
+            try:
+                os.close(os.open(temp, _CREATE, 0o644, dir_fd=pfd))
+            except OSError as exc:
+                raise _translate(exc, rel) from exc
+            return temp
+
+    def temp_size(self, path: str, temp: str) -> int:
+        _check_temp(temp)
+        with self._parent(path) as (pfd, _name, rel):
+            try:
+                return os.stat(temp, dir_fd=pfd, follow_symlinks=False).st_size
+            except FileNotFoundError:
+                raise NotFound(rel, "the upload's temporary file is gone") from None
+
+    def open_temp(self, path: str, temp: str, offset: int) -> TempFile:
+        _check_temp(temp)
+        with self._parent(path) as (pfd, _name, rel):
+            try:
+                fd = os.open(temp, _APPEND, dir_fd=pfd)
+            except FileNotFoundError:
+                raise NotFound(rel, "the upload's temporary file is gone") from None
+            except OSError as exc:
+                raise self._component_error(exc, pfd, temp, rel) from exc
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise UnsafePath(rel, "not a regular file")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise StorageError(rel, "another request is adding to this upload",
+                                   code="upload_busy", status=409) from None
+            size = os.fstat(fd).st_size
+            if size != offset:
+                raise OffsetMismatch(rel, size)
+            os.lseek(fd, offset, os.SEEK_SET)
+            return TempFile(fd, rel, offset)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def commit_temp(self, path: str, temp: str, *, overwrite: bool = False) -> EntryInfo:
+        _check_temp(temp)
+        with self._parent(path) as (pfd, name, rel):
+            _check_target(pfd, name, rel, overwrite)  # something may have appeared meanwhile
+            try:
+                fd = os.open(temp, _APPEND, dir_fd=pfd)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if overwrite:
+                    os.replace(temp, name, src_dir_fd=pfd, dst_dir_fd=pfd)
+                else:
+                    _rename_noreplace(pfd, temp, pfd, name)
+                return entry_info(rel, name, os.stat(name, dir_fd=pfd, follow_symlinks=False))
+            except OSError as exc:
+                raise _translate(exc, rel) from exc
+
+    def discard_temp(self, path: str, temp: str) -> None:
+        _check_temp(temp)
+        try:
+            with self._parent(path) as (pfd, _name, _rel), contextlib.suppress(FileNotFoundError):
+                os.unlink(temp, dir_fd=pfd)
+        except (StorageError, PathError):
+            pass  # the folder itself is gone
+
+
+    # -- staging folders (archive extraction) ---------------------------------------
+
+    def _staging_fd(self, folder: str, staging: str) -> tuple[int, int]:
+        """(parent fd, staging fd); the caller closes both."""
+        _check_temp(staging)
+        pfd = self._open_dir(self._parts(folder))
+        try:
+            sfd = os.open(staging, _LIST, dir_fd=pfd)
+        except OSError as exc:
+            os.close(pfd)
+            raise _translate(exc, join(folder, staging)) from exc
+        return pfd, sfd
+
+    def create_staging(self, folder: str) -> tuple[str, int]:
+        name = new_temp_name()
+        pfd = self._open_dir(self._parts(folder))
+        try:
+            try:
+                os.mkdir(name, 0o700, dir_fd=pfd)
+                fd = os.open(name, _LIST, dir_fd=pfd)
+            except OSError as exc:
+                raise _translate(exc, folder) from exc
+        finally:
+            os.close(pfd)
+        return name, fd
+
+    def clean_staging(self, folder: str, staging: str) -> StagingStats:
+        stats = StagingStats()
+        pfd, sfd = self._staging_fd(folder, staging)
+        try:
+            stats.top = sorted(_clean_tree(sfd, "", stats, top=True))
+        finally:
+            os.close(sfd)
+            os.close(pfd)
+        return stats
+
+    def replace_with_link(self, source: str, path: str, *, expect: tuple[int, int, int],
+                          expect_source: tuple[int, int, int] | None = None) -> EntryInfo:
+        """Make ``path`` a hard link to ``source``. ``expect`` (and ``expect_source``) are the
+        (inode, size, mtime) the files had when they were compared."""
+        with self._parent(source) as (sfd, sname, srel), self._parent(path) as (dfd, dname, drel):
+            try:
+                src = os.stat(sname, dir_fd=sfd, follow_symlinks=False)
+                cur = os.stat(dname, dir_fd=dfd, follow_symlinks=False)
+            except OSError as exc:
+                raise _translate(exc, drel) from exc
+            if not stat.S_ISREG(src.st_mode) or not stat.S_ISREG(cur.st_mode):
+                raise StorageError(drel, "only regular files can be linked", code="not_a_file", status=400)
+            if (cur.st_ino, cur.st_size, cur.st_mtime_ns) != expect:
+                raise StorageError(drel, "the file changed since it was compared", code="changed", status=409)
+            if cur.st_dev != src.st_dev:
+                raise StorageError(drel, "hard links cannot cross file systems", code="cross_device", status=400)
+            if cur.st_ino != src.st_ino:
+                temp = new_temp_name()
+                try:
+                    os.link(sname, temp, src_dir_fd=sfd, dst_dir_fd=dfd, follow_symlinks=False)
+                except OSError as exc:
+                    raise _translate(exc, drel) from exc
+                try:
+                    # The new link is the file to keep exactly as it was compared, or nothing.
+                    lst = os.stat(temp, dir_fd=dfd, follow_symlinks=False)
+                    if expect_source is not None and (lst.st_ino, lst.st_size, lst.st_mtime_ns) != expect_source:
+                        raise StorageError(srel, "the file to keep changed since it was compared",
+                                           code="changed", status=409)
+                    os.rename(temp, dname, src_dir_fd=dfd, dst_dir_fd=dfd)
+                except (OSError, StorageError) as exc:
+                    with contextlib.suppress(OSError):
+                        os.unlink(temp, dir_fd=dfd)
+                    if isinstance(exc, StorageError):
+                        raise
+                    raise _translate(exc, drel) from exc
+            return entry_info(drel, dname, os.stat(dname, dir_fd=dfd, follow_symlinks=False))
+
+    def free_space(self, path: str) -> int | None:
+        fd = self._open_dir(self._parts(path))
+        try:
+            st = os.fstatvfs(fd)
+            return st.f_bavail * st.f_frsize
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+
+    def adopt_staging(self, folder: str, staging: str, item: str | None, name: str) -> EntryInfo:
+        rel = join(folder, name)
+        pfd, sfd = self._staging_fd(folder, staging)
+        try:
+            src_fd, src_name = (pfd, staging) if item is None else (sfd, item)
+            if item is None:
+                # An ordinary folder now: it was private while it was being filled.
+                os.chmod(sfd, 0o755)  # nosec B103
+            try:
+                _rename_noreplace(src_fd, src_name, pfd, name)
+                return entry_info(rel, name, os.stat(name, dir_fd=pfd, follow_symlinks=False))
+            except OSError as exc:
+                raise _translate(exc, rel) from exc
+        finally:
+            os.close(sfd)
+            os.close(pfd)
+
+    def remove_staging(self, folder: str, staging: str) -> None:
+        _check_temp(staging)
+        try:
+            pfd = self._open_dir(self._parts(folder))
+        except (StorageError, PathError):
+            return  # the folder itself is gone
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                shutil.rmtree(staging, dir_fd=pfd)
+        except OSError as exc:
+            raise _translate(exc, join(folder, staging)) from exc
+        finally:
+            os.close(pfd)
+
+
+def _clean_tree(root_fd: int, prefix: str, stats: StagingStats, *, top: bool = False) -> list[tuple[str, bool]]:
+    """Walk a staging folder by fd: keep folders and regular files, remove everything else."""
+    kept: list[tuple[str, bool]] = []
+    stack = [(os.dup(root_fd), prefix)]
+    first = True
+    while stack:
+        fd, rel = stack.pop()
+        try:
+            with os.scandir(fd) as it:
+                names = sorted(e.name for e in it)
+            for name in names:
+                path = f"{rel}/{name}" if rel else name
+                try:
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                why = None
+                if name.casefold() == RESERVED_DIR or is_temp_name(name):
+                    why = "reserved name"
+                elif stat.S_ISLNK(st.st_mode):
+                    why = "symbolic link"
+                elif not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                    why = "special file"
+                if why:
+                    _remove_entry(fd, name)
+                    stats.remove(path, why)
+                    continue
+                if first:
+                    kept.append((name, stat.S_ISDIR(st.st_mode)))
+                # The staging folder is private and the extracting program has ended, so the
+                # name is still what was checked above. No setuid, setgid or sticky bits.
+                if stat.S_ISDIR(st.st_mode):
+                    stats.dirs += 1
+                    if st.st_mode & 0o7700 != 0o700:
+                        os.chmod(name, (stat.S_IMODE(st.st_mode) & 0o777) | 0o700, dir_fd=fd)
+                    stack.append((os.open(name, _LIST, dir_fd=fd), path))
+                else:
+                    stats.files += 1
+                    stats.bytes += st.st_size
+                    if st.st_mode & 0o7000:
+                        os.chmod(name, stat.S_IMODE(st.st_mode) & 0o777, dir_fd=fd)
+        finally:
+            os.close(fd)
+        first = False
+    return kept if top else []
+
+
+class TempFile:
+    """The temporary file of a resumable upload, locked for one writer."""
+
+    def __init__(self, fd: int, path: str, offset: int):
+        self.fd = fd
+        self.path = path
+        self.offset = offset
+
+    def write(self, data: bytes) -> None:
+        view = memoryview(data)
+        try:
+            while view:
+                view = view[os.write(self.fd, view):]
+        except OSError as exc:
+            raise _translate(exc, self.path) from exc
+        self.offset += len(data)
+
+    def truncate(self, size: int) -> None:
+        os.ftruncate(self.fd, size)
+        os.lseek(self.fd, size, os.SEEK_SET)
+        self.offset = size
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            os.close(self.fd)  # also releases the lock
+
+
+class _Copier:
+    """Copies one entry (a whole folder tree, iteratively) between two open folders."""
+
+    def __init__(self, stats: CopyStats, on_bytes, check, one_filesystem: bool):
+        self.stats = stats
+        self.on_bytes = on_bytes
+        self.check = check
+        self.one_filesystem = one_filesystem
+
+    def copy(self, spfd: int, sname: str, st, dpfd: int, dname: str, rel: str) -> None:
+        if stat.S_ISREG(st.st_mode):
+            if not self._file(spfd, sname, dpfd, dname, rel):
+                raise PermissionDenied(rel)
+        elif stat.S_ISLNK(st.st_mode):
+            self._link(spfd, sname, dpfd, dname)
+        elif stat.S_ISDIR(st.st_mode):
+            self._tree(spfd, sname, st, dpfd, dname, rel)
+        else:
+            raise StorageError(rel, "only files, folders and links can be copied", code="not_a_file",
+                               status=400)
+
+    def _tree(self, spfd: int, sname: str, st, dpfd: int, dname: str, rel: str) -> None:
+        stack: list[list] = []
+
+        def enter(sp: int, sn: str, sst, dp: int, dn: str, r: str) -> bool:
+            try:
+                sfd = os.open(sn, _LIST, dir_fd=sp)
+            except PermissionError:
+                if not stack:
+                    raise
+                self.stats.skip(r, "cannot be read")
+                return False
+            try:
+                os.mkdir(dn, 0o700, dir_fd=dp)
+                dfd = os.open(dn, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dp)
+            except BaseException:
+                os.close(sfd)
+                raise
+            try:
+                names = sorted(os.listdir(sfd), reverse=True)
+            except PermissionError:
+                names = []
+                self.stats.skip(r, "its contents cannot be read")
+            stack.append([sfd, dfd, names, sst, r])
+            self.stats.dirs += 1
+            return True
+
+        try:
+            enter(spfd, sname, st, dpfd, dname, rel)
+            while stack:
+                sfd, dfd, names, sst, r = stack[-1]
+                if names:
+                    self.check()
+                    name = names.pop()
+                    if is_temp_name(name):
+                        continue  # something still being written
+                    crel = f"{r}/{name}"
+                    try:
+                        cst = os.stat(name, dir_fd=sfd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(cst.st_mode):
+                        if self.one_filesystem and cst.st_dev != st.st_dev:
+                            self.stats.skip(crel, "another filesystem is mounted here")
+                        else:
+                            enter(sfd, name, cst, dfd, name, crel)
+                    elif stat.S_ISREG(cst.st_mode):
+                        self._file(sfd, name, dfd, name, crel)
+                    elif stat.S_ISLNK(cst.st_mode):
+                        self._link(sfd, name, dfd, name)
+                    else:
+                        self.stats.skip(crel, "special files are not copied")
+                    continue
+                # Folder done: now give it the original's permissions (never setuid, setgid or
+                # sticky: the copy belongs to DirHive's account) and times.
+                os.chmod(dfd, stat.S_IMODE(sst.st_mode) & 0o777)
+                os.utime(dfd, ns=(sst.st_atime_ns, sst.st_mtime_ns))
+                os.close(sfd)
+                os.close(dfd)
+                stack.pop()
+        finally:
+            for sfd, dfd, *_ in stack:
+                os.close(sfd)
+                os.close(dfd)
+
+    def _file(self, spfd: int, sname: str, dpfd: int, dname: str, rel: str) -> bool:
+        try:
+            sfd = os.open(sname, _READ, dir_fd=spfd)
+        except PermissionError:
+            self.stats.skip(rel, "cannot be read")
+            return False
+        try:
+            st = os.fstat(sfd)
+            if not stat.S_ISREG(st.st_mode):
+                self.stats.skip(rel, "changed while it was being copied")
+                return False
+            os.set_blocking(sfd, True)
+            dfd = os.open(dname, _CREATE, 0o600, dir_fd=dpfd)
+            try:
+                self._data(sfd, dfd)
+                os.chmod(dfd, stat.S_IMODE(st.st_mode) & 0o777)  # not setuid or setgid, as above
+                os.utime(dfd, ns=(st.st_atime_ns, st.st_mtime_ns))
+            finally:
+                os.close(dfd)
+            self.stats.files += 1
+            return True
+        finally:
+            os.close(sfd)
+
+    def _data(self, sfd: int, dfd: int) -> None:
+        in_kernel = hasattr(os, "copy_file_range")
+        while True:
+            self.check()
+            if in_kernel:
+                try:
+                    n = os.copy_file_range(sfd, dfd, _COPY_CHUNK)
+                except OSError as exc:
+                    if exc.errno in (errno.EXDEV, errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EPERM):
+                        in_kernel = False  # older kernel or filesystem: copy through memory
+                        continue
+                    raise
+            else:
+                data = os.read(sfd, _COPY_CHUNK)
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(dfd, view):]
+                n = len(data)
+            if n == 0:
+                return
+            self.stats.bytes += n
+            if self.on_bytes:
+                self.on_bytes(n)
+
+    def _link(self, spfd: int, sname: str, dpfd: int, dname: str) -> None:
+        # Copied as a link; DirHive never follows it, wherever it points.
+        os.symlink(os.readlink(sname, dir_fd=spfd), dname, dir_fd=dpfd)
+        self.stats.links += 1
+
+
+class PendingWrite:
+    """A file being written to a hidden temporary name; ``commit`` puts it in place."""
+
+    def __init__(self, parent_fd: int, name: str, rel: str, tmp: str, fd: int, overwrite: bool):
+        self._pfd = parent_fd
+        self._name = name
+        self.path = rel
+        self._tmp = tmp
+        self._fh = os.fdopen(fd, "wb", buffering=_BUFFER)
+        self._overwrite = overwrite
+        self._done = False
+        self.size = 0
+
+    def write(self, data: bytes) -> None:
+        self._fh.write(data)
+        self.size += len(data)
+
+    def commit(self) -> EntryInfo:
+        try:
+            self._fh.flush()
+            os.fsync(self._fh.fileno())
+            self._fh.close()
+            if self._overwrite:
+                os.replace(self._tmp, self._name, src_dir_fd=self._pfd, dst_dir_fd=self._pfd)
+            else:
+                _rename_noreplace(self._pfd, self._tmp, self._pfd, self._name)
+            st = os.stat(self._name, dir_fd=self._pfd, follow_symlinks=False)
+        except OSError as exc:
+            self.abort()
+            raise _translate(exc, self.path) from exc
+        self._done = True
+        os.close(self._pfd)
+        return entry_info(self.path, self._name, st)
+
+    def abort(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        with contextlib.suppress(OSError):
+            self._fh.close()
+        with contextlib.suppress(OSError):
+            os.unlink(self._tmp, dir_fd=self._pfd)
+        os.close(self._pfd)

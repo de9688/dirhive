@@ -1,0 +1,76 @@
+# Contributing to DirHive
+
+Thank you for helping. Bug reports, fixes, documentation and translations are all
+welcome. For a larger change, open an issue first so we can agree on the approach.
+
+Security problems: please do not open an issue; see [SECURITY.md](SECURITY.md).
+
+## Setting up
+
+DirHive is developed on Linux with Python 3.11+ and Node 22.
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e '.[postgres,test]' ruff bandit
+cd web && npm ci && cd ..
+```
+
+Optional, for the tests that need them: `ffmpeg` and `7zip` from your distribution.
+
+Run the server and the worker against a scratch data folder, and the web interface with
+hot reload (Vite passes `/api` to the server on port 8000):
+
+```bash
+export DIRHIVE_DATA_DIR=./data DIRHIVE_COOKIE_SECURE=false
+dirhive migrate && dirhive create-admin --username admin
+dirhive serve --port 8000 &
+dirhive worker &
+cd web && npm run dev
+```
+
+## Checks
+
+Run these before sending a pull request; CI runs the same:
+
+```bash
+ruff check .
+bandit -q -r dirhive -x dirhive/web -ll
+pytest                                     # SQLite
+cd web && npm run build                    # type check and build
+```
+
+To run the tests on PostgreSQL as well, start a throwaway database (it is emptied before
+and after every test) and point the tests at it:
+
+```bash
+docker run --rm -d --name dirhive-test-pg -e POSTGRES_PASSWORD=test -e POSTGRES_DB=dirhive \
+  -p 127.0.0.1:55432:5432 postgres:17-alpine
+DIRHIVE_TEST_PG_URL=postgresql+psycopg://postgres:test@127.0.0.1:55432/dirhive pytest
+docker rm -f dirhive-test-pg
+```
+
+## Conventions
+
+- **Code, comments and commit messages in English.** Comments say why, not what.
+- **Every source file starts with a license header**:
+  `# SPDX-License-Identifier: AGPL-3.0-only` and
+  `# Copyright (C) 2026 DirHive contributors` (or the comment syntax of the file type).
+- **Files are only touched through the storage adapter** (`dirhive/storage`), which walks
+  paths without following links. Never open a path from a request with `open()` or
+  `os.*` directly.
+- **Nothing is replaced or deleted unless the user asked for exactly that.** New files
+  are written under a hidden temporary name and renamed into place when complete.
+- **Database changes come with an Alembic migration** in `dirhive/migrations/versions`.
+  `tests/test_migrations.py` checks that the migrations and the models agree, on SQLite
+  and PostgreSQL.
+- **Programs that read untrusted files run in a child process with limits**
+  (`dirhive/limits.py`), from a file descriptor the server opened itself.
+- **Interface text lives in `web/src/i18n.ts`**, in English and Chinese. Add the English
+  text; add the Chinese one too if you can, or say in the pull request that it is missing.
+- **Tests come with the change**: a bug fix with a test that fails without it.
+
+## Licence of contributions
+
+DirHive is licensed under the GNU AGPL v3.0 only. By sending a contribution you agree
+that it is licensed under the same terms, and you confirm that you have the right to do
+so.

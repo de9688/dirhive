@@ -1,0 +1,80 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dirhive"
+dynamic = ["version"]
+description = "Self-hosted file manager and indexer for servers with large local disks"
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "DirHive contributors" }]
+keywords = ["file manager", "file server", "self-hosted", "indexer", "web interface"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Web Environment",
+  "Framework :: FastAPI",
+  "Intended Audience :: System Administrators",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Filesystems",
+  "Topic :: System :: Systems Administration",
+]
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30",
+  "sqlalchemy>=2.0.30,<2.1",
+  "alembic>=1.13",
+  "packaging>=23",
+  "pillow>=10.1",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2"]
+test = ["pytest>=8", "httpx>=0.27"]
+
+[project.urls]
+Homepage = "https://github.com/dirhive/dirhive"
+Documentation = "https://github.com/dirhive/dirhive/tree/main/docs"
+Changelog = "https://github.com/dirhive/dirhive/blob/main/CHANGELOG.md"
+Issues = "https://github.com/dirhive/dirhive/issues"
+
+[project.scripts]
+dirhive = "dirhive.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "dirhive.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["dirhive*"]
+
+[tool.setuptools.package-data]
+dirhive = ["migrations/script.py.mako", "migrations/versions/*.py", "plugin_migrations/*",
+           "web/*", "web/assets/*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["dirhive/web", "web"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "SIM", "RUF"]
+ignore = [
+  "B008",    # FastAPI declares dependencies as default values
+  "RUF001",  # Chinese punctuation in strings is intended
+  "RUF002",
+  "RUF003",
+  "SIM105",  # try/except/pass is as clear as contextlib.suppress
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+  # Starlette suggests httpx2; httpx still works and keeps older Starlette versions supported.
+  "ignore:Using `httpx` with `starlette.testclient` is deprecated",
+]

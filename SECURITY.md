@@ -1,0 +1,55 @@
+# Security
+
+## Reporting a problem
+
+Please report security problems privately, through GitHub: open the repository's
+**Security** tab and choose **Report a vulnerability**. Do not open a public issue.
+
+Say what is affected, how to reproduce it and what an attacker gains. We will answer
+within a week, keep you informed, and credit you in the release notes unless you prefer
+otherwise.
+
+## Supported versions
+
+Fixes go into the latest release. DirHive is young (0.x): please upgrade to the newest
+version before reporting.
+
+## How DirHive protects files
+
+So that you can judge what counts as a vulnerability:
+
+- **Locations are walls.** Every path from a request is walked one part at a time with
+  `O_NOFOLLOW`; symbolic links are never followed, `..` is refused, and the hidden
+  `.dirhive` folder (trash, temporary files) cannot be reached through the API, in any
+  letter case. Locations cannot be inside one another. Reaching anything outside a
+  location, or a location without access to it, is a vulnerability.
+- **Background jobs run with the access their user has now.** A retried job is checked
+  again like a new request, and a copy or move is shown only to users who can see both
+  locations.
+- **Access is checked per location**: read, write or manage, given by an administrator.
+  Administrators are trusted with everything, including the server's folders they add as
+  locations, and with the plugins they install.
+- **Untrusted files are handled in limited child processes.** Thumbnails (Pillow,
+  ffmpeg), archive listing and extraction (Python, 7-Zip) run with memory, CPU, time and
+  file size limits, from a file the server opened itself, and without the server's
+  environment (its database address, plugin settings). Pillow reads only ordinary picture
+  formats and ffmpeg only video containers; 7-Zip is used from version 22, which refuses
+  links that point out of its folder. Extraction writes into a hidden folder, leaves out
+  links, special files and unsafe names, drops setuid and setgid bits, and only then moves
+  the result into place, never replacing anything. Copies never keep setuid or setgid
+  bits either.
+- **Browsers get files in a sandbox.** Files shown in the browser are served with a
+  `sandbox` Content Security Policy (PDF files with `frame-ancestors 'self'`), and the
+  interface itself runs under `default-src 'self'`.
+- **Sessions** are random tokens stored as hashes, sent in an `HttpOnly`, `SameSite=Lax`,
+  `Secure` cookie, with a CSRF token for every change. API tokens are stored as hashes
+  too. A password set by an administrator ends the user's sessions and revokes their API
+  tokens; changing your own password ends your other sessions, and your tokens stay until
+  you revoke them. Sign-in attempts are limited per user name and address, per address
+  and per user name, so that no single address can lock anyone out; every change is
+  written to the audit log.
+- **Plugin routes need a signed-in user** unless the plugin marks them public.
+
+Out of scope: problems that need administrator access, a malicious plugin, or control of
+the server itself; denial of service by a signed-in user with write access filling the
+disk.

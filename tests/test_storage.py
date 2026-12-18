@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+import os
+
+import pytest
+
+from dirhive.paths import PathError, normalize
+from dirhive.storage.base import (
+    AlreadyExists,
+    IsADirectory,
+    NotFound,
+    StorageError,
+    UnsafePath,
+)
+from dirhive.storage.local import LocalStorage
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("", ""), (None, ""), ("a", "a"), ("a//b/./c/", "a/b/c"), ("./x", "x"), ("中文/名字", "中文/名字"),
+])
+def test_normalize_accepts(raw, expected):
+    assert normalize(raw) == expected
+
+
+@pytest.mark.parametrize("raw", [
+    "/etc/passwd", "a/../b", "..", "a\x00b", ".dirhive", ".dirhive/trash/x", "bad-\udcff", "x" * 256,
+])
+def test_normalize_rejects(raw):
+    with pytest.raises(PathError):
+        normalize(raw)
+
+
+def test_reserved_folder_allowed_internally():
+    assert normalize(".dirhive/trash", allow_reserved=True) == ".dirhive/trash"
+
+
+@pytest.fixture
+def root(tmp_path):
+    root = tmp_path / "root"
+    (root / "docs").mkdir(parents=True)
+    (root / "docs" / "a.txt").write_text("hello")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret")
+    (root / "link-dir").symlink_to(outside)
+    (root / "link-file").symlink_to(outside / "secret.txt")
+    (root / "docs" / "inner-link").symlink_to(outside)
+    return root
+
+
+def test_root_must_be_absolute():
+    with pytest.raises(ValueError):
+        LocalStorage("relative/path")
+
+
+def test_list_and_stat(root):
+    storage = LocalStorage(str(root))
+    assert {e.name: e.kind for e in storage.list_dir("")} == {
+        "docs": "dir", "link-dir": "symlink", "link-file": "symlink",
+    }
+    info = storage.stat("docs/a.txt")
+    assert (info.path, info.kind, info.size) == ("docs/a.txt", "file", 5)
+    assert storage.stat("").kind == "dir"
+    with pytest.raises(NotFound):
+        storage.stat("docs/missing")
+
+
+def test_symbolic_links_are_never_followed(root):
+    storage = LocalStorage(str(root))
+    with pytest.raises(UnsafePath):
+        list(storage.list_dir("link-dir"))
+    with pytest.raises(UnsafePath):
+        list(storage.list_dir("docs/inner-link"))
+    with pytest.raises(UnsafePath):
+        storage.stat("link-dir/secret.txt")
+    with pytest.raises(UnsafePath):
+        storage.open_read("link-file")
+    with pytest.raises(UnsafePath):
+        storage.mkdir("link-dir/new")
+    with pytest.raises(UnsafePath):
+        storage.write("link-dir/new.txt", [b"x"])
+    assert not (root.parent / "outside" / "new").exists()
+    assert not (root.parent / "outside" / "new.txt").exists()
+
+
+def test_read_write_rename_and_trash(root):
+    storage = LocalStorage(str(root))
+    with storage.open_read("docs/a.txt") as fh:
+        assert fh.read() == b"hello"
+    with pytest.raises(IsADirectory):
+        storage.open_read("docs")
+
+    storage.mkdir("new")
+    with pytest.raises(AlreadyExists):
+        storage.mkdir("new")
+    assert storage.write("new/b.bin", [b"ab", b"cd"]).size == 4
+    with pytest.raises(AlreadyExists):
+        storage.write("new/b.bin", [b"zz"])
+    assert (root / "new" / "b.bin").read_bytes() == b"abcd"
+    storage.write("new/b.bin", [b"xyz"], overwrite=True)
+    assert (root / "new" / "b.bin").read_bytes() == b"xyz"
+    assert not [n for n in os.listdir(root / "new") if n.endswith(".part")]
+
+    assert storage.rename("new/b.bin", "docs/b.bin").path == "docs/b.bin"
+    with pytest.raises(AlreadyExists):
+        storage.rename("docs/a.txt", "docs/b.bin")
+    assert (root / "docs" / "a.txt").read_text() == "hello"
+    with pytest.raises(StorageError) as excinfo:
+        storage.rename("docs", "docs/inside")
+    assert excinfo.value.code == "invalid_move"
+
+    trashed = storage.move_to_trash("docs/a.txt")
+    assert trashed.startswith(".dirhive/trash/") and trashed.endswith("/a.txt")
+    assert (root / trashed).read_text() == "hello"
+    assert ".dirhive" not in {e.name for e in storage.list_dir("")}
+    with pytest.raises(NotFound):
+        storage.stat("docs/a.txt")
+    with pytest.raises(PathError):
+        storage.move_to_trash("")
+    with pytest.raises(PathError):
+        storage.stat(".dirhive/trash")

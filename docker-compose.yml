@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# DirHive with Docker Compose.
+#
+#   1. Under "volumes" below, mount the folders DirHive should manage (same path in both services).
+#   2. docker compose up -d --build
+#   3. docker compose exec api dirhive create-admin --username admin
+#   4. Open http://127.0.0.1:8000 and add a location (for example /srv/files).
+#
+# The containers run as uid 1000. The mounted folders must be readable (and writable, for
+# uploads and other changes) by that user, or set DIRHIVE_UID / DIRHIVE_GID to their owner.
+#
+# PostgreSQL instead of SQLite: set DIRHIVE_DATABASE_URL as shown and start with
+#   docker compose --profile postgres up -d
+
+x-dirhive: &dirhive
+  build: .
+  image: dirhive:latest
+  restart: unless-stopped
+  user: "${DIRHIVE_UID:-1000}:${DIRHIVE_GID:-1000}"
+  environment:
+    DIRHIVE_DATA_DIR: /data
+    # DIRHIVE_DATABASE_URL: postgresql+psycopg://dirhive:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres/dirhive
+    # Sign-in cookies are sent over HTTPS only. Browsers also keep them on
+    # http://127.0.0.1 and http://localhost; to try DirHive from another machine over plain
+    # HTTP on a trusted network, start it with DIRHIVE_COOKIE_SECURE=false docker compose up -d
+    DIRHIVE_COOKIE_SECURE: "${DIRHIVE_COOKIE_SECURE:-true}"
+    # DIRHIVE_TRUST_PROXY_HEADERS: "true"  # behind a reverse proxy that sets X-Forwarded-For
+    # DIRHIVE_MAX_UPLOAD_MB: "0"           # 0 = no limit
+  volumes:
+    - dirhive-data:/data
+    - /srv/files:/srv/files
+
+services:
+  api:
+    <<: *dirhive
+    command: ["serve", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "127.0.0.1:8000:8000"   # use "8000:8000" to reach it from other machines
+    depends_on:
+      postgres:
+        condition: service_healthy   # migrations need the database up
+        required: false              # only there with --profile postgres
+
+  worker:
+    <<: *dirhive
+    command: ["worker"]
+    healthcheck:
+      disable: true
+    depends_on:
+      api:
+        condition: service_healthy   # the api container applies database migrations first
+
+  postgres:
+    image: postgres:17-alpine
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: dirhive
+      POSTGRES_USER: dirhive
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dirhive -d dirhive"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  dirhive-data:
+  postgres-data:

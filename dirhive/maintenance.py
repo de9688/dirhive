@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+"""Housekeeping, run by the worker every few minutes (and by ``dirhive maintenance``).
+
+- Trash older than ``DIRHIVE_TRASH_DAYS`` days is deleted for good (0 keeps it).
+- Resumable uploads that nobody added to for ``DIRHIVE_UPLOAD_EXPIRE_HOURS`` are dropped,
+  with their temporary files.
+- Thumbnails not shown for ``DIRHIVE_THUMBNAIL_DAYS`` days, and those of deleted
+  locations, are deleted.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import timedelta
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from . import audit
+from .models import Location, TrashItem, UploadSession
+from .storage import adapter_for
+from .storage.base import StorageError
+from .types import utcnow
+
+log = logging.getLogger("dirhive.maintenance")
+
+_BATCH = 200
+
+
+def run(sessions: sessionmaker[Session], settings) -> dict:
+    return {
+        "trash_purged": purge_old_trash(sessions, settings.trash_days),
+        "uploads_expired": expire_uploads(sessions, settings.upload_expire_hours),
+        "thumbnails_purged": purge_thumbnails(sessions, settings),
+    }
+
+
+def purge_thumbnails(sessions: sessionmaker[Session], settings) -> int:
+    from .preview import purge_thumbnails as purge
+
+    with sessions() as s:
+        location_ids = set(s.scalars(select(Location.id)))
+    return purge(settings, location_ids)
+
+
+def purge_old_trash(sessions: sessionmaker[Session], days: int) -> int:
+    if days <= 0:
+        return 0
+    cutoff = utcnow() - timedelta(days=days)
+    purged = 0
+    with sessions() as s:
+        rows = s.execute(
+            select(TrashItem, Location)
+            .join(Location, TrashItem.location_id == Location.id)
+            .where(TrashItem.deleted_at < cutoff, Location.enabled.is_(True))
+            .order_by(TrashItem.id)
+            .limit(_BATCH)
+        ).all()
+        for item, location in rows:
+            try:
+                adapter_for(location).purge_trash(item.trash_path)
+            except StorageError as exc:
+                if exc.code != "not_found":
+                    log.warning("could not empty trash item %s: %s", item.id, exc.message)
+                    continue
+            audit.record(s, "file.purge", username="(maintenance)", target_type="path",
+                         target_id=f"{location.id}:{item.original_path}",
+                         details={"size": item.size, "reason": f"older than {days} days"})
+            s.delete(item)
+            s.commit()
+            purged += 1
+    return purged
+
+
+def expire_uploads(sessions: sessionmaker[Session], hours: int) -> int:
+    cutoff = utcnow() - timedelta(hours=hours)
+    expired = 0
+    with sessions() as s:
+        rows = s.execute(
+            select(UploadSession, Location)
+            .join(Location, UploadSession.location_id == Location.id)
+            .where(UploadSession.updated_at < cutoff)
+            .order_by(UploadSession.updated_at)
+            .limit(_BATCH)
+        ).all()
+        for upload, location in rows:
+            try:
+                adapter_for(location).discard_temp(upload.path, upload.temp_name)
+            except StorageError as exc:
+                log.warning("could not remove an expired upload of %s: %s", upload.path, exc.message)
+            s.delete(upload)
+            s.commit()
+            expired += 1
+    return expired

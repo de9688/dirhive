@@ -1,0 +1,84 @@
+# Configuration
+
+DirHive is configured with environment variables. The same variables apply to
+`dirhive serve`, `dirhive worker` and the other commands: give the server and the
+workers the same values.
+
+Values that are true or false accept `true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off`.
+
+## Data and database
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIRHIVE_DATA_DIR` | `./data` | Where DirHive keeps its own files: the SQLite database, thumbnails, temporary files. Created readable by the server account only, as is a new SQLite database |
+| `DIRHIVE_DATABASE_URL` | SQLite file in the data folder | Another database, e.g. `postgresql+psycopg://user:pass@host/dirhive` (needs `pip install 'dirhive[postgres]'`) |
+| `DIRHIVE_AUTO_MIGRATE` | `1` | Docker image only: `serve` brings the database up to date before it starts; `0` turns that off |
+
+Inside each location, the trash is kept in a hidden `.dirhive` folder at the top, and
+files being uploaded, copied or extracted are written under hidden temporary names
+(`.dirhive-…`) next to where they will go until they are complete. The interface and the
+API never show either.
+
+## Signing in
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIRHIVE_SESSION_HOURS` | `12` | How long a sign-in lasts |
+| `DIRHIVE_COOKIE_SECURE` | `true` | Send the session cookie over HTTPS only (browsers also keep it on http://localhost). Set `false` only to try DirHive over plain HTTP on a trusted network |
+| `DIRHIVE_LOGIN_MAX_FAILURES` | `10` | Failed sign-ins for one user name from one address before that is paused. One address may fail five times as often in all, and one user name ten times as often from all addresses together. Attempts made while paused do not count |
+| `DIRHIVE_LOGIN_WINDOW_MINUTES` | `15` | The window in which failed sign-ins are counted |
+| `DIRHIVE_ADMIN_PASSWORD` | none | Read by `dirhive create-admin` instead of asking for the password |
+
+## Behind a reverse proxy
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIRHIVE_TRUST_PROXY_HEADERS` | `false` | Take the client's address from the last entry of `X-Forwarded-For`, the one the proxy added (for the audit log and sign-in limits). Turn on only when DirHive is reachable through one proxy alone |
+
+## Background jobs
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIRHIVE_WORKER_CONCURRENCY` | `index=1,transfer=2` | How many jobs of each kind one worker runs at once, as `kind=N,...`. Kinds not listed run one at a time; `0` turns a kind off for this worker. Kinds: `index`, `transfer`, `extract`, `duplicates`, `dedupe`, and those of plugins |
+| `DIRHIVE_JOB_LEASE_SECONDS` | `60` | A running job whose worker has been silent this long is given to another worker |
+
+Several workers may share one database, on one machine or several (each must see the
+locations at the same paths).
+
+## Uploads and trash
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIRHIVE_MAX_UPLOAD_MB` | `0` | Largest file that can be uploaded; `0` means no limit |
+| `DIRHIVE_UPLOAD_EXPIRE_HOURS` | `24` | Unfinished resumable uploads idle this long are removed |
+| `DIRHIVE_TRASH_DAYS` | `30` | Trash older than this is deleted for good by the worker; `0` keeps it until emptied |
+
+## Previews and thumbnails
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIRHIVE_THUMBNAILS` | `true` | Make thumbnails of images and videos |
+| `DIRHIVE_THUMBNAIL_WORKERS` | `2` | Thumbnails one server process makes at once; more requests wait up to 20 seconds, then are told to retry |
+| `DIRHIVE_THUMBNAIL_MAX_MEGAPIXELS` | `100` | Images larger than this get no thumbnail |
+| `DIRHIVE_THUMBNAIL_DAYS` | `60` | Thumbnails not shown for this long are deleted |
+| `DIRHIVE_FFMPEG` | `ffmpeg` | The ffmpeg program for video thumbnails; `off` for none |
+
+## Archives
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIRHIVE_7Z` | `7z` | The 7-Zip program for 7z, RAR and split archives; `off` for none. It must be 7-Zip 22 or newer, which refuses links that point out of the folder it extracts into: p7zip and older versions are not used, and `7zz` is tried instead. Zip and tar need nothing extra |
+| `DIRHIVE_ARCHIVE_TIMEOUT_MINUTES` | `360` | An extraction running longer is stopped |
+
+## Web interface
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIRHIVE_WEB_DIR` | built into the package | Serve the web interface from another folder (the output of `npm run build`) |
+
+## Plugins
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIRHIVE_PLUGINS` | none | Plugins to load, comma separated; `*` loads every installed one |
+| `DIRHIVE_PLUGIN_<NAME>_<SETTING>` | none | Settings for one plugin, given to it as `ctx.settings` (see the [plugin guide](plugins.md)) |

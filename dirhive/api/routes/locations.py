@@ -1,0 +1,542 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+"""Locations: list, add, change, remove, index, browse the index, download files."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import shutil
+import time
+import zipfile
+from email.utils import formatdate
+from typing import Literal
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import and_, or_, select
+from sqlalchemy.orm import Session
+
+from ...jobs import ACTIVE, active_job, enqueue
+from ...models import Entry, Grant, Job, Location, UploadSession
+from ...paths import join, normalize
+from ...preview import INLINE, PDF, thumb_dir
+from ...roots import RootError, check_root
+from ...storage import adapter_for
+from ...storage.base import StorageError
+from ...tasks import INDEX, TRANSFER, index_key
+from ..deps import RANK_NAME, Principal, audit, db_session, load_location, principal, require_admin
+from ..errors import ApiError
+from ..out import entry_out, job_out
+
+router = APIRouter(prefix="/api/locations", tags=["locations"])
+
+_SORT_COLUMNS = {"name": Entry.name, "size": Entry.size, "mtime": Entry.mtime_ns}
+_SORT_ATTRS = {"name": "name", "size": "size", "mtime": "mtime_ns"}
+
+
+class LocationIn(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    root: str = Field(min_length=1, max_length=4096)
+    enabled: bool = True
+    one_filesystem: bool = True
+
+
+class IndexIn(BaseModel):
+    path: str = Field(default="", max_length=4096)
+
+
+class LocationPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    enabled: bool | None = None
+    one_filesystem: bool | None = None
+
+
+def _summaries(s: Session, locations: list[Location]) -> tuple[dict, dict]:
+    ids = [loc.id for loc in locations]
+    if not ids:
+        return {}, {}
+    roots = {e.location_id: e for e in s.scalars(
+        select(Entry).where(Entry.location_id.in_(ids), Entry.path == "")
+    )}
+    jobs = dict(s.execute(
+        select(Job.location_id, Job.id)
+        .where(Job.location_id.in_(ids), Job.kind == INDEX, Job.state.in_(ACTIVE))
+        .order_by(Job.id)
+    ).all())
+    return roots, jobs
+
+
+def _location_out(loc: Location, rank: int, root: Entry | None, job_id: int | None,
+                  admin: bool) -> dict:
+    out = {
+        "id": loc.id,
+        "name": loc.name,
+        "kind": loc.kind,
+        "enabled": loc.enabled,
+        "access": RANK_NAME[rank],
+        "last_indexed_at": loc.last_indexed_at,
+        "size": root.size if root else None,
+        "files": root.tree_files if root else None,
+        "dirs": root.tree_dirs if root else None,
+        "index_job_id": job_id,
+    }
+    if admin:  # the server path is only shown to administrators
+        out["root"] = loc.root
+        out["options"] = loc.options
+    return out
+
+
+def _one(s: Session, p: Principal, loc: Location, rank: int) -> dict:
+    roots, jobs = _summaries(s, [loc])
+    return _location_out(loc, rank, roots.get(loc.id), jobs.get(loc.id), p.user.is_admin)
+
+
+def _check_root(request: Request, s: Session, raw: str) -> str:
+    try:
+        return check_root(request.app.state.settings, s, raw)
+    except RootError as exc:
+        raise ApiError(400, "invalid_root", str(exc)) from exc
+
+
+# -- locations ---------------------------------------------------------------------------
+
+
+@router.get("")
+def list_locations(p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    if p.user.is_admin:
+        rows = [(loc, 3) for loc in s.scalars(select(Location).order_by(Location.name))]
+    else:
+        rank = {"read": 1, "write": 2, "manage": 3}
+        rows = [
+            (loc, rank[level]) for loc, level in s.execute(
+                select(Location, Grant.level)
+                .join(Grant, and_(Grant.location_id == Location.id, Grant.user_id == p.user.id))
+                .where(Location.enabled.is_(True))
+                .order_by(Location.name)
+            )
+        ]
+    roots, jobs = _summaries(s, [loc for loc, _ in rows])
+    return {"items": [
+        _location_out(loc, r, roots.get(loc.id), jobs.get(loc.id), p.user.is_admin) for loc, r in rows
+    ]}
+
+
+@router.post("", status_code=201)
+def create_location(body: LocationIn, request: Request, p: Principal = Depends(require_admin),
+                    s: Session = Depends(db_session)):
+    name = body.name.strip()
+    if not name:
+        raise ApiError(422, "invalid_request", "the name cannot be blank")
+    if s.scalar(select(Location.id).where(Location.name == name)) is not None:
+        raise ApiError(409, "name_taken", "another location already has this name")
+    location = Location(name=name, kind="local", root=_check_root(request, s, body.root),
+                        enabled=body.enabled, options={"one_filesystem": body.one_filesystem})
+    s.add(location)
+    s.flush()
+    audit(request, s, "location.create", p.user, target_type="location", target_id=location.id,
+          details={"name": location.name, "root": location.root})
+    s.commit()
+    return _one(s, p, location, 3)
+
+
+@router.get("/{location_id}")
+def get_location(location_id: int, p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    location, rank = load_location(s, p, location_id, "read")
+    return _one(s, p, location, rank)
+
+
+@router.patch("/{location_id}")
+def update_location(location_id: int, body: LocationPatch, request: Request,
+                    p: Principal = Depends(require_admin), s: Session = Depends(db_session)):
+    location, rank = load_location(s, p, location_id, "manage")
+    changed = []
+    if body.name is not None and body.name.strip() != location.name:
+        name = body.name.strip()
+        if s.scalar(select(Location.id).where(Location.name == name, Location.id != location.id)):
+            raise ApiError(409, "name_taken", "another location already has this name")
+        location.name = name
+        changed.append("name")
+    if body.enabled is not None:
+        location.enabled = body.enabled
+        changed.append("enabled")
+    if body.one_filesystem is not None:
+        location.options = {**(location.options or {}), "one_filesystem": body.one_filesystem}
+        changed.append("one_filesystem")
+    audit(request, s, "location.update", p.user, target_type="location", target_id=location.id,
+          details={"changed": changed})
+    s.commit()
+    return _one(s, p, location, rank)
+
+
+@router.delete("/{location_id}", status_code=204)
+def delete_location(location_id: int, request: Request, p: Principal = Depends(require_admin),
+                    s: Session = Depends(db_session)):
+    """Forget a location and its index. Its files stay on disk, but its trash is emptied
+    (nothing could restore it any more) and unfinished uploads are removed."""
+    location, _ = load_location(s, p, location_id, "manage")
+    for job in s.scalars(select(Job).where(Job.state.in_(ACTIVE))):
+        params = job.params or {}
+        if job.location_id == location.id or (
+                job.kind == TRANSFER and params.get("source_location_id") == location.id):
+            raise ApiError(409, "job_running", "wait for the location's jobs to end, or cancel them")
+    adapter = adapter_for(location)
+    cleanup_error = ""
+    try:
+        for upload in s.scalars(select(UploadSession).where(UploadSession.location_id == location.id)):
+            adapter.discard_temp(upload.path, upload.temp_name)
+        adapter.clear_trash()
+    except StorageError as exc:  # unmounted or unreadable: forget it anyway
+        cleanup_error = exc.message
+    audit(request, s, "location.delete", p.user, target_type="location", target_id=location.id,
+          details={"name": location.name, "root": location.root,
+                   **({"cleanup_error": cleanup_error} if cleanup_error else {})})
+    s.delete(location)
+    s.commit()
+    shutil.rmtree(thumb_dir(request.app.state.settings, location_id), ignore_errors=True)
+
+
+@router.post("/{location_id}/index", status_code=202)
+def start_index(location_id: int, request: Request, response: Response,
+                body: IndexIn | None = None,
+                p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """Index the whole location (manage access) or refresh one folder (write access)."""
+    path = normalize(body.path if body else "")
+    location, _ = load_location(s, p, location_id, "write" if path else "manage")
+    if not location.enabled:
+        raise ApiError(409, "location_disabled", "turn the location on first")
+    if path:
+        folder = s.scalar(select(Entry).where(Entry.location_id == location.id, Entry.path == path))
+        if folder is None or folder.kind != "dir":
+            raise ApiError(404, "not_found", "this folder is not in the index")
+    existing = active_job(s, index_key(location.id))
+    if existing is not None:
+        response.status_code = 200
+        return {"job": job_out(existing), "existing": True}
+    params = {"location_id": location.id, **({"path": path} if path else {})}
+    job = enqueue(s, INDEX, params, location_id=location.id,
+                  created_by=p.user.id, concurrency_key=index_key(location.id))
+    audit(request, s, "location.index", p.user, target_type="location", target_id=location.id,
+          details={"job_id": job.id, "path": path})
+    s.commit()
+    return {"job": job_out(job), "existing": False}
+
+
+# -- browsing the index ----------------------------------------------------------------
+
+
+def _encode_cursor(sort: str, order: str, values: list) -> str:
+    raw = json.dumps([sort, order, *values], separators=(",", ":"), ensure_ascii=False)
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(cursor: str, sort: str, order: str) -> list:
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        c_sort, c_order, group, value, entry_id = json.loads(raw)
+    except (ValueError, TypeError):
+        raise ApiError(400, "invalid_cursor", "the cursor is not valid") from None
+    value_type = str if sort == "name" else int
+    if (c_sort != sort or c_order != order or type(group) is not int
+            or type(entry_id) is not int or type(value) is not value_type):
+        raise ApiError(400, "invalid_cursor", "the cursor does not match this listing")
+    return [group, value, entry_id]
+
+
+def _after(keys: list[tuple], values: list):
+    """Rows that come after ``values`` in the order given by ``keys`` (column, descending)."""
+    clauses = []
+    for i, (column, descending) in enumerate(keys):
+        equal = [keys[j][0] == values[j] for j in range(i)]
+        clauses.append(and_(*equal, column < values[i] if descending else column > values[i]))
+    return or_(*clauses)
+
+
+@router.get("/{location_id}/entries")
+def list_entries(
+    location_id: int,
+    path: str = "",
+    sort: Literal["name", "size", "mtime"] = "name",
+    order: Literal["asc", "desc"] = "asc",
+    limit: int = Query(default=100, ge=1, le=1000),
+    cursor: str | None = None,
+    dirs_only: bool = False,
+    p: Principal = Depends(principal),
+    s: Session = Depends(db_session),
+):
+    """One folder's contents from the index: folders first, then everything else.
+
+    Pages use a cursor (keyset pagination), so the last page is as fast as the first.
+    """
+    location, _ = load_location(s, p, location_id, "read")
+    rel = normalize(path)
+    parent = s.scalar(select(Entry).where(Entry.location_id == location.id, Entry.path == rel))
+    if parent is None:
+        if rel == "":
+            raise ApiError(404, "not_indexed", "this location has not been indexed yet")
+        raise ApiError(404, "not_found", "this path is not in the index")
+    if parent.kind != "dir":
+        raise ApiError(400, "not_a_directory", "this path is not a folder")
+    descending = order == "desc"
+    keys = [(Entry.sort_group, False), (_SORT_COLUMNS[sort], descending), (Entry.id, descending)]
+    query = select(Entry).where(Entry.parent_id == parent.id)
+    if dirs_only:
+        query = query.where(Entry.kind == "dir")
+    if cursor:
+        query = query.where(_after(keys, _decode_cursor(cursor, sort, order)))
+    query = query.order_by(*[c.desc() if d else c.asc() for c, d in keys]).limit(limit + 1)
+    rows = list(s.scalars(query))
+    next_cursor = None
+    if len(rows) > limit:
+        rows = rows[:limit]
+        last = rows[-1]
+        next_cursor = _encode_cursor(sort, order, [last.sort_group, getattr(last, _SORT_ATTRS[sort]), last.id])
+    return {"parent": entry_out(parent), "items": [entry_out(e) for e in rows], "next_cursor": next_cursor}
+
+
+@router.get("/{location_id}/entry")
+def get_entry(location_id: int, path: str = "", p: Principal = Depends(principal),
+              s: Session = Depends(db_session)):
+    location, _ = load_location(s, p, location_id, "read")
+    entry = s.scalar(select(Entry).where(Entry.location_id == location.id, Entry.path == normalize(path)))
+    if entry is None:
+        raise ApiError(404, "not_found", "this path is not in the index")
+    return entry_out(entry)
+
+
+def _content_disposition(name: str, disposition: str = "attachment") -> str:
+    fallback = re.sub(r"[^A-Za-z0-9._-]", "_", name) or "download"
+    return f"{disposition}; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+_RANGE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+def _parse_range(header: str, size: int) -> tuple[int, int] | None:
+    """One byte range -> (first, last), both included. None: serve the whole file.
+    Raises when the range cannot be satisfied. Several ranges are answered with the whole file."""
+    m = _RANGE.match(header.strip())
+    if not m or not (m.group(1) or m.group(2)):
+        return None
+    first, last = m.group(1), m.group(2)
+    if not first:  # the last N bytes
+        n = int(last)
+        if n == 0 or size == 0:
+            raise ValueError
+        return max(0, size - n), size - 1
+    start = int(first)
+    end = min(int(last), size - 1) if last else size - 1
+    if start >= size or (last and int(last) < start):
+        raise ValueError
+    return start, end
+
+
+def _stream(handle, start: int, length: int):
+    try:
+        handle.seek(start)
+        left = length
+        while left > 0:
+            block = handle.read(min(1024 * 1024, left))
+            if not block:
+                break
+            left -= len(block)
+            yield block
+    finally:
+        handle.close()
+
+
+@router.get("/{location_id}/download")
+def download(location_id: int, path: str, request: Request, inline: bool = False,
+             p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """Stream a file from disk (not from the index). Links are never followed.
+    Supports one byte range (Range / If-Range), so downloads can be resumed.
+
+    With ``inline=true``, images, video, audio and PDF files are sent to be shown in the
+    browser, with a policy that keeps any script in them from running on this site."""
+    location, _ = load_location(s, p, location_id, "read")
+    rel = normalize(path)
+    if not rel:
+        raise ApiError(400, "is_a_directory", "the location root is a folder")
+    name = rel.rsplit("/", 1)[-1]
+    ext = name.rpartition(".")[2].lower() if "." in name else ""
+    media_type = "application/octet-stream"
+    handle = adapter_for(location).open_read(rel)
+    try:
+        st = os.fstat(handle.fileno())
+        size = st.st_size
+        etag = f'"{st.st_ino:x}-{st.st_size:x}-{st.st_mtime_ns:x}"'
+        headers = {
+            "Accept-Ranges": "bytes",
+            "ETag": etag,
+            "Last-Modified": formatdate(st.st_mtime, usegmt=True),
+            "Content-Disposition": _content_disposition(name),
+        }
+        if inline and ext in INLINE:
+            media_type = INLINE[ext]
+            headers["Content-Disposition"] = _content_disposition(name, "inline")
+            headers["Cache-Control"] = "private, no-cache"
+            if ext in PDF:
+                # The browser's PDF viewer needs plugins; the app's own pages may frame it.
+                headers["Content-Security-Policy"] = "frame-ancestors 'self'"
+                headers["X-Frame-Options"] = "SAMEORIGIN"
+            else:
+                headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        wanted = request.headers.get("range")
+        if_range = request.headers.get("if-range")
+        if wanted and if_range and if_range != etag and if_range != headers["Last-Modified"]:
+            wanted = None  # the file changed since the client's first part: send all of it
+        span = None
+        if wanted:
+            try:
+                span = _parse_range(wanted, size)
+            except ValueError:
+                handle.close()
+                return Response(status_code=416, headers={"Content-Range": f"bytes */{size}",
+                                                          "Accept-Ranges": "bytes"})
+    except BaseException:
+        handle.close()
+        raise
+    if span is None:
+        headers["Content-Length"] = str(size)
+        return StreamingResponse(_stream(handle, 0, size), media_type=media_type, headers=headers)
+    start, end = span
+    headers["Content-Length"] = str(end - start + 1)
+    headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(_stream(handle, start, end - start + 1), status_code=206,
+                             media_type=media_type, headers=headers)
+
+
+class _ZipSink:
+    """A write-only, unseekable file for zipfile; the response takes the bytes as they come."""
+
+    def __init__(self):
+        self.parts: list[bytes] = []
+        self.pos = 0
+
+    def write(self, data) -> int:
+        self.parts.append(bytes(data))
+        self.pos += len(data)
+        return len(data)
+
+    def tell(self) -> int:
+        return self.pos
+
+    def flush(self) -> None:
+        pass
+
+    def take(self) -> bytes:
+        data = b"".join(self.parts)
+        self.parts.clear()
+        return data
+
+
+def _zip_time(mtime_ns: int) -> tuple:
+    t = time.gmtime(max(mtime_ns // 1_000_000_000, 315532800))  # zip cannot go before 1980
+    return t[:6]
+
+
+def _zip_stream(adapter, items: list[tuple[str, str]], one_filesystem: bool):
+    """Yield a zip of ``items`` ((path, name in the zip) pairs). Files are stored, not
+    compressed: most large files are compressed already, and the CPU stays free."""
+    sink = _ZipSink()
+    problems: list[str] = []
+    with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+        for path, arcname in items:
+            try:
+                top = adapter.stat(path)
+            except StorageError as exc:
+                problems.append(f"{path}: {exc.message}")
+                continue
+            yield from _zip_entry(zf, sink, adapter, top, arcname, problems)
+            if top.kind != "dir":
+                continue
+            skipped: list[tuple[str, str]] = []
+            prefix = f"{path}/" if path else ""
+            for info in adapter.walk(path, one_filesystem=one_filesystem, skipped=skipped):
+                rest = info.path[len(prefix):]
+                yield from _zip_entry(zf, sink, adapter, info, f"{arcname}/{rest}" if arcname else rest,
+                                      problems)
+            problems.extend(f"{p}: {why}" for p, why in skipped)
+        if problems:
+            text = "These entries are not in this zip file:\n\n" + "\n".join(problems) + "\n"
+            zf.writestr("DIRHIVE-ERRORS.txt", text.encode("utf-8", "backslashreplace"))
+    yield sink.take()
+
+
+def _zip_entry(zf: zipfile.ZipFile, sink: _ZipSink, adapter, info, name: str, problems: list[str]):
+    if not name:
+        return  # the top of the archive
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        problems.append(f"{name.encode('utf-8', 'backslashreplace').decode()}: the name is not valid UTF-8")
+        return
+    if info.kind == "dir":
+        zi = zipfile.ZipInfo(name + "/", _zip_time(info.mtime_ns))
+        zi.external_attr = ((0o40000 | (info.mode & 0o7777)) << 16) | 0x10
+        zf.writestr(zi, b"")
+    elif info.kind == "file":
+        try:
+            handle = adapter.open_read(info.path)
+        except StorageError as exc:
+            problems.append(f"{info.path}: {exc.message}")
+            return
+        try:
+            zi = zipfile.ZipInfo(name, _zip_time(info.mtime_ns))
+            zi.external_attr = (0o100000 | (info.mode & 0o7777)) << 16
+            zi.file_size = os.fstat(handle.fileno()).st_size
+            with zf.open(zi, "w", force_zip64=zi.file_size > 0xFFFF0000) as out:
+                while True:
+                    block = handle.read(1024 * 1024)
+                    if not block:
+                        break
+                    out.write(block)
+                    yield sink.take()
+        finally:
+            handle.close()
+    else:
+        problems.append(f"{info.path}: links and special files are not included")
+        return
+    if sink.parts:
+        yield sink.take()
+
+
+@router.get("/{location_id}/zip")
+def download_zip(location_id: int, request: Request, dir: str = "",
+                 names: list[str] = Query(default=[], max_length=1000),
+                 p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """Download several files or folders of one folder (``dir``), or the folder itself
+    (no ``names``), as one zip file built on the fly."""
+    location, _ = load_location(s, p, location_id, "read")
+    folder = normalize(dir)
+    adapter = adapter_for(location)
+    if adapter.stat(folder).kind != "dir":
+        raise ApiError(400, "not_a_directory", "dir must be a folder")
+    if names:
+        items, seen = [], set()
+        for name in names:
+            rel = normalize(join(folder, name))
+            if index_parent(rel) != folder or rel in seen:
+                raise ApiError(400, "invalid_name", "names must be distinct entries of the folder")
+            seen.add(rel)
+            items.append((rel, rel.rsplit("/", 1)[-1]))
+        base = items[0][1] if len(items) == 1 else (folder.rsplit("/", 1)[-1] if folder else location.name)
+    else:
+        base = folder.rsplit("/", 1)[-1] if folder else location.name
+        items = [(folder, base if folder else "")]
+    one_filesystem = bool((location.options or {}).get("one_filesystem", True))
+    audit(request, s, "file.zip", p.user, target_type="path", target_id=f"{location.id}:{folder}",
+          details={"names": names[:50], "count": len(names)})
+    s.commit()
+    headers = {"Content-Disposition": _content_disposition(f"{base}.zip"),
+               "Cache-Control": "no-store"}
+    return StreamingResponse(_zip_stream(adapter, items, one_filesystem),
+                             media_type="application/zip", headers=headers)
+
+
+def index_parent(path: str) -> str:
+    return path.rsplit("/", 1)[0] if "/" in path else ""

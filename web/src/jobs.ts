@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Follow a job until it ends. Polling for now; server-sent events are planned.
+import { reactive } from 'vue'
+import { api, ApiError } from './api'
+import { formatSize } from './format'
+import { errorText, t } from './i18n'
+import { notify } from './toast'
+import type { ExtractResult, Job, TransferResult } from './types'
+
+export const FINISHED = new Set(['succeeded', 'failed', 'cancelled'])
+
+export function followJob(id: number, onUpdate: (job: Job) => void, everyMs = 2000): () => void {
+  let stopped = false
+  let timer = 0
+  const tick = async () => {
+    if (stopped) return
+    try {
+      const job = await api.get<Job>(`/jobs/${id}`)
+      if (stopped) return
+      onUpdate(job)
+      if (FINISHED.has(job.state)) return
+    } catch {
+      // try again on the next tick
+    }
+    timer = window.setTimeout(tick, everyMs)
+  }
+  void tick()
+  return () => {
+    stopped = true
+    window.clearTimeout(timer)
+  }
+}
+
+export function jobProgress(job: Job): number | null {
+  const { done, total } = job.progress
+  return done !== null && total ? Math.min(100, Math.round((100 * done) / total)) : null
+}
+
+// -- copies and moves running in the background ---------------------------------------
+
+export const transfers = reactive({ items: [] as Job[] })
+const transferListeners = new Set<(job: Job) => void>()
+
+/** Called once when a tracked transfer ends. */
+export function onTransferEnd(listener: (job: Job) => void): () => void {
+  transferListeners.add(listener)
+  return () => transferListeners.delete(listener)
+}
+
+export function trackTransfer(job: Job): void {
+  if (transfers.items.some((j) => j.id === job.id)) return
+  transfers.items.push(job)
+  followJob(job.id, (update) => {
+    const i = transfers.items.findIndex((j) => j.id === update.id)
+    if (i >= 0) transfers.items[i] = update
+    if (!FINISHED.has(update.state)) return
+    announce(update)
+    transferListeners.forEach((listener) => listener(update))
+    window.setTimeout(() => {
+      transfers.items = transfers.items.filter((j) => j.id !== update.id)
+    }, 1500)
+  }, 1000)
+}
+
+/** Why a job failed, in the reader's language when the job saved an error code. */
+export function jobError(job: Job): string {
+  const saved = (job.result as ExtractResult | null)?.error
+  return saved ? errorText(new ApiError(0, saved.code, saved.message)) : job.error ?? ''
+}
+
+function announceExtract(job: Job): void {
+  const r = job.result as ExtractResult | null
+  if (job.state === 'failed') {
+    notify(`${t('archive.failed')}: ${jobError(job)}`, 'error', 9000)
+    return
+  }
+  notify(t('archive.extracted', { n: r?.files ?? 0, target: r?.target || '/' }), 'success')
+  if (r?.skipped_count) notify(t('archive.skipped', { n: r.skipped_count }), 'info', 8000)
+}
+
+export async function cancelJob(id: number): Promise<void> {
+  await api.post(`/jobs/${id}/cancel`)
+}
+
+function announce(job: Job): void {
+  if (job.state === 'cancelled') {
+    notify(t('files.transferCancelled'), 'info', 6000)
+    return
+  }
+  if (job.kind === 'extract') {
+    announceExtract(job)
+    return
+  }
+  const r = job.result as TransferResult | null
+  const done = r?.done ?? 0
+  if (done) {
+    let text = t(r?.op === 'move' ? 'files.moved' : 'files.copied', { n: done })
+    if (r?.bytes) text += ` (${formatSize(r.bytes)})`
+    if (r?.skipped) text += ` · ${t('files.transferSkipped', { n: r.skipped })}`
+    notify(text, 'success')
+  } else if (r?.skipped && !r.failed) {
+    notify(t('files.transferSkipped', { n: r.skipped }), 'info')
+  }
+  const failed = r?.items.filter((i) => i.state === 'failed') ?? []
+  if (failed.length) {
+    const first = failed[0]
+    const why = errorText(new ApiError(0, first.error?.code ?? 'error', first.error?.message ?? ''))
+    notify(t('files.someFailed', { n: failed.length, first: `${first.path}: ${why}` }), 'error', 9000)
+  } else if (job.state === 'failed') {
+    notify(`${t('jobs.state.failed')}: ${job.error}`, 'error', 9000)
+  }
+}

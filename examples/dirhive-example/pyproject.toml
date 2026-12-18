@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dirhive-example"
+version = "0.1.0"
+description = "An example DirHive plugin: file type reports and recent changes"
+license = "AGPL-3.0-only"
+requires-python = ">=3.11"
+dependencies = ["dirhive"]
+
+# This is how DirHive finds the plugin. Enable it with DIRHIVE_PLUGINS=example.
+[project.entry-points."dirhive.plugins"]
+example = "dirhive_example:plugin"
+
+[tool.setuptools.packages.find]
+include = ["dirhive_example*"]
+
+[tool.setuptools.package-data]
+dirhive_example = ["static/*", "migrations/*.py"]

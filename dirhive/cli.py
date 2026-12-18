@@ -1,0 +1,205 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+"""The `dirhive` command."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import logging
+import os
+import signal
+import sys
+
+from sqlalchemy import select
+
+from .config import Settings
+from .db import Database
+from .security import MIN_PASSWORD_LENGTH, hash_password
+
+
+def _password() -> str:
+    password = os.environ.get("DIRHIVE_ADMIN_PASSWORD")
+    if password is None:
+        password = getpass.getpass("Password: ")
+        if getpass.getpass("Again: ") != password:
+            raise SystemExit("the passwords do not match")
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise SystemExit(f"the password must be at least {MIN_PASSWORD_LENGTH} characters")
+    return password
+
+
+def cmd_migrate(db: Database, settings: Settings, args) -> int:
+    from .migrate import current_revision, upgrade
+
+    before = current_revision(db)
+    upgrade(db)
+    after = current_revision(db)
+    if before == after:
+        print(f"database is up to date (revision {after})")
+    else:
+        print(f"database upgraded from {before or 'an empty database'} to revision {after}")
+    from . import plugins
+    from .migrate import upgrade_plugins
+
+    for name, old, new in upgrade_plugins(db, plugins.load(settings, db)):
+        state = f"up to date (revision {new})" if old == new else f"upgraded from {old or 'nothing'} to {new}"
+        print(f"plugin {name}: tables {state}")
+    return 0
+
+
+def cmd_plugins(db: Database, settings: Settings, args) -> int:
+    from . import __version__, plugins
+
+    installed = plugins.discover()
+    if not installed:
+        print("no plugins are installed")
+        return 0
+    loaded = {p.name: p for p in plugins.load(settings, db)}
+    for name in sorted(installed):
+        p = loaded.get(name)
+        if p is not None:
+            parts = [f"{len(p.pages)} pages", f"{len(p.jobs)} job kinds", f"{len(p.permissions)} permissions"]
+            print(f"{name} {p.version}: enabled ({', '.join(parts)})")
+        elif "*" in settings.plugins or name in settings.plugins:
+            print(f"{name}: enabled but failed to load (see the log above); DirHive is {__version__}")
+        else:
+            print(f"{name}: installed, not enabled (add it to DIRHIVE_PLUGINS)")
+    return 0
+
+
+def cmd_create_admin(db: Database, settings: Settings, args) -> int:
+    from .models import User
+
+    username = args.username.strip().lower()
+    with db.sessions() as s:
+        if s.scalar(select(User.id).where(User.username == username)) is not None:
+            raise SystemExit(f"user {username} already exists")
+        s.add(User(username=username, display_name=args.display_name, is_admin=True,
+                   password_hash=hash_password(_password())))
+        s.commit()
+    print(f"created administrator {username}")
+    return 0
+
+
+def cmd_add_location(db: Database, settings: Settings, args) -> int:
+    from .models import Location
+
+    from .roots import RootError, check_root
+
+    with db.sessions() as s:
+        if s.scalar(select(Location.id).where(Location.name == args.name)) is not None:
+            raise SystemExit(f"a location named {args.name} already exists")
+        try:
+            root = check_root(settings, s, os.path.abspath(args.root))
+        except RootError as exc:
+            raise SystemExit(f"cannot add {args.root}: {exc}") from None
+        s.add(Location(name=args.name, kind="local", root=root, options={"one_filesystem": True}))
+        s.commit()
+    print(f"added location {args.name} -> {root}")
+    return 0
+
+
+def cmd_index(db: Database, settings: Settings, args) -> int:
+    from .jobs import Worker, active_job, enqueue
+    from .models import Job, Location
+    from .tasks import INDEX, index_key
+
+    with db.sessions() as s:
+        location = s.scalar(select(Location).where(Location.name == args.location))
+        if location is None:
+            raise SystemExit(f"no location named {args.location}")
+        job = active_job(s, index_key(location.id)) or enqueue(
+            s, INDEX, {"location_id": location.id}, location_id=location.id,
+            concurrency_key=index_key(location.id))
+        s.commit()
+        job_id = job.id
+    print(f"index job {job_id} queued")
+    if args.wait:
+        Worker(db, settings).run_until_idle(timeout=float("inf"))
+        with db.sessions() as s:
+            job = s.get(Job, job_id)
+            print(f"job {job_id}: {job.state}")
+            if job.result:
+                for key in ("dirs", "files", "inserted", "updated", "deleted", "total_size"):
+                    print(f"  {key}: {job.result.get(key)}")
+            return 0 if job.state == "succeeded" else 1
+    return 0
+
+
+def cmd_serve(db: Database, settings: Settings, args) -> int:
+    import uvicorn
+
+    from .api import create_app
+
+    uvicorn.run(create_app(settings, db), host=args.host, port=args.port, proxy_headers=False)
+    return 0
+
+
+def cmd_maintenance(db: Database, settings: Settings, args) -> int:
+    from .maintenance import run
+
+    done = run(db.sessions, settings)
+    print(f"trash items deleted for good: {done['trash_purged']}; "
+          f"expired uploads removed: {done['uploads_expired']}")
+    return 0
+
+
+def cmd_worker(db: Database, settings: Settings, args) -> int:
+    from . import plugins
+    from .jobs import Worker
+
+    plugins.load(settings, db)  # their job kinds
+    worker = Worker(db, settings)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: worker.stop())
+    worker.run_forever()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="dirhive", description="DirHive file manager")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("migrate", help="create or upgrade the database")
+    p = sub.add_parser("create-admin",
+                       help="create an administrator (password from DIRHIVE_ADMIN_PASSWORD or a prompt)")
+    p.add_argument("--username", required=True)
+    p.add_argument("--display-name", default="")
+    p = sub.add_parser("add-location", help="add a local folder as a location")
+    p.add_argument("--name", required=True)
+    p.add_argument("--root", required=True)
+    p = sub.add_parser("index", help="queue an index job for a location")
+    p.add_argument("location", help="location name")
+    p.add_argument("--wait", action="store_true", help="run it in this process and wait")
+    p = sub.add_parser("serve", help="run the API server")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    sub.add_parser("worker", help="run background jobs")
+    sub.add_parser("plugins", help="list installed plugins and whether they are enabled")
+    sub.add_parser("maintenance", help="empty old trash and drop abandoned uploads now "
+                                       "(the worker also does this every 10 minutes)")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("alembic").setLevel(logging.WARNING)  # keep migrations quiet unless something is wrong
+    settings = Settings.from_env()
+    settings.ensure_data_dir()
+    db = Database(settings.database_url)
+    commands = {
+        "migrate": cmd_migrate,
+        "create-admin": cmd_create_admin,
+        "add-location": cmd_add_location,
+        "index": cmd_index,
+        "serve": cmd_serve,
+        "worker": cmd_worker,
+        "maintenance": cmd_maintenance,
+        "plugins": cmd_plugins,
+    }
+    try:
+        return commands[args.command](db, settings, args)
+    finally:
+        db.dispose()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

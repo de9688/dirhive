@@ -1,0 +1,246 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+"""Inline viewing, text previews, thumbnails and the limited helper processes."""
+
+import dataclasses
+import io
+import os
+import shutil
+import sys
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from dirhive import limits, maintenance
+from dirhive.api import create_app
+from dirhive.jobs import Worker
+from dirhive.preview import preview_kind, read_text
+
+from conftest import PASSWORD, add_user
+
+PIL = pytest.importorskip("PIL")
+from PIL import Image  # noqa: E402
+
+HAVE_FFMPEG = shutil.which("ffmpeg") is not None
+
+
+def _png(width=800, height=600, color=(200, 30, 30), mode="RGB") -> bytes:
+    out = io.BytesIO()
+    Image.new(mode, (width, height), color).save(out, "PNG")
+    return out.getvalue()
+
+
+@pytest.fixture
+def media(tmp_path):
+    root = tmp_path / "media"
+    (root / "pics").mkdir(parents=True)
+    (root / "pics" / "red.png").write_bytes(_png())
+    (root / "pics" / "tall.png").write_bytes(_png(100, 1000, (0, 0, 255, 128), "RGBA"))
+    (root / "pics" / "broken.jpg").write_bytes(b"\xff\xd8\xff\xe0 this is not really a jpeg")
+    (root / "pics" / "empty.png").write_bytes(b"")
+    (root / "pics" / "page.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+    (root / "doc.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+    (root / "notes.txt").write_text("hello\nworld\n")
+    (root / "chinese-gbk.txt").write_bytes("中文内容，GBK 编码。".encode("gb18030"))
+    (root / "utf16.txt").write_bytes("﻿wide text".encode("utf-16-le"))
+    (root / "blob.bin").write_bytes(b"\x00\x01\x02" * 100)
+    (root / "README").write_text("read me")
+    (root / "song.mp3").write_bytes(b"ID3" + b"\x00" * 100)
+    return root
+
+
+@pytest.fixture
+def client(db, settings, media):
+    app = create_app(settings, db)
+    add_user(db, "admin", admin=True)
+    with TestClient(app) as c:
+        r = c.post("/api/auth/login", json={"username": "admin", "password": PASSWORD})
+        c.headers["X-CSRF-Token"] = r.json()["csrf_token"]
+        loc = c.post("/api/locations", json={"name": "media", "root": str(media)}).json()["id"]
+        c.post(f"/api/locations/{loc}/index")
+        Worker(db, settings).run_until_idle()
+        yield c, loc
+
+
+def test_preview_kinds():
+    assert preview_kind("a.JPG", "JPG") == "image"
+    assert preview_kind("a.mkv", "mkv") == "video"
+    assert preview_kind("a.flac", "flac") == "audio"
+    assert preview_kind("a.pdf", "pdf") == "pdf"
+    assert preview_kind("a.py", "py") == "text"
+    assert preview_kind("README", "") == "text"
+    assert preview_kind("a.exe", "exe") is None
+
+
+def test_entries_say_how_they_can_be_previewed(client):
+    c, loc = client
+    items = {e["name"]: e for e in c.get(f"/api/locations/{loc}/entries", params={"limit": 50}).json()["items"]}
+    assert items["pics"]["preview"] is None
+    assert items["doc.pdf"]["preview"] == "pdf"
+    assert items["notes.txt"]["preview"] == "text"
+    assert items["blob.bin"]["preview"] is None and items["blob.bin"]["thumb"] is None
+    assert items["song.mp3"]["thumb"] is None
+    pics = c.get(f"/api/locations/{loc}/entries", params={"path": "pics"}).json()["items"]
+    thumbs = {e["name"]: e["thumb"] for e in pics}
+    assert thumbs == {"broken.jpg": "image", "empty.png": None, "page.svg": None, "red.png": "image",
+                      "tall.png": "image"}
+
+
+def test_inline_view_headers(client):
+    c, loc = client
+    r = c.get(f"/api/locations/{loc}/download", params={"path": "pics/red.png", "inline": "true"})
+    assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+    assert r.headers["content-disposition"].startswith("inline;")
+    assert "sandbox" in r.headers["content-security-policy"]
+    svg = c.get(f"/api/locations/{loc}/download", params={"path": "pics/page.svg", "inline": "true"})
+    assert svg.headers["content-type"].startswith("image/svg+xml")
+    assert "sandbox" in svg.headers["content-security-policy"]
+    assert "default-src 'none'" in svg.headers["content-security-policy"]
+    pdf = c.get(f"/api/locations/{loc}/download", params={"path": "doc.pdf", "inline": "true"})
+    assert pdf.headers["content-type"] == "application/pdf"
+    assert pdf.headers["content-security-policy"] == "frame-ancestors 'self'"
+    assert pdf.headers["x-frame-options"] == "SAMEORIGIN"
+    # Ranges still work, so video can seek.
+    part = c.get(f"/api/locations/{loc}/download", params={"path": "song.mp3", "inline": "true"},
+                 headers={"Range": "bytes=0-2"})
+    assert part.status_code == 206 and part.content == b"ID3" and part.headers["content-type"] == "audio/mpeg"
+    # Other files are always downloads.
+    other = c.get(f"/api/locations/{loc}/download", params={"path": "notes.txt", "inline": "true"})
+    assert other.headers["content-type"] == "application/octet-stream"
+    assert other.headers["content-disposition"].startswith("attachment;")
+    plain = c.get(f"/api/locations/{loc}/download", params={"path": "pics/red.png"})
+    assert plain.headers["content-disposition"].startswith("attachment;")
+
+
+def test_text_preview(client, media):
+    c, loc = client
+    r = c.get(f"/api/locations/{loc}/text", params={"path": "notes.txt"}).json()
+    assert r == {"text": "hello\nworld\n", "encoding": "utf-8", "truncated": False, "binary": False, "size": 12}
+    gbk = c.get(f"/api/locations/{loc}/text", params={"path": "chinese-gbk.txt"}).json()
+    assert gbk["text"] == "中文内容，GBK 编码。" and gbk["encoding"] == "gb18030"
+    wide = c.get(f"/api/locations/{loc}/text", params={"path": "utf16.txt"}).json()
+    assert wide["text"] == "wide text" and wide["encoding"] == "utf-16-le"
+    blob = c.get(f"/api/locations/{loc}/text", params={"path": "blob.bin"}).json()
+    assert blob["binary"] and blob["text"] == ""
+    assert c.get(f"/api/locations/{loc}/text", params={"path": "pics"}).json()["error"]["code"] == "is_a_directory"
+    assert c.get(f"/api/locations/{loc}/text", params={"path": "notes.txt", "limit": 10}).status_code == 422
+
+
+def test_text_preview_cut_inside_a_character(tmp_path):
+    path = tmp_path / "long.txt"
+    path.write_text("é" * 3000)  # 2 bytes each
+    with open(path, "rb") as f:
+        result = read_text(f, 1025)  # cuts the 513th character in half
+    assert result.truncated and result.text == "é" * 512 and result.encoding == "utf-8"
+
+
+def test_image_thumbnails_are_made_once_and_cached(client, settings):
+    c, loc = client
+    r = c.get(f"/api/locations/{loc}/thumb", params={"path": "pics/red.png"})
+    assert r.status_code == 200 and r.headers["content-type"] == "image/webp"
+    assert "max-age" in r.headers["cache-control"]
+    image = Image.open(io.BytesIO(r.content))
+    assert image.size == (320, 240) and image.format == "WEBP"
+    tall = Image.open(io.BytesIO(c.get(f"/api/locations/{loc}/thumb", params={"path": "pics/tall.png"}).content))
+    assert tall.size == (32, 320) and tall.mode == "RGBA"
+    cached = list((settings.data_dir / "thumbs" / str(loc)).rglob("*.webp"))
+    assert len(cached) == 2
+    before = cached[0].stat().st_mtime_ns
+    assert c.get(f"/api/locations/{loc}/thumb", params={"path": "pics/red.png"}).content == r.content
+    assert len(list((settings.data_dir / "thumbs" / str(loc)).rglob("*.webp"))) == 2
+    assert cached[0].stat().st_mtime_ns == before
+
+
+def test_a_changed_file_gets_a_new_thumbnail(client, media):
+    c, loc = client
+    first = c.get(f"/api/locations/{loc}/thumb", params={"path": "pics/red.png"}).content
+    (media / "pics" / "red.png").write_bytes(_png(400, 400, (0, 200, 0)))
+    second = c.get(f"/api/locations/{loc}/thumb", params={"path": "pics/red.png"}).content
+    assert first != second and Image.open(io.BytesIO(second)).size == (320, 320)
+
+
+def test_files_without_a_thumbnail(client, settings):
+    c, loc = client
+    for path in ("pics/broken.jpg", "pics/empty.png", "pics/page.svg", "notes.txt"):
+        r = c.get(f"/api/locations/{loc}/thumb", params={"path": path})
+        assert r.status_code == 404 and r.json()["error"]["code"] == "no_thumbnail", path
+    assert list((settings.data_dir / "thumbs" / str(loc)).rglob("*.fail"))  # broken.jpg is not tried again
+    assert c.get(f"/api/locations/{loc}/thumb", params={"path": "nope.png"}).status_code == 404
+
+
+def test_thumbnails_can_be_turned_off(db, settings, media):
+    off = dataclasses.replace(settings, thumbnails=False)
+    app = create_app(off, db)
+    add_user(db, "admin", admin=True)
+    with TestClient(app) as c:
+        signed_in = c.post("/api/auth/login", json={"username": "admin", "password": PASSWORD})
+        c.headers["X-CSRF-Token"] = signed_in.json()["csrf_token"]
+        assert c.get("/api/features").json()["thumbnails"] == []
+        loc = c.post("/api/locations", json={"name": "m", "root": str(media)}).json()["id"]
+        assert c.get(f"/api/locations/{loc}/thumb", params={"path": "pics/red.png"}).status_code == 404
+
+
+def test_thumbnail_cleanup(client, settings, db):
+    c, loc = client
+    c.get(f"/api/locations/{loc}/thumb", params={"path": "pics/red.png"})
+    c.get(f"/api/locations/{loc}/thumb", params={"path": "pics/tall.png"})
+    files = sorted((settings.data_dir / "thumbs" / str(loc)).rglob("*.webp"))
+    old = time.time() - 61 * 86400
+    os.utime(files[0], (old, old))
+    stray = settings.data_dir / "thumbs" / "9999"
+    stray.mkdir()
+    assert maintenance.run(db.sessions, settings)["thumbnails_purged"] == 1
+    assert not files[0].exists() and files[1].exists() and not stray.exists()
+    assert c.delete(f"/api/locations/{loc}").status_code == 204
+    assert not (settings.data_dir / "thumbs" / str(loc)).exists()
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg is not installed")
+def test_video_thumbnails(client, media):
+    c, loc = client
+    import subprocess
+
+    for name, seconds in (("clip.mp4", 3), ("short.mp4", 0.2)):
+        source = f"testsrc=size=640x360:rate=10:duration={seconds}"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source,
+                        "-pix_fmt", "yuv420p", str(media / name)], check=True)
+        r = c.get(f"/api/locations/{loc}/thumb", params={"path": name})
+        assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg", name
+        assert Image.open(io.BytesIO(r.content)).size == (320, 180)
+    assert "video" in c.get("/api/features").json()["thumbnails"]
+
+
+def test_helpers_run_with_limits(tmp_path):
+    ok = limits.run([sys.executable, "-c", "print('hi')"])
+    assert ok.returncode == 0 and ok.output == b"hi\n"
+    with pytest.raises(limits.LimitExceeded) as e:
+        limits.run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.5)
+    assert e.value.what == "time"
+    with pytest.raises(limits.LimitExceeded) as e:
+        limits.run([sys.executable, "-c", "import sys; sys.stdout.write('x' * 100000)"], max_output=1000)
+    assert e.value.what == "output"
+    eat = [sys.executable, "-I", "-m", "dirhive.limits", "--memory", "200", "--cpu", "5", "--",
+           sys.executable, "-c", "b = bytearray(400 * 1024 * 1024)"]
+    assert limits.run(eat).returncode != 0  # MemoryError
+    write = [sys.executable, "-I", "-m", "dirhive.limits", "--memory", "500", "--cpu", "5", "--",
+             sys.executable, "-c", f"f = open({str(tmp_path / 'x')!r}, 'wb', buffering=0); f.write(b'data')"]
+    # Python ignores SIGXFSZ, so the write fails with an error instead of killing it.
+    assert limits.run(write).returncode != 0 and (tmp_path / "x").stat().st_size == 0
+    shell = [sys.executable, "-I", "-m", "dirhive.limits", "--memory", "500", "--cpu", "5", "--",
+             "sh", "-c", f"echo data > {tmp_path / 'y'}"]
+    with pytest.raises(limits.LimitExceeded) as e:
+        limits.run(shell)
+    assert e.value.what == "file write"
+    spin = [sys.executable, "-I", "-m", "dirhive.limits", "--memory", "500", "--cpu", "1", "--",
+            sys.executable, "-c", "while True: pass"]
+    with pytest.raises(limits.LimitExceeded) as e:
+        limits.run(spin, timeout=20)
+    assert e.value.what == "cpu"
+
+
+def test_decompression_bombs_get_no_thumbnail(client, media, settings, db):
+    c, loc = client
+    Image.new("1", (12000, 12000)).save(media / "bomb.png")  # 144 megapixels, a small file
+    r = c.get(f"/api/locations/{loc}/thumb", params={"path": "bomb.png"})
+    assert r.status_code == 404
