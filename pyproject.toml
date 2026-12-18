@@ -32,6 +32,7 @@ dependencies = [
   "alembic>=1.13",
   "packaging>=23",
   "pillow>=10.1",
+  "segno>=1.6",  # QR codes for setting up two-step sign-in
 ]
 
 [project.optional-dependencies]

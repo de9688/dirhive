@@ -2,17 +2,16 @@
 <!-- Shows one file of a folder, with previous / next through the folder's files. -->
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { api, downloadUrl, inlineUrl } from '../api'
+import { locationSource, type FileSource, type TextResult } from '../api'
 import { formatDate, formatSize } from '../format'
 import { errorText, t } from '../i18n'
 import type { Entry } from '../types'
 import FileIcon from './FileIcon.vue'
 import Icon from './Icon.vue'
 
-const props = defineProps<{ locationId: number; entries: Entry[]; start: number }>()
+const props = defineProps<{ locationId?: number; source?: FileSource; entries: Entry[]; start: number }>()
+const src = computed(() => props.source ?? locationSource(props.locationId ?? 0))
 const emit = defineEmits<{ close: [] }>()
-
-interface TextResult { text: string; encoding: string; truncated: boolean; binary: boolean; size: number }
 
 const index = ref(props.start)
 const entry = computed<Entry | undefined>(() => props.entries[index.value])
@@ -31,7 +30,7 @@ async function loadText(limit?: number) {
   loadingText.value = true
   textError.value = ''
   try {
-    const result = await api.get<TextResult>(`/locations/${props.locationId}/text`, { path: current.path, limit })
+    const result = await src.value.text(current.path, limit)
     if (entry.value === current) text.value = result
   } catch (e) {
     if (entry.value === current) textError.value = errorText(e)
@@ -87,12 +86,12 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
         <a
           v-if="entry.preview && entry.preview !== 'text'"
           class="btn btn-ghost btn-sm icon-btn"
-          :href="inlineUrl(locationId, entry.path)"
+          :href="src.inline(entry.path)"
           target="_blank"
           rel="noopener"
           :title="t('preview.openNew')"
         ><Icon name="external" :size="16" /></a>
-        <a class="btn btn-ghost btn-sm icon-btn" :href="downloadUrl(locationId, entry.path)" :title="t('files.download')"><Icon name="download" :size="16" /></a>
+        <a class="btn btn-ghost btn-sm icon-btn" :href="src.download(entry.path)" :title="t('files.download')"><Icon name="download" :size="16" /></a>
         <button class="btn btn-ghost btn-sm icon-btn" :title="t('common.close')" @click="emit('close')"><Icon name="x" :size="16" /></button>
       </header>
 
@@ -102,15 +101,15 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
 
         <template v-if="mediaError">
           <div class="viewer-card">
-            <FileIcon :entry="entry" :location-id="locationId" :size="48" />
+            <FileIcon :entry="entry" :source="src" :size="48" />
             <p>{{ t('preview.cannotShow') }}</p>
-            <a class="btn btn-primary" :href="downloadUrl(locationId, entry.path)"><Icon name="download" />{{ t('files.download') }}</a>
+            <a class="btn btn-primary" :href="src.download(entry.path)"><Icon name="download" />{{ t('files.download') }}</a>
           </div>
         </template>
         <img
           v-else-if="entry.preview === 'image'"
           :key="entry.path"
-          :src="inlineUrl(locationId, entry.path)"
+          :src="src.inline(entry.path)"
           :alt="entry.name"
           :title="t(actualSize ? 'preview.fit' : 'preview.actualSize')"
           @click="actualSize = !actualSize"
@@ -119,7 +118,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
         <video
           v-else-if="entry.preview === 'video'"
           :key="entry.path"
-          :src="inlineUrl(locationId, entry.path)"
+          :src="src.inline(entry.path)"
           controls
           autoplay
           preload="metadata"
@@ -127,19 +126,19 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
         />
         <div v-else-if="entry.preview === 'audio'" class="viewer-card">
           <Icon name="music" :size="56" />
-          <audio :key="entry.path" :src="inlineUrl(locationId, entry.path)" controls autoplay @error="mediaError = true" />
+          <audio :key="entry.path" :src="src.inline(entry.path)" controls autoplay @error="mediaError = true" />
         </div>
         <iframe
           v-else-if="entry.preview === 'pdf'"
           :key="entry.path"
-          :src="inlineUrl(locationId, entry.path)"
+          :src="src.inline(entry.path)"
           :title="entry.name"
         />
         <div v-else-if="entry.preview === 'text'" class="viewer-text">
           <div v-if="textError" class="error-text" role="alert">{{ textError }}</div>
           <div v-else-if="!text" class="muted">{{ t('common.loading') }}</div>
           <div v-else-if="text.binary" class="viewer-card">
-            <FileIcon :entry="entry" :location-id="locationId" :size="48" />
+            <FileIcon :entry="entry" :source="src" :size="48" />
             <p>{{ t('preview.binary') }}</p>
           </div>
           <template v-else>
@@ -151,10 +150,10 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
           </template>
         </div>
         <div v-else class="viewer-card">
-          <FileIcon :entry="entry" :location-id="locationId" :size="48" />
+          <FileIcon :entry="entry" :source="src" :size="48" />
           <p>{{ t('preview.none') }}</p>
           <p class="muted">{{ formatSize(entry.size) }} · {{ formatDate(entry.mtime) }}</p>
-          <a class="btn btn-primary" :href="downloadUrl(locationId, entry.path)"><Icon name="download" />{{ t('files.download') }}</a>
+          <a class="btn btn-primary" :href="src.download(entry.path)"><Icon name="download" />{{ t('files.download') }}</a>
         </div>
       </div>
     </div>

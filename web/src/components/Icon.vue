@@ -41,6 +41,10 @@ const PATHS: Record<string, string> = {
   external: 'M14 4h6v6 M20 4l-9 9 M18 14v6H4V6h6',
   archive: 'M3 4h18v4H3z M5 8v12h14V8 M10 12h4',
   search: 'M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14z M20 20l-4.2-4.2',
+  share: 'M18 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M18 22a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M8.6 13.5l6.8 4 M15.4 6.5l-6.8 4',
+  phone: 'M7 2.5h10v19H7z M11 18.5h2',
+  monitor: 'M3 4.5h18v12H3z M8 20.5h8 M12 16.5v4',
+  lock: 'M6 11h12v10H6z M8.5 11V7.5a3.5 3.5 0 0 1 7 0V11',
 }
 </script>
 

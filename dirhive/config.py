@@ -46,6 +46,9 @@ def parse_concurrency(value: str) -> dict[str, int]:
     return limits
 
 
+TWO_FACTOR_POLICIES = ("optional", "admins", "all")
+
+
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path
@@ -56,6 +59,7 @@ class Settings:
     job_lease_seconds: int = 60
     login_max_failures: int = 10
     login_window_minutes: int = 15
+    two_factor: str = "optional"  # who must use two-step sign-in: optional, admins or all
     worker_concurrency: Mapping[str, int] = field(default_factory=lambda: {"index": 1, "transfer": 2})
     max_upload_bytes: int = 0  # 0 = no limit (the reverse proxy may still have one)
     trash_days: int = 30  # trash older than this is deleted for good; 0 = keep it
@@ -107,6 +111,12 @@ class Settings:
         if env.get("DIRHIVE_THUMBNAIL_MAX_MEGAPIXELS"):
             kw["thumbnail_max_pixels"] = _int(env["DIRHIVE_THUMBNAIL_MAX_MEGAPIXELS"],
                                               "DIRHIVE_THUMBNAIL_MAX_MEGAPIXELS", 1) * 1_000_000
+        if env.get("DIRHIVE_TWO_FACTOR"):
+            policy = env["DIRHIVE_TWO_FACTOR"].strip().lower()
+            if policy not in TWO_FACTOR_POLICIES:
+                raise ValueError(f"DIRHIVE_TWO_FACTOR must be one of {', '.join(TWO_FACTOR_POLICIES)}, "
+                                 f"got {env['DIRHIVE_TWO_FACTOR']!r}")
+            kw["two_factor"] = policy
         if env.get("DIRHIVE_FFMPEG"):
             kw["ffmpeg"] = env["DIRHIVE_FFMPEG"]
         if env.get("DIRHIVE_7Z"):

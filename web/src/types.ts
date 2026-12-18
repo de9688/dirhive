@@ -13,6 +13,71 @@ export interface User {
   is_active: boolean
   created_at: string
   permissions: string[]
+  two_factor?: boolean // two-step sign-in is on
+}
+
+export interface TwoFactorStatus {
+  enabled: boolean
+  enabled_at: string | null
+  recovery_codes_left: number
+  required: boolean // this server requires it for the account
+}
+
+export interface SignedInBrowser {
+  id: number
+  created_at: string
+  last_seen_at: string
+  expires_at: string
+  ip: string
+  last_ip: string
+  user_agent: string
+  current: boolean
+}
+
+export type ShareKind = 'download' | 'upload'
+
+export interface Share {
+  id: number
+  token: string
+  url: string
+  kind: ShareKind
+  location_id: number
+  location: string
+  path: string
+  name: string
+  is_dir: boolean
+  created_at: string
+  created_by: { id: number; username: string } | null
+  expires_at: string | null
+  has_password: boolean
+  max_downloads: number | null
+  downloads: number
+  upload_limit_bytes: number | null
+  uploaded_bytes: number
+  uploads: number
+  note: string
+  last_used_at: string | null
+  // Why it does not work now (expired, used_up, full, owner_lost_access, sharing_off, missing).
+  problem: string | null
+}
+
+/** What a share link shows to anyone who has it. */
+export interface ShareInfo {
+  kind: ShareKind
+  locked: boolean
+  needs_password: boolean
+  name?: string
+  is_dir?: boolean
+  entry?: Entry | null
+  shared_by?: string
+  expires_at?: string | null
+  thumbnails?: string[]
+  max_downloads?: number | null
+  downloads_left?: number | null
+  previews?: boolean
+  upload_limit_bytes?: number | null
+  upload_bytes_left?: number | null
+  max_file_bytes?: number | null
 }
 
 export interface Grant {
@@ -30,12 +95,13 @@ export interface Location {
   last_indexed_at: string | null
   last_full_indexed_at: string | null
   index_every_minutes: number
+  sharing: boolean // users may make share links
   size: number | null
   files: number | null
   dirs: number | null
   index_job_id: number | null
   root?: string
-  options?: { one_filesystem?: boolean; index_every_minutes?: number }
+  options?: { one_filesystem?: boolean; index_every_minutes?: number; sharing?: boolean }
 }
 
 export type PreviewKind = 'image' | 'video' | 'audio' | 'pdf' | 'text'

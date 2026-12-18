@@ -17,7 +17,7 @@ from ..config import Settings
 from ..db import Database
 from . import errors
 from .deps import Principal, principal
-from .routes import archives, audit, auth, duplicates, files, jobs, locations, preview, search, users
+from .routes import archives, audit, auth, duplicates, files, jobs, locations, preview, search, shares, users
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 SECURITY_HEADERS = {
@@ -50,6 +50,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         response.headers["X-Request-ID"] = request.state.request_id
         for name, value in SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
+        if request.url.path.startswith(("/s/", "/api/s/")):
+            # Share links are not for search engines, wherever someone posted one.
+            response.headers.setdefault("X-Robots-Tag", "noindex, nofollow")
         if request.url.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
         elif request.url.path.startswith("/assets/"):
@@ -58,7 +61,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         return response
 
     errors.install(app)
-    for module in (auth, users, locations, search, files, preview, archives, duplicates, jobs, audit):
+    for module in (auth, users, locations, search, files, preview, archives, duplicates, shares, jobs, audit):
         app.include_router(module.router)
 
     @app.get("/api/health", tags=["meta"])

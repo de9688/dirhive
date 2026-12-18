@@ -4,6 +4,42 @@ All notable changes are listed here. Versions follow [semantic versioning](https
 until 1.0, minor versions may change the API and the database schema (`dirhive migrate`
 upgrades the database).
 
+## [Unreleased]
+
+### Added
+
+- Search by name in a location or a folder, with filters for type, size and date, sorting,
+  and counts; the web interface previews, downloads or opens the folder of a result.
+- Space analysis: a folder's contents by size, the disk's free space, totals by type and
+  extension, the largest files and files not changed for years.
+- Scheduled indexing per location, with quick runs that skip unchanged folders and a full
+  run at least every `DIRHIVE_FULL_INDEX_HOURS` (24). `dirhive index --quick` and
+  `{"quick": true}` in `POST /api/locations/{id}/index` run one by hand.
+- Database revision 0006: three indexes of the entries table for search and space
+  analysis. On a large database the upgrade takes a while (about 30 seconds per three
+  million entries) and the database grows by about a third.
+- Share links: a link to a file or folder that anyone can open without an account, with
+  an expiry date, a password and a download limit if wanted; or a link that collects
+  files into a folder, with a space limit, where visitors see nothing of what is there and
+  nothing is overwritten. Links keep working when the item is renamed or moved, and stop
+  when their owner loses access. "Share links" in the menu lists them;
+  administrators see everyone's. Each location can turn sharing off.
+- Two-step sign-in with an authenticator app (time-based codes, RFC 6238), with ten
+  single-use recovery codes. `DIRHIVE_TWO_FACTOR=admins` or `all` requires it.
+  Administrators can reset it for a user who lost their phone.
+- The account page lists the browsers signed in, with their address and last activity,
+  and signs out any of them; administrators can sign a user out everywhere.
+- Database revision 0007: the shares table, the two-step columns of users, and the last
+  activity of sign-ins.
+- New dependency: [segno](https://pypi.org/project/segno/) (BSD) draws the QR code for
+  setting up two-step sign-in.
+
+### Fixed
+
+- With SQLite, indexing a large tree could fail with "database is locked": the indexer
+  kept its write lock while reporting progress and while reading the next folder from
+  disk, so the job's progress, its lease and other writes (sign-ins, uploads) had to wait.
+
 ## [0.1.0] - Unreleased
 
 The first release.

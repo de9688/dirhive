@@ -37,3 +37,25 @@ export function parentPath(path: string): string {
   const i = path.lastIndexOf('/')
   return i < 0 ? '' : path.slice(0, i)
 }
+
+/** "Chrome · Windows" from a User-Agent header; the header itself when nothing is known. */
+export function describeAgent(ua: string): { browser: string; system: string } {
+  const browser =
+    /Edg\//.test(ua) ? 'Edge'
+      : /OPR\/|Opera/.test(ua) ? 'Opera'
+        : /Firefox\//.test(ua) ? 'Firefox'
+          : /Chrome\/|CriOS\//.test(ua) ? 'Chrome'
+            : /Safari\//.test(ua) && /Version\//.test(ua) ? 'Safari'
+              : /curl\/|python|httpx|Go-http|okhttp/i.test(ua) ? ua.split(/[ /]/)[0]
+                : ''
+  const system =
+    /iPhone/.test(ua) ? 'iPhone'
+      : /iPad/.test(ua) ? 'iPad'
+        : /Android/.test(ua) ? 'Android'
+          : /Windows/.test(ua) ? 'Windows'
+            : /Mac OS X|Macintosh/.test(ua) ? 'macOS'
+              : /CrOS/.test(ua) ? 'ChromeOS'
+                : /Linux/.test(ua) ? 'Linux'
+                  : ''
+  return { browser, system }
+}

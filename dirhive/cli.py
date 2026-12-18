@@ -11,6 +11,7 @@ import os
 import signal
 import sys
 
+from sqlalchemy import delete as sa_delete
 from sqlalchemy import select
 
 from .config import Settings
@@ -79,6 +80,31 @@ def cmd_create_admin(db: Database, settings: Settings, args) -> int:
                    password_hash=hash_password(_password())))
         s.commit()
     print(f"created administrator {username}")
+    return 0
+
+
+def cmd_reset_two_factor(db: Database, settings: Settings, args) -> int:
+    """For someone who lost both their phone and their recovery codes, the only
+    administrator among them included."""
+    from .audit import record
+    from .models import AuthSession, User
+
+    username = args.username.strip().lower()
+    with db.sessions() as s:
+        user = s.scalar(select(User).where(User.username == username))
+        if user is None:
+            raise SystemExit(f"there is no user {username}")
+        if user.totp_enabled_at is None and user.totp_secret is None:
+            print(f"two-step sign-in is not on for {username}")
+            return 0
+        user.totp_secret = user.totp_enabled_at = user.totp_last_step = user.recovery_codes = None
+        # Whoever holds the lost phone may also hold a signed-in browser on it.
+        ended = s.execute(sa_delete(AuthSession).where(AuthSession.user_id == user.id)).rowcount
+        record(s, "user.2fa_reset", username="(command line)", target_type="user", target_id=user.id,
+               details={"username": username, "was_on": True, "sessions": ended, "via": "cli"})
+        s.commit()
+    print(f"two-step sign-in is off for {username}, and {ended} sign-in(s) were ended; "
+          "they sign in with the password alone and can turn it on again")
     return 0
 
 
@@ -165,6 +191,9 @@ def main(argv: list[str] | None = None) -> int:
                        help="create an administrator (password from DIRHIVE_ADMIN_PASSWORD or a prompt)")
     p.add_argument("--username", required=True)
     p.add_argument("--display-name", default="")
+    p = sub.add_parser("reset-two-factor",
+                       help="turn off a user's two-step sign-in and end their sign-ins (lost phone and codes)")
+    p.add_argument("username")
     p = sub.add_parser("add-location", help="add a local folder as a location")
     p.add_argument("--name", required=True)
     p.add_argument("--root", required=True)
@@ -190,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     commands = {
         "migrate": cmd_migrate,
         "create-admin": cmd_create_admin,
+        "reset-two-factor": cmd_reset_two_factor,
         "add-location": cmd_add_location,
         "index": cmd_index,
         "serve": cmd_serve,

@@ -67,6 +67,19 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"path": "Docs/2026"}' $DIR
 curl -H "$H" -H "Content-Type: application/json" -d '{"path": "Docs/2026", "name": "Archive 2026"}' $DIRHIVE/api/locations/1/rename
 curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["Docs/old.txt"]}' $DIRHIVE/api/locations/1/trash
 
+# Search a location by name: every word must be in the name (ignoring case)
+curl -H "$H" "$DIRHIVE/api/locations/1/search?q=invoice+2026"
+# With filters: videos over 1 GB in one folder, largest first
+curl -H "$H" "$DIRHIVE/api/locations/1/search?path=Media&type=video&min_size=1073741824&sort=size&order=desc"
+# Without words: the 20 most recently changed files; and how many a search finds
+curl -H "$H" "$DIRHIVE/api/locations/1/search?kind=file&sort=mtime&order=desc&limit=20"
+curl -H "$H" "$DIRHIVE/api/locations/1/search/count?q=invoice"   # stops counting at 10,000
+
+# Where a folder's space goes: what it holds by size, by type, and files not changed for 2 years
+curl -H "$H" "$DIRHIVE/api/locations/1/space?path=Media"
+curl -H "$H" "$DIRHIVE/api/locations/1/space/types?path=Media"
+curl -H "$H" "$DIRHIVE/api/locations/1/space/old?path=Media&days=730"
+
 # Copy to another location: a background job
 curl -H "$H" -H "Content-Type: application/json" \
      -d '{"paths": ["Photos/2026"], "target_location_id": 2, "target": "Backup"}' \
@@ -98,6 +111,67 @@ The file appears under its name only when the last byte has arrived; until then 
 hidden temporary file. A part sent at the wrong offset is refused with `409
 offset_mismatch` and the right offset in `details`. Unfinished uploads are removed after
 `DIRHIVE_UPLOAD_EXPIRE_HOURS` without activity, or at once with `DELETE`.
+
+## Share links
+
+A share link gives anyone who has it a file or folder to download, or a folder to upload
+into, without an account. Making one needs read access (download) or write access (collect
+files) to the item, and the location's `sharing` option (on unless turned off).
+
+```sh
+# A folder for 7 days, with a password and at most 3 downloads
+curl -H "$H" -H 'Content-Type: application/json' -X POST $DIRHIVE/api/locations/1/shares \
+  -d '{"path": "photos/2026", "expires_at": "2026-12-25T00:00:00Z", "password": "s3cret", "max_downloads": 3}'
+# -> {"id": 5, "token": "TOKEN", "url": "/s/TOKEN", "problem": null, ...}
+
+# A link that collects up to 500 MB into a folder
+curl -H "$H" -H 'Content-Type: application/json' -X POST $DIRHIVE/api/locations/1/shares \
+  -d '{"path": "inbox", "kind": "upload", "upload_limit_mb": 500, "note": "scans from the office"}'
+
+# Your links (administrators: ?all=true for everyone's); the links to one item
+curl -H "$H" "$DIRHIVE/api/shares?location_id=1&path=photos/2026"
+
+# Change one (null removes a limit or the password), or delete it
+curl -H "$H" -H 'Content-Type: application/json' -X PATCH $DIRHIVE/api/shares/5 -d '{"password": null}'
+curl -H "$H" -X DELETE $DIRHIVE/api/shares/5
+```
+
+`problem` says why a link does not work now: `expired`, `used_up`, `full`,
+`owner_lost_access`, `sharing_off` or `missing`. People who open a link see only that it
+expired or is used up; anything else answers `404 share_not_found`.
+
+What a link offers, for scripts (no token needed; give the password in `X-Share-Password`):
+
+```sh
+S=$DIRHIVE/api/s/TOKEN
+curl -H 'X-Share-Password: s3cret' $S                          # what it is
+curl -H 'X-Share-Password: s3cret' "$S/entries?path=day1"      # a shared folder's contents
+curl -H 'X-Share-Password: s3cret' -OJ "$S/download?path=day1/a.jpg"
+curl -H 'X-Share-Password: s3cret' -OJ "$S/zip"                # the whole folder
+```
+
+Paths are relative to the shared folder. A download counts when it starts from the
+first byte; resuming it does not count again, and a zip counts once. Links with a download
+limit do not show files in the browser (`inline`, `/text`). Ten wrong passwords from one
+address within 15 minutes (fifty from all addresses) pause that link's password.
+
+A link that collects files takes them with the same parts protocol as
+[large uploads](#large-uploads), at `$S/uploads`. A name already taken gets a number
+(`report (2).pdf`); nothing is replaced, and the answer gives the name used.
+
+## Two-step sign-in
+
+With two-step sign-in on, `POST /api/auth/login` first answers `401 two_factor_required`
+for the right password; send it again with `"code"` (from the app, or a recovery code).
+Turning it on: `POST /api/auth/2fa/setup` gives a new key (`secret`, `uri`, and `qr`),
+then `POST /api/auth/2fa/enable` with `secret`, a `code` from the app and the `password`
+turns it on and answers ten recovery codes, shown that once. `GET /api/auth/2fa` tells
+the state; `/disable` and `/recovery-codes` take a code and the password. API tokens
+cannot change these.
+
+The browsers signed in: `GET /api/auth/sessions`, `DELETE /api/auth/sessions/{id}`,
+`POST /api/auth/sessions/end-others`. Administrators: `POST /api/users/{id}/2fa/reset`
+and `POST /api/users/{id}/sign-out`.
 
 ## Jobs
 

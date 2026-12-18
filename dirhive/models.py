@@ -60,6 +60,13 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(default=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     password_changed_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    # Two-step sign-in with an authenticator app (see dirhive.totp): the shared secret, the
+    # last 30-second step a code was accepted for (a code works once), and hashes of the
+    # unused recovery codes.
+    totp_secret: Mapped[str | None] = mapped_column(String(64))
+    totp_enabled_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    totp_last_step: Mapped[int | None] = mapped_column(BigInteger)
+    recovery_codes: Mapped[list[str] | None] = mapped_column(NullableJSON)
     permissions: Mapped[list[UserPermission]] = relationship(
         lazy="selectin", cascade="all, delete-orphan", passive_deletes=True)
 
@@ -86,6 +93,8 @@ class AuthSession(Base):
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
     ip: Mapped[str] = mapped_column(String(64), default="")
     user_agent: Mapped[str] = mapped_column(String(255), default="")
+    last_seen_at: Mapped[datetime | None] = mapped_column(UTCDateTime)  # updated every few minutes
+    last_ip: Mapped[str] = mapped_column(String(64), default="")
 
 
 class ApiToken(Base):
@@ -291,8 +300,50 @@ class UploadSession(Base):
     overwrite: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    # Set for an upload through a share link; user_id is then the share's owner.
+    share_id: Mapped[int | None] = mapped_column(ForeignKey("shares.id", ondelete="CASCADE"), index=True)
 
     __table_args__ = (Index("ix_upload_sessions_updated", "updated_at"),)
+
+
+SHARE_KINDS = ("download", "upload")
+
+
+class Share(Base):
+    """A link that lets anyone who has it download a file or folder, or upload files into
+    a folder, without an account.
+
+    The share works only while the user who made it still has the access it needs (read to
+    download, write to upload) and the location allows sharing. The path follows renames
+    and moves made through DirHive. The token is stored as it is, so that the owner can
+    copy the link again.
+    """
+
+    __tablename__ = "shares"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token: Mapped[str] = mapped_column(String(64), unique=True)
+    location_id: Mapped[int] = mapped_column(ForeignKey("locations.id", ondelete="CASCADE"))
+    path: Mapped[str] = mapped_column(PathText)
+    kind: Mapped[str] = mapped_column(String(8))
+    is_dir: Mapped[bool] = mapped_column(default=False)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    password_hash: Mapped[str | None] = mapped_column(String(255))
+    max_downloads: Mapped[int | None] = mapped_column(Integer)
+    downloads: Mapped[int] = mapped_column(Integer, default=0)
+    upload_limit_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    uploaded_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    uploads: Mapped[int] = mapped_column(Integer, default=0)
+    note: Mapped[str] = mapped_column(String(255), default="")
+    last_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('download', 'upload')", name="kind"),
+        Index("ix_shares_location_path", "location_id", "path"),
+    )
 
 
 class JobEvent(Base):

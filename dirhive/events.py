@@ -10,6 +10,7 @@ thread: keep them short, and queue a job for anything slow.
 Events and their data:
 
 - ``file.created``  location_id, path, kind, user_id      upload, new folder, restore, copy
+                   (uploads through a share link add share_id; user_id is the link's owner)
 - ``file.moved``    location_id, path, to, to_location_id, user_id
 - ``file.removed``  location_id, path, user_id, trashed (bool)
 - ``job.finished``  job_id, kind, state, location_id

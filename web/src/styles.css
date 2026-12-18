@@ -350,3 +350,51 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
 svg[class*='type-'] { color: var(--type); }
 .bar[class*='type-'] > div { background: var(--type); }
 @media (max-width: 860px) { .space-grid { grid-template-columns: 1fr; } }
+
+/* -- two-step sign-in and devices ------------------------------------------- */
+.code-input { font-family: var(--mono, ui-monospace, monospace); font-size: 18px; letter-spacing: 0.12em; }
+.qr-box { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+.qr { flex: none; border-radius: 6px; border: 1px solid var(--border); }
+.secret-box { font-family: ui-monospace, monospace; font-size: 13px; letter-spacing: 0.06em; user-select: all; }
+.steps { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
+.recovery-codes { margin: 0; padding: 12px 12px 12px 36px; display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px 20px; border-radius: var(--radius); background: var(--hover); }
+.recovery-codes code { font-size: 14px; user-select: all; }
+.device-list { display: grid; gap: 2px; }
+.device-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--border); }
+.device-row:first-child { border-top: 0; }
+.device-meta { font-size: 12.5px; margin-top: 2px; }
+.ok-text { color: var(--success); }
+
+/* -- share links -------------------------------------------------------------- */
+.segmented { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; align-self: flex-start; }
+.segmented label { display: inline-flex; align-items: center; padding: 6px 14px; cursor: pointer; font-size: 13.5px; }
+.segmented label + label { border-left: 1px solid var(--border); }
+.segmented label.active { background: var(--accent-soft); color: var(--accent-strong); font-weight: 600; }
+.segmented label.disabled { opacity: 0.5; cursor: not-allowed; }
+.segmented input { position: absolute; opacity: 0; pointer-events: none; }
+.share-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.share-made { padding: 12px; border-radius: var(--radius); background: var(--success-soft); }
+.share-made strong { color: var(--success); display: inline-flex; align-items: center; gap: 6px; }
+.share-row { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-radius: var(--radius); background: var(--hover); }
+.share-page { min-height: 100%; display: flex; flex-direction: column; }
+.share-top { display: flex; align-items: center; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.share-top .brand { padding: 0; font-size: 17px; }
+.share-main { width: min(960px, 100%); margin: 0 auto; padding: 24px 20px 48px; display: flex; flex-direction: column; gap: 14px; }
+.share-lock { width: min(380px, 100%); margin: 32px auto 0; align-items: center; text-align: center; }
+.share-lock .input, .share-lock .btn { width: 100%; }
+.share-file { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 4px; padding: 36px 24px; }
+.share-file img { max-width: 100%; }
+.share-name { margin: 12px 0 0; word-break: break-word; }
+.share-by { font-size: 13px; margin: 4px 0 14px; }
+.share-head { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+.share-head .share-by { margin-bottom: 0; }
+.share-table tr.clickable { cursor: pointer; }
+.share-upload { width: min(640px, 100%); margin: 0 auto; }
+.drop-zone { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 36px 20px; border: 2px dashed var(--border); border-radius: var(--radius); color: var(--muted); cursor: pointer; text-align: center; }
+.drop-zone:hover, .drop-zone:focus-visible, .drop-zone.over { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-strong); outline: none; }
+.upload-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); }
+@media (max-width: 640px) {
+  .share-grid { grid-template-columns: 1fr; }
+  .recovery-codes { grid-template-columns: 1fr; }
+  .share-main { padding: 16px 12px 40px; }
+}

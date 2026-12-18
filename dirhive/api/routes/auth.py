@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 DirHive contributors
-"""Signing in and out, the current user, password changes and API tokens."""
+"""Signing in and out, the current user, password changes, two-step sign-in, signed-in
+browsers and API tokens."""
 
 from __future__ import annotations
 
@@ -8,9 +9,10 @@ from datetime import timedelta
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
+from ... import totp
 from ...models import ApiToken, AuditEvent, AuthSession, Grant, User
 from ...security import MIN_PASSWORD_LENGTH, hash_password, new_token, token_digest, verify_password
 from ...types import utcnow
@@ -22,6 +24,7 @@ from ..deps import (
     client_ip,
     db_session,
     principal,
+    two_factor_required,
 )
 from ..errors import ApiError
 from ..out import user_out
@@ -29,9 +32,24 @@ from ..out import user_out
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
+# Wrong codes for one user name, from all addresses together, before code checks pause.
+# Together with the password limits this keeps guessing six digits out of reach.
+TWO_FACTOR_MAX_FAILURES = 5
+
+
 class LoginIn(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=1024)
+    code: str | None = Field(default=None, max_length=32)  # authenticator or recovery code
+
+
+class SecondStepIn(BaseModel):
+    password: str = Field(min_length=1, max_length=1024)
+    code: str = Field(min_length=1, max_length=32)
+
+
+class TwoFactorEnableIn(SecondStepIn):
+    secret: str = Field(min_length=32, max_length=64)
 
 
 class PasswordIn(BaseModel):
@@ -52,6 +70,54 @@ def _token_out(token: ApiToken) -> dict:
         "created_at": token.created_at,
         "last_used_at": token.last_used_at,
         "expires_at": token.expires_at,
+    }
+
+
+def _second_step(s: Session, user: User, code: str) -> str | None:
+    """Check a code from the authenticator app, or a recovery code (used up by this).
+    Returns which one it was, or None."""
+    if totp.looks_like_recovery_code(code):
+        s.refresh(user, with_for_update=True)  # two requests cannot both use one code
+        digest = totp.recovery_hash(code)
+        codes = list(user.recovery_codes or [])
+        if digest not in codes:
+            return None
+        codes.remove(digest)
+        user.recovery_codes = codes
+        return "recovery"
+    if not user.totp_secret:
+        return None
+    step = totp.matching_step(user.totp_secret, code, after=user.totp_last_step)
+    if step is None:
+        return None
+    # Record the step only if no other request took it first: a code works once.
+    taken = s.execute(
+        update(User)
+        .where(User.id == user.id, or_(User.totp_last_step.is_(None), User.totp_last_step < step))
+        .values(totp_last_step=step)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    return "code" if taken else None
+
+
+def _check_password(request: Request, s: Session, user: User, password: str, action: str) -> None:
+    if not verify_password(password, user.password_hash):
+        audit(request, s, action, user, outcome="failure", details={"reason": "password"})
+        s.commit()
+        raise ApiError(400, "invalid_credentials", "the password is wrong")
+
+
+def _session_only(p: Principal) -> None:
+    if p.via != "session":
+        raise ApiError(403, "forbidden", "two-step sign-in can only be changed from a signed-in browser")
+
+
+def _two_factor_out(settings, user: User) -> dict:
+    return {
+        "enabled": user.totp_enabled_at is not None,
+        "enabled_at": user.totp_enabled_at,
+        "recovery_codes_left": len(user.recovery_codes or []) if user.totp_enabled_at else 0,
+        "required": two_factor_required(settings, user),
     }
 
 
@@ -83,6 +149,25 @@ def login(body: LoginIn, request: Request, response: Response, s: Session = Depe
     ok = verify_password(body.password, user.password_hash if user is not None else None)
     if not ok or user is None or not user.is_active:
         raise ApiError(401, "invalid_credentials", "wrong username or password")
+    second_step = None
+    if user.totp_enabled_at is not None:
+        if not body.code:
+            # The password was right; this is not a failure. The client asks for the code
+            # and sends all three again.
+            attempt.outcome = "second_step"
+            s.commit()
+            raise ApiError(401, "two_factor_required", "enter the code from your authenticator app")
+        attempt.target_type = "two_factor"
+        s.commit()
+        if s.scalar(failed.where(AuditEvent.username == username,
+                                 AuditEvent.target_type == "two_factor")) > TWO_FACTOR_MAX_FAILURES:
+            attempt.outcome = "blocked"
+            s.commit()
+            raise ApiError(429, "too_many_attempts", "too many wrong codes; try again later")
+        second_step = _second_step(s, user, body.code)
+        if second_step is None:
+            s.rollback()
+            raise ApiError(401, "invalid_code", "the code is wrong, or it was used already")
 
     now = utcnow()
     raw, csrf = new_token(), new_token()
@@ -90,9 +175,11 @@ def login(body: LoginIn, request: Request, response: Response, s: Session = Depe
     s.add(AuthSession(
         token_hash=token_digest(raw), user_id=user.id, csrf_token=csrf, created_at=now,
         expires_at=now + timedelta(hours=settings.session_hours), ip=ip,
-        user_agent=request.headers.get("user-agent", "")[:255],
+        user_agent=request.headers.get("user-agent", "")[:255], last_seen_at=now, last_ip=ip,
     ))
     attempt.outcome, attempt.user_id = "success", user.id
+    if second_step:
+        attempt.details = {"second_step": second_step}
     s.commit()
     response.set_cookie(
         SESSION_COOKIE, raw, max_age=settings.session_hours * 3600, httponly=True,
@@ -113,7 +200,7 @@ def logout(request: Request, response: Response, p: Principal = Depends(principa
 
 
 @router.get("/me")
-def me(p: Principal = Depends(principal), s: Session = Depends(db_session)):
+def me(request: Request, p: Principal = Depends(principal), s: Session = Depends(db_session)):
     grants = s.execute(
         select(Grant.location_id, Grant.level).where(Grant.user_id == p.user.id).order_by(Grant.location_id)
     ).all()
@@ -122,6 +209,7 @@ def me(p: Principal = Depends(principal), s: Session = Depends(db_session)):
         "via": p.via,
         "csrf_token": p.session.csrf_token if p.session is not None else None,
         "grants": [{"location_id": g.location_id, "level": g.level} for g in grants],
+        "two_factor": _two_factor_out(request.app.state.settings, p.user),
     }
 
 
@@ -138,6 +226,144 @@ def change_password(body: PasswordIn, request: Request, p: Principal = Depends(p
     s.execute(delete(AuthSession).where(AuthSession.user_id == p.user.id, AuthSession.id != keep))
     audit(request, s, "auth.password", p.user)
     s.commit()
+
+
+# -- two-step sign-in -----------------------------------------------------------------
+#
+# GET  /2fa                   whether it is on, and recovery codes left
+# POST /2fa/setup             a new secret and its QR code (nothing is saved yet)
+# POST /2fa/enable            {secret, code, password} -> the recovery codes, shown once
+# POST /2fa/disable           {password, code}
+# POST /2fa/recovery-codes    {password, code} -> new recovery codes; the old ones stop working
+
+
+@router.get("/2fa")
+def two_factor_status(request: Request, p: Principal = Depends(principal)):
+    return _two_factor_out(request.app.state.settings, p.user)
+
+
+@router.post("/2fa/setup")
+def two_factor_setup(p: Principal = Depends(principal)):
+    _session_only(p)
+    if p.user.totp_enabled_at is not None:
+        raise ApiError(409, "already_enabled", "two-step sign-in is already on; turn it off first")
+    secret = totp.new_secret()
+    uri = totp.otpauth_uri(secret, p.user.username)
+    return {"secret": secret, "uri": uri, "qr": totp.qr_rows(uri)}
+
+
+@router.post("/2fa/enable")
+def two_factor_enable(body: TwoFactorEnableIn, request: Request, p: Principal = Depends(principal),
+                      s: Session = Depends(db_session)):
+    _session_only(p)
+    user = p.user
+    if user.totp_enabled_at is not None:
+        raise ApiError(409, "already_enabled", "two-step sign-in is already on")
+    _check_password(request, s, user, body.password, "auth.2fa_enable")
+    secret = body.secret.strip().replace(" ", "").upper()
+    if not totp.valid_secret(secret):
+        raise ApiError(400, "invalid_secret", "the secret is not valid; start again")
+    step = totp.matching_step(secret, body.code, after=None)
+    if step is None:
+        raise ApiError(400, "invalid_code", "the code does not match; check the time on your phone")
+    codes = totp.new_recovery_codes()
+    user.totp_secret, user.totp_enabled_at, user.totp_last_step = secret, utcnow(), step
+    user.recovery_codes = [totp.recovery_hash(c) for c in codes]
+    # Whoever else is signed in did so without the second step.
+    keep = p.session.id if p.session is not None else -1
+    s.execute(delete(AuthSession).where(AuthSession.user_id == user.id, AuthSession.id != keep))
+    audit(request, s, "auth.2fa_enable", user)
+    s.commit()
+    return {**_two_factor_out(request.app.state.settings, user), "recovery_codes": codes}
+
+
+def _confirm(request: Request, s: Session, p: Principal, body: SecondStepIn, action: str) -> None:
+    _session_only(p)
+    if p.user.totp_enabled_at is None:
+        raise ApiError(409, "not_enabled", "two-step sign-in is off")
+    _check_password(request, s, p.user, body.password, action)
+    if _second_step(s, p.user, body.code) is None:
+        s.rollback()
+        audit(request, s, action, p.user, outcome="failure", details={"reason": "code"})
+        s.commit()
+        raise ApiError(400, "invalid_code", "the code is wrong, or it was used already")
+
+
+@router.post("/2fa/disable")
+def two_factor_disable(body: SecondStepIn, request: Request, p: Principal = Depends(principal),
+                       s: Session = Depends(db_session)):
+    settings = request.app.state.settings
+    if p.user.totp_enabled_at is not None and two_factor_required(settings, p.user):
+        raise ApiError(409, "two_factor_required", "this server requires two-step sign-in for your account")
+    _confirm(request, s, p, body, "auth.2fa_disable")
+    user = p.user
+    user.totp_secret = user.totp_enabled_at = user.totp_last_step = user.recovery_codes = None
+    audit(request, s, "auth.2fa_disable", user)
+    s.commit()
+    return _two_factor_out(settings, user)
+
+
+@router.post("/2fa/recovery-codes")
+def new_recovery_codes(body: SecondStepIn, request: Request, p: Principal = Depends(principal),
+                       s: Session = Depends(db_session)):
+    _confirm(request, s, p, body, "auth.2fa_recovery_codes")
+    codes = totp.new_recovery_codes()
+    p.user.recovery_codes = [totp.recovery_hash(c) for c in codes]
+    audit(request, s, "auth.2fa_recovery_codes", p.user)
+    s.commit()
+    return {**_two_factor_out(request.app.state.settings, p.user), "recovery_codes": codes}
+
+
+# -- signed-in browsers ----------------------------------------------------------------
+
+
+def _session_out(row: AuthSession, current: AuthSession | None) -> dict:
+    return {
+        "id": row.id,
+        "created_at": row.created_at,
+        "last_seen_at": row.last_seen_at or row.created_at,
+        "expires_at": row.expires_at,
+        "ip": row.ip,
+        "last_ip": row.last_ip or row.ip,
+        "user_agent": row.user_agent,
+        "current": current is not None and row.id == current.id,
+    }
+
+
+@router.get("/sessions")
+def list_sessions(p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """The browsers signed in to this account, most recently used first."""
+    rows = s.scalars(
+        select(AuthSession)
+        .where(AuthSession.user_id == p.user.id, AuthSession.expires_at > utcnow())
+        .order_by(func.coalesce(AuthSession.last_seen_at, AuthSession.created_at).desc(), AuthSession.id.desc())
+    ).all()
+    return {"items": [_session_out(r, p.session) for r in rows]}
+
+
+@router.delete("/sessions/{session_id}", status_code=204)
+def end_session(session_id: int, request: Request, response: Response, p: Principal = Depends(principal),
+                s: Session = Depends(db_session)):
+    row = s.get(AuthSession, session_id)
+    if row is None or row.user_id != p.user.id:
+        raise ApiError(404, "not_found", "this browser is not signed in")
+    current = p.session is not None and row.id == p.session.id
+    audit(request, s, "auth.session_end", p.user, target_type="session", target_id=row.id,
+          details={"user_agent": row.user_agent, "ip": row.last_ip or row.ip})
+    s.delete(row)
+    s.commit()
+    if current:
+        response.delete_cookie(SESSION_COOKIE, path="/", secure=request.app.state.settings.cookie_secure,
+                               httponly=True, samesite="lax")
+
+
+@router.post("/sessions/end-others")
+def end_other_sessions(request: Request, p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    keep = p.session.id if p.session is not None else -1
+    ended = s.execute(delete(AuthSession).where(AuthSession.user_id == p.user.id, AuthSession.id != keep)).rowcount
+    audit(request, s, "auth.session_end", p.user, details={"others": ended})
+    s.commit()
+    return {"ended": ended}
 
 
 @router.get("/tokens")

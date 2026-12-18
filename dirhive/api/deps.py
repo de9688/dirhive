@@ -29,6 +29,10 @@ TOKEN_PREFIX = "dh_"
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 RANK = {"read": 1, "write": 2, "manage": 3}
 RANK_NAME = {1: "read", 2: "write", 3: "manage"}
+# What a browser may still reach while its user has to turn on two-step sign-in first.
+_SETUP_PATHS = ("/api/auth/me", "/api/auth/logout", "/api/auth/password", "/api/features", "/api/plugins")
+_SETUP_PREFIXES = ("/api/auth/2fa", "/api/auth/sessions")
+_SEEN_EVERY = timedelta(minutes=5)
 
 
 def db_session(request: Request) -> Iterator[Session]:
@@ -56,6 +60,11 @@ def client_ip(request: Request) -> str:
         log.warning("requests come with an X-Forwarded-For header, but DIRHIVE_TRUST_PROXY_HEADERS is off: "
                     "every client counts as the proxy's address in sign-in limits and the audit log")
     return (request.client.host if request.client else "")[:64]
+
+
+def two_factor_required(settings, user: User) -> bool:
+    """Whether this server requires two-step sign-in for the user (DIRHIVE_TWO_FACTOR)."""
+    return settings.two_factor == "all" or (settings.two_factor == "admins" and user.is_admin)
 
 
 def principal(request: Request, s: Session = Depends(db_session)) -> Principal:
@@ -92,6 +101,14 @@ def principal(request: Request, s: Session = Depends(db_session)) -> Principal:
                 sent = request.headers.get(CSRF_HEADER, "")
                 if not hmac.compare_digest(sent.encode(), session_row.csrf_token.encode()):
                     raise ApiError(403, "csrf_failed", "missing or wrong X-CSRF-Token header")
+            if (user.totp_enabled_at is None and two_factor_required(request.app.state.settings, user)
+                    and request.url.path not in _SETUP_PATHS
+                    and not request.url.path.startswith(_SETUP_PREFIXES)):
+                raise ApiError(403, "two_factor_setup_required",
+                               "turn on two-step sign-in first: this server requires it for your account")
+            if session_row.last_seen_at is None or now - session_row.last_seen_at > _SEEN_EVERY:
+                session_row.last_seen_at, session_row.last_ip = now, client_ip(request)
+                s.commit()
             return Principal(user, "session", session=session_row)
     raise ApiError(401, "not_authenticated", "sign in first")
 

@@ -28,6 +28,18 @@ API never show either.
 | `DIRHIVE_LOGIN_MAX_FAILURES` | `10` | Failed sign-ins for one user name from one address before that is paused. One address may fail five times as often in all, and one user name ten times as often from all addresses together. Attempts made while paused do not count |
 | `DIRHIVE_LOGIN_WINDOW_MINUTES` | `15` | The window in which failed sign-ins are counted |
 | `DIRHIVE_ADMIN_PASSWORD` | none | Read by `dirhive create-admin` instead of asking for the password |
+| `DIRHIVE_TWO_FACTOR` | `optional` | Two-step sign-in: `optional` (each user decides), `admins` (required for administrators) or `all` (required for everyone). Until a required user turns it on, they can only reach their account page; API tokens keep working |
+
+Two-step sign-in uses an authenticator app (time-based codes, RFC 6238, six digits every
+30 seconds) and gives ten recovery codes, each good for one sign-in. A code is accepted
+once only, and five wrong codes for one user name in the sign-in window pause sign-ins
+for that name. Someone who lost both their phone and their recovery codes can be helped by
+an administrator (Users → Reset two-step sign-in); for the last administrator, run
+`dirhive reset-two-factor USERNAME` on the server, which also ends that user's sign-ins.
+
+**The database holds secrets**: the keys for two-step sign-in and the share links
+themselves (so their owners can copy them again). Keep backups of it as private as the
+server.
 
 ## Behind a reverse proxy
 
@@ -41,6 +53,12 @@ API never show either.
 |---|---|---|
 | `DIRHIVE_WORKER_CONCURRENCY` | `index=1,transfer=2` | How many jobs of each kind one worker runs at once, as `kind=N,...`. Kinds not listed run one at a time; `0` turns a kind off for this worker. Kinds: `index`, `transfer`, `extract`, `duplicates`, `dedupe`, and those of plugins |
 | `DIRHIVE_JOB_LEASE_SECONDS` | `60` | A running job whose worker has been silent this long is given to another worker |
+| `DIRHIVE_FULL_INDEX_HOURS` | `24` | Scheduled index runs are quick, but a run is a full one when the last full run of the location is older than this |
+
+How often each location is indexed again is set per location, in the web interface
+(Administration, Locations) or with `index_every_minutes` in `PATCH /api/locations/{id}`.
+A worker that runs index jobs checks every minute which locations are due; the next run
+comes that long after the last one ended.
 
 Several workers may share one database, on one machine or several (each must see the
 locations at the same paths).

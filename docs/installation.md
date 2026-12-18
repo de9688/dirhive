@@ -132,6 +132,12 @@ added, so a proxy that replaces the header and one that appends to it both work;
 client sent before it is ignored. This assumes one proxy in front of DirHive. Without the
 setting, every client counts as the proxy, and DirHive logs a warning.
 
+**Share links** are opened by people without an account, at `/s/…` (the page) and
+`/api/s/…` (its data), and the page needs `/assets/…`. If the proxy puts DirHive behind
+its own sign-in or an IP allow-list, let those three paths through, or share links work
+only for people who can already reach DirHive. Answers on those paths carry
+`X-Robots-Tag: noindex`, so search engines do not list shared files.
+
 Uploads larger than 8 MB from the web interface are sent in 8 MB parts, so a 16 MB body
 limit is enough for it; API clients that upload large files in one request need a higher
 limit or none. Downloads and zip downloads are streamed and can run for a long time.
@@ -192,7 +198,8 @@ a systemd timer or cron) if other programs write there too.
 
 ## Backups
 
-- **The database**: with SQLite, `dirhive.db` in the data folder. Copy it with
+- **The database** (keep its backups private: it holds the share links and the keys for
+  two-step sign-in): with SQLite, `dirhive.db` in the data folder. Copy it with
   `sqlite3 /var/lib/dirhive/dirhive.db ".backup /backup/dirhive.db"` while DirHive runs,
   or stop both services and copy the file. With PostgreSQL, use `pg_dump`.
 - **The rest of the data folder** holds thumbnails (`thumbs/`) and temporary files

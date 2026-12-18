@@ -139,6 +139,34 @@ def update_user(user_id: int, body: UserPatch, request: Request,
     return user_out(user)
 
 
+@router.post("/{user_id}/2fa/reset")
+def reset_two_factor(user_id: int, request: Request, p: Principal = Depends(require_admin),
+                     s: Session = Depends(db_session)):
+    """Turn off a user's two-step sign-in, for example after they lost their phone and
+    their recovery codes. They sign in with the password alone next time (and must turn it
+    on again if the server requires it)."""
+    user = _load_user(s, user_id)
+    was_on = user.totp_enabled_at is not None
+    user.totp_secret = user.totp_enabled_at = user.totp_last_step = user.recovery_codes = None
+    audit(request, s, "user.2fa_reset", p.user, target_type="user", target_id=user.id,
+          details={"username": user.username, "was_on": was_on})
+    s.commit()
+    return user_out(user)
+
+
+@router.post("/{user_id}/sign-out")
+def sign_out_everywhere(user_id: int, request: Request, p: Principal = Depends(require_admin),
+                        s: Session = Depends(db_session)):
+    """End every signed-in browser of the user (API tokens stay; revoke them separately)."""
+    user = _load_user(s, user_id)
+    keep = p.session.id if p.session is not None and user.id == p.user.id else -1
+    ended = s.execute(delete(AuthSession).where(AuthSession.user_id == user.id, AuthSession.id != keep)).rowcount
+    audit(request, s, "user.sign_out", p.user, target_type="user", target_id=user.id,
+          details={"username": user.username, "sessions": ended})
+    s.commit()
+    return {"ended": ended}
+
+
 @router.put("/{user_id}/grants/{location_id}")
 def set_grant(user_id: int, location_id: int, body: GrantIn, request: Request,
               p: Principal = Depends(require_admin), s: Session = Depends(db_session)):

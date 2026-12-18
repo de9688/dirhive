@@ -52,6 +52,7 @@ class LocationIn(BaseModel):
     enabled: bool = True
     one_filesystem: bool = True
     index_every_minutes: int = Field(default=0, ge=0)
+    sharing: bool = True  # users may make share links (see dirhive.shares)
 
     _schedule = field_validator("index_every_minutes")(_check_schedule)
 
@@ -66,6 +67,7 @@ class LocationPatch(BaseModel):
     enabled: bool | None = None
     one_filesystem: bool | None = None
     index_every_minutes: int | None = Field(default=None, ge=0)
+    sharing: bool | None = None
 
     _schedule = field_validator("index_every_minutes")(_check_schedule)
 
@@ -96,6 +98,7 @@ def _location_out(loc: Location, rank: int, root: Entry | None, job_id: int | No
         "last_indexed_at": loc.last_indexed_at,
         "last_full_indexed_at": loc.last_full_indexed_at,
         "index_every_minutes": schedule_minutes(loc),
+        "sharing": bool((loc.options or {}).get("sharing", True)),
         "size": root.size if root else None,
         "files": root.tree_files if root else None,
         "dirs": root.tree_dirs if root else None,
@@ -153,7 +156,8 @@ def create_location(body: LocationIn, request: Request, p: Principal = Depends(r
     location = Location(name=name, kind="local", root=_check_root(request, s, body.root),
                         enabled=body.enabled,
                         options={"one_filesystem": body.one_filesystem,
-                                 "index_every_minutes": body.index_every_minutes})
+                                 "index_every_minutes": body.index_every_minutes,
+                                 "sharing": body.sharing})
     s.add(location)
     s.flush()
     audit(request, s, "location.create", p.user, target_type="location", target_id=location.id,
@@ -188,6 +192,9 @@ def update_location(location_id: int, body: LocationPatch, request: Request,
     if body.index_every_minutes is not None:
         location.options = {**(location.options or {}), "index_every_minutes": body.index_every_minutes}
         changed.append("index_every_minutes")
+    if body.sharing is not None:
+        location.options = {**(location.options or {}), "sharing": body.sharing}
+        changed.append("sharing")
     audit(request, s, "location.update", p.user, target_type="location", target_id=location.id,
           details={"changed": changed})
     s.commit()
@@ -299,8 +306,14 @@ def list_entries(
     Pages use a cursor (keyset pagination), so the last page is as fast as the first.
     """
     location, _ = load_location(s, p, location_id, "read")
-    rel = normalize(path)
-    parent = s.scalar(select(Entry).where(Entry.location_id == location.id, Entry.path == rel))
+    parent, rows, next_cursor = folder_page(s, location.id, normalize(path), sort, order, limit, cursor, dirs_only)
+    return {"parent": entry_out(parent), "items": [entry_out(e) for e in rows], "next_cursor": next_cursor}
+
+
+def folder_page(s: Session, location_id: int, rel: str, sort: str, order: str, limit: int,
+                cursor: str | None, dirs_only: bool = False) -> tuple[Entry, list[Entry], str | None]:
+    """One page of a folder from the index: (the folder, its entries, the next cursor)."""
+    parent = s.scalar(select(Entry).where(Entry.location_id == location_id, Entry.path == rel))
     if parent is None:
         if rel == "":
             raise ApiError(404, "not_indexed", "this location has not been indexed yet")
@@ -321,7 +334,7 @@ def list_entries(
         rows = rows[:limit]
         last = rows[-1]
         next_cursor = _encode_cursor(sort, order, [last.sort_group, getattr(last, _SORT_ATTRS[sort]), last.id])
-    return {"parent": entry_out(parent), "items": [entry_out(e) for e in rows], "next_cursor": next_cursor}
+    return parent, rows, next_cursor
 
 
 @router.get("/{location_id}/entry")
@@ -387,10 +400,15 @@ def download(location_id: int, path: str, request: Request, inline: bool = False
     rel = normalize(path)
     if not rel:
         raise ApiError(400, "is_a_directory", "the location root is a folder")
+    return file_response(request, adapter_for(location), rel, inline)
+
+
+def file_response(request: Request, adapter, rel: str, inline: bool = False) -> Response:
+    """The file at ``rel``, streamed from disk; see download()."""
     name = rel.rsplit("/", 1)[-1]
     ext = name.rpartition(".")[2].lower() if "." in name else ""
     media_type = "application/octet-stream"
-    handle = adapter_for(location).open_read(rel)
+    handle = adapter.open_read(rel)
     try:
         st = os.fstat(handle.fileno())
         size = st.st_size
@@ -539,7 +557,18 @@ def download_zip(location_id: int, request: Request, dir: str = "",
     (no ``names``), as one zip file built on the fly."""
     location, _ = load_location(s, p, location_id, "read")
     folder = normalize(dir)
-    adapter = adapter_for(location)
+    response = zip_response(adapter_for(location), folder, names, location.name,
+                            bool((location.options or {}).get("one_filesystem", True)))
+    audit(request, s, "file.zip", p.user, target_type="path", target_id=f"{location.id}:{folder}",
+          details={"names": names[:50], "count": len(names)})
+    s.commit()
+    return response
+
+
+def zip_response(adapter, folder: str, names: list[str], top_name: str, one_filesystem: bool,
+                 top: str = "") -> StreamingResponse:
+    """A zip of ``names`` in ``folder``, or of the whole folder. ``top`` is the folder that
+    counts as the top (the location root, or a shared folder) and ``top_name`` its name."""
     if adapter.stat(folder).kind != "dir":
         raise ApiError(400, "not_a_directory", "dir must be a folder")
     if names:
@@ -550,14 +579,10 @@ def download_zip(location_id: int, request: Request, dir: str = "",
                 raise ApiError(400, "invalid_name", "names must be distinct entries of the folder")
             seen.add(rel)
             items.append((rel, rel.rsplit("/", 1)[-1]))
-        base = items[0][1] if len(items) == 1 else (folder.rsplit("/", 1)[-1] if folder else location.name)
+        base = items[0][1] if len(items) == 1 else (folder.rsplit("/", 1)[-1] if folder != top else top_name)
     else:
-        base = folder.rsplit("/", 1)[-1] if folder else location.name
+        base = folder.rsplit("/", 1)[-1] if folder != top else top_name
         items = [(folder, base if folder else "")]
-    one_filesystem = bool((location.options or {}).get("one_filesystem", True))
-    audit(request, s, "file.zip", p.user, target_type="path", target_id=f"{location.id}:{folder}",
-          details={"names": names[:50], "count": len(names)})
-    s.commit()
     headers = {"Content-Disposition": _content_disposition(f"{base}.zip"),
                "Cache-Control": "no-store"}
     return StreamingResponse(_zip_stream(adapter, items, one_filesystem),

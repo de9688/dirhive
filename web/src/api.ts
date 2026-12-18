@@ -63,7 +63,8 @@ export async function request<T>(method: string, path: string, options: { query?
     } catch {
       // not JSON
     }
-    if (res.status === 401 && path !== '/auth/login' && path !== '/auth/me') onUnauthorized?.()
+    // A share link that needs its password says 401 too; that is not about the session.
+    if (res.status === 401 && path !== '/auth/login' && path !== '/auth/me' && !path.startsWith('/s/')) onUnauthorized?.()
     throw errorFrom(res.status, res.statusText, data)
   }
   if (res.status === 204) return undefined as T
@@ -159,6 +160,65 @@ export function inlineUrl(locationId: number, path: string): string {
 /** The thumbnail; ``version`` (the modification time) makes a changed file load a new one. */
 export function thumbUrl(locationId: number, path: string, version: number | string): string {
   return apiUrl(`/locations/${locationId}/thumb`, { path, v: version })
+}
+
+export interface TextResult { text: string; encoding: string; truncated: boolean; binary: boolean; size: number }
+
+/** Where a file's bytes, thumbnail and text come from: a location, or a share link. */
+export interface FileSource {
+  download(path: string): string
+  inline(path: string): string
+  thumb(path: string, version: number | string): string
+  text(path: string, limit?: number): Promise<TextResult>
+  thumbnails?: string[] // the kinds of thumbnail the server makes (default: the signed-in session's)
+  previews?: boolean // false: show no file in the browser (a link with a download limit)
+}
+
+export function locationSource(locationId: number): FileSource {
+  return {
+    download: (path) => downloadUrl(locationId, path),
+    inline: (path) => inlineUrl(locationId, path),
+    thumb: (path, version) => thumbUrl(locationId, path, version),
+    text: (path, limit) => api.get<TextResult>(`/locations/${locationId}/text`, { path, limit }),
+  }
+}
+
+export function shareSource(token: string, thumbnails: string[], previews: boolean): FileSource {
+  const base = `/s/${encodeURIComponent(token)}`
+  return {
+    download: (path) => apiUrl(`${base}/download`, { path }),
+    inline: (path) => apiUrl(`${base}/download`, { path, inline: 'true' }),
+    thumb: (path, version) => apiUrl(`${base}/thumb`, { path, v: version }),
+    text: (path, limit) => api.get<TextResult>(`${base}/text`, { path, limit }),
+    thumbnails,
+    previews,
+  }
+}
+
+/** The full address of a share link, to send to someone. */
+export function shareLink(share: { url: string }): string {
+  return `${window.location.origin}${share.url}`
+}
+
+export function shareZipUrl(token: string, path: string, names: string[] = []): string {
+  const params = new URLSearchParams()
+  if (path) params.set('path', path)
+  for (const name of names) params.append('names', name)
+  const query = params.toString()
+  return `/api/s/${encodeURIComponent(token)}/zip${query ? `?${query}` : ''}`
+}
+
+/** Send the next part of an upload through a share link. */
+export function shareUploadChunk(
+  token: string,
+  uploadId: string,
+  offset: number,
+  chunk: Blob,
+  onProgress: (loaded: number) => void,
+  signal?: AbortSignal,
+): Promise<{ offset: number; complete: boolean; file?: { name: string; size: number } }> {
+  const url = apiUrl(`/s/${encodeURIComponent(token)}/uploads/${uploadId}`)
+  return sendBody('PATCH', url, chunk, { 'Upload-Offset': String(offset) }, onProgress, signal)
 }
 
 export function zipUrl(locationId: number, dir: string, names: string[]): string {

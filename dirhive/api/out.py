@@ -19,6 +19,7 @@ def user_out(user: User) -> dict:
         "is_active": user.is_active,
         "created_at": user.created_at,
         "permissions": sorted(p.permission for p in user.permissions),
+        "two_factor": user.totp_enabled_at is not None,
     }
 
 

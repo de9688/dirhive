@@ -1,13 +1,15 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { api } from '../api'
+import BrowsersCard from '../components/BrowsersCard.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import TwoFactorCard from '../components/TwoFactorCard.vue'
 import { formatDate } from '../format'
 import { errorText, t } from '../i18n'
-import { session } from '../session'
+import { session, setupNeeded } from '../session'
 import { notify, notifyError } from '../toast'
 import type { Token } from '../types'
 
@@ -24,6 +26,7 @@ const tokenDays = ref<number | ''>('')
 const tokenError = ref('')
 const created = ref<Token | null>(null)
 const revoking = ref<Token | null>(null)
+const browsers = ref<InstanceType<typeof BrowsersCard> | null>(null)
 
 async function changePassword() {
   passwordError.value = ''
@@ -36,7 +39,7 @@ async function changePassword() {
     await api.post('/auth/password', { current_password: current.value, new_password: next.value })
     current.value = next.value = repeat.value = ''
     notify(t('account.passwordChanged'), 'success', 6000)
-    await loadTokens()
+    await Promise.all([loadTokens(), browsers.value?.load()])
   } catch (e) {
     passwordError.value = errorText(e)
   } finally {
@@ -45,6 +48,7 @@ async function changePassword() {
 }
 
 async function loadTokens() {
+  if (setupNeeded()) return // API tokens wait until two-step sign-in is on
   try {
     tokens.value = (await api.get<{ items: Token[] }>('/auth/tokens')).items
   } catch (e) {
@@ -83,11 +87,16 @@ async function copy(text: string) {
 }
 
 onMounted(loadTokens)
+watch(() => session.twoFactor?.enabled, () => {
+  void loadTokens()
+  void browsers.value?.load() // turning it on signs the other browsers out
+})
 </script>
 
 <template>
   <header class="topbar"><h1>{{ t('account.title') }}</h1></header>
   <section class="content" style="max-width: 760px">
+    <TwoFactorCard v-if="setupNeeded()" />
     <div class="card">
       <h2>{{ t('account.profile') }}</h2>
       <dl class="kv">
@@ -119,7 +128,10 @@ onMounted(loadTokens)
       <div><button class="btn btn-primary" type="submit" :disabled="changing">{{ t('account.changePassword') }}</button></div>
     </form>
 
-    <div class="card">
+    <TwoFactorCard v-if="!setupNeeded()" />
+    <BrowsersCard ref="browsers" />
+
+    <div v-if="!setupNeeded()" class="card">
       <div class="row" style="margin-bottom: 4px">
         <h2 class="grow" style="margin: 0">{{ t('account.tokens') }}</h2>
         <button class="btn btn-sm" @click="creating = true"><Icon name="plus" :size="15" />{{ t('account.newToken') }}</button>

@@ -2,6 +2,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../../api'
+import ConfirmDialog from '../../components/ConfirmDialog.vue'
 import Icon from '../../components/Icon.vue'
 import Modal from '../../components/Modal.vue'
 import { formatDate } from '../../format'
@@ -22,6 +23,21 @@ const declared = computed(() =>
 )
 const error = ref('')
 const busy = ref(false)
+const confirming = ref<null | 'reset2fa' | 'signOut'>(null)
+
+async function resetTwoFactor() {
+  if (!editing.value) return
+  const user = await api.post<User>(`/users/${editing.value.id}/2fa/reset`)
+  editing.value = { ...editing.value, two_factor: user.two_factor }
+  notify(t('users.twoFactorReset'), 'success')
+  await load()
+}
+
+async function signOutEverywhere() {
+  if (!editing.value) return
+  const result = await api.post<{ ended: number }>(`/users/${editing.value.id}/sign-out`)
+  notify(t('devices.endedOthers', { n: result.ended }), 'success')
+}
 
 async function load() {
   try {
@@ -132,6 +148,7 @@ onMounted(async () => {
               <span v-if="user.is_admin" class="badge accent">{{ t('account.admin') }}</span>
               <span v-else class="badge">{{ t('account.user') }}</span>
               <span v-if="!user.is_active" class="badge bad" style="margin-left: 6px">{{ t('users.inactive') }}</span>
+              <span v-if="user.two_factor" class="badge ok" style="margin-left: 6px" :title="t('twofa.title')"><Icon name="lock" :size="12" />{{ t('users.twoFactorOn') }}</span>
             </td>
             <td class="hide-narrow muted nowrap">{{ formatDate(user.created_at) }}</td>
             <td style="text-align: right"><button class="btn btn-sm" @click="startEdit(user)"><Icon name="edit" :size="15" />{{ t('common.edit') }}</button></td>
@@ -159,6 +176,14 @@ onMounted(async () => {
       </div>
       <label class="check"><input v-model="form.is_admin" type="checkbox" />{{ t('users.isAdmin') }}</label>
       <label v-if="!isNew" class="check"><input v-model="form.is_active" type="checkbox" />{{ t('users.isActive') }}</label>
+      <div v-if="!isNew" class="field">
+        <span class="label">{{ t('users.security') }}</span>
+        <div class="row" style="flex-wrap: wrap">
+          <span class="muted grow">{{ editing.two_factor ? t('users.twoFactorIsOn') : t('users.twoFactorIsOff') }}</span>
+          <button v-if="editing.two_factor" class="btn btn-sm" type="button" @click="confirming = 'reset2fa'">{{ t('users.resetTwoFactor') }}</button>
+          <button class="btn btn-sm" type="button" @click="confirming = 'signOut'">{{ t('users.signOutEverywhere') }}</button>
+        </div>
+      </div>
       <div class="field">
         <span class="label">{{ t('users.access') }}</span>
         <p v-if="form.is_admin" class="hint" style="margin: 0">{{ t('users.adminAccess') }}</p>
@@ -197,4 +222,13 @@ onMounted(async () => {
       <button class="btn btn-primary" type="submit" form="user-form" :disabled="busy">{{ isNew ? t('common.create') : t('common.save') }}</button>
     </template>
   </Modal>
+  <ConfirmDialog
+    v-if="confirming && editing"
+    :title="confirming === 'reset2fa' ? t('users.resetTwoFactor') : t('users.signOutEverywhere')"
+    :message="confirming === 'reset2fa' ? t('users.confirmResetTwoFactor', { name: editing.username }) : t('users.confirmSignOut', { name: editing.username })"
+    :confirm-text="confirming === 'reset2fa' ? t('users.resetTwoFactor') : t('users.signOutEverywhere')"
+    danger
+    :action="confirming === 'reset2fa' ? resetTwoFactor : signOutEverywhere"
+    @close="confirming = null"
+  />
 </template>

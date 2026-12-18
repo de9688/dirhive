@@ -66,6 +66,7 @@ function toggleLanguage() {
           <Icon name="pie" />{{ t('nav.space') }}
         </router-link>
         <router-link :to="{ name: 'jobs' }" class="nav-item" active-class="active"><Icon name="activity" />{{ t('nav.jobs') }}</router-link>
+        <router-link :to="{ name: 'shares' }" class="nav-item" active-class="active"><Icon name="share" />{{ t('nav.shares') }}</router-link>
         <router-link
           v-if="currentLocation"
           :to="{ name: 'trash', params: { id: currentLocation } }"

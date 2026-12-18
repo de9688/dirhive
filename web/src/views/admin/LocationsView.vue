@@ -14,7 +14,7 @@ import type { Job, Location } from '../../types'
 const editing = ref<Location | null>(null)
 const isNew = ref(false)
 const SCHEDULES = [0, 15, 30, 60, 360, 720, 1440, 10080]
-const form = ref({ name: '', root: '', one_filesystem: true, enabled: true, index_every_minutes: 0 })
+const form = ref({ name: '', root: '', one_filesystem: true, enabled: true, index_every_minutes: 0, sharing: true })
 const error = ref('')
 const busy = ref(false)
 const deleting = ref<Location | null>(null)
@@ -23,7 +23,7 @@ let timer = 0
 function startNew() {
   isNew.value = true
   editing.value = {} as Location
-  form.value = { name: '', root: '', one_filesystem: true, enabled: true, index_every_minutes: 0 }
+  form.value = { name: '', root: '', one_filesystem: true, enabled: true, index_every_minutes: 0, sharing: true }
   error.value = ''
 }
 
@@ -32,7 +32,7 @@ function startEdit(loc: Location) {
   editing.value = loc
   form.value = {
     name: loc.name, root: loc.root ?? '', one_filesystem: loc.options?.one_filesystem ?? true, enabled: loc.enabled,
-    index_every_minutes: loc.index_every_minutes ?? 0,
+    index_every_minutes: loc.index_every_minutes ?? 0, sharing: loc.sharing ?? true,
   }
   error.value = ''
 }
@@ -49,7 +49,7 @@ async function save() {
     } else {
       await api.patch(`/locations/${editing.value.id}`, {
         name: form.value.name, enabled: form.value.enabled, one_filesystem: form.value.one_filesystem,
-        index_every_minutes: form.value.index_every_minutes,
+        index_every_minutes: form.value.index_every_minutes, sharing: form.value.sharing,
       })
       notify(t('users.saved'), 'success')
     }
@@ -178,6 +178,8 @@ onBeforeUnmount(() => window.clearTimeout(timer))
         <span class="hint">{{ t('locations.scheduleHint') }}</span>
       </div>
       <label class="check"><input v-model="form.one_filesystem" type="checkbox" />{{ t('locations.oneFilesystem') }}</label>
+      <label class="check"><input v-model="form.sharing" type="checkbox" />{{ t('locations.sharing') }}</label>
+      <span class="hint" style="margin-top: -6px">{{ t('locations.sharingHint') }}</span>
       <label v-if="!isNew" class="check"><input v-model="form.enabled" type="checkbox" />{{ t('locations.enabled') }}</label>
       <div v-if="error" class="error-text" role="alert">{{ error }}</div>
     </form>

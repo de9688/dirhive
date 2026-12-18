@@ -2,17 +2,20 @@
 <!-- A file's thumbnail when the server can make one, else an icon for its kind. -->
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { thumbUrl } from '../api'
+import { thumbUrl, type FileSource } from '../api'
 import { session } from '../session'
 import type { Entry } from '../types'
 import Icon from './Icon.vue'
 
-const props = withDefaults(defineProps<{ entry: Entry; locationId: number; size?: number }>(), { size: 18 })
+const props = withDefaults(defineProps<{ entry: Entry; locationId?: number; source?: FileSource; size?: number }>(),
+  { size: 18, locationId: 0, source: undefined })
 const failed = ref(false)
 watch(() => [props.entry.path, props.entry.mtime_ns], () => (failed.value = false))
 
-const showThumb = computed(
-  () => !failed.value && !!props.entry.thumb && session.features.thumbnails.includes(props.entry.thumb),
+const kinds = computed(() => props.source?.thumbnails ?? session.features.thumbnails)
+const showThumb = computed(() => !failed.value && !!props.entry.thumb && kinds.value.includes(props.entry.thumb))
+const src = computed(() =>
+  props.source ? props.source.thumb(props.entry.path, props.entry.mtime_ns) : thumbUrl(props.locationId, props.entry.path, props.entry.mtime_ns),
 )
 const icon = computed(() => {
   const e = props.entry
@@ -30,7 +33,7 @@ const icon = computed(() => {
   <span class="file-icon" :class="{ thumb: showThumb, folder: entry.kind === 'dir' }" :style="{ width: `${size}px`, height: `${size}px` }">
     <img
       v-if="showThumb"
-      :src="thumbUrl(locationId, entry.path, entry.mtime_ns)"
+      :src="src"
       alt=""
       loading="lazy"
       decoding="async"

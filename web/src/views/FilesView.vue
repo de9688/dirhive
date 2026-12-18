@@ -11,6 +11,7 @@ import FileIcon from '../components/FileIcon.vue'
 import Icon from '../components/Icon.vue'
 import PreviewModal from '../components/PreviewModal.vue'
 import PromptDialog from '../components/PromptDialog.vue'
+import ShareDialog from '../components/ShareDialog.vue'
 import { formatCount, formatDate, formatSize, joinPath } from '../format'
 import { errorText, hasKey, t } from '../i18n'
 import { cancelJob, FINISHED, followJob, jobProgress, onTransferEnd, trackTransfer, transfers } from '../jobs'
@@ -53,6 +54,7 @@ const files = computed(() => items.value.filter((e) => e.kind === 'file'))
 const previewing = ref<number | null>(null)
 const archiveOpen = ref<Entry | null>(null)
 const extracting = ref<Entry | null>(null)
+const sharing = ref<Entry | null>(null)
 let lastClicked = -1
 let generation = 0
 
@@ -575,6 +577,9 @@ function goUp() {
       <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="extracting = single"><Icon name="archive" :size="15" />{{ t('archive.extract') }}</button>
       <button v-if="single && single.kind === 'file'" class="btn btn-sm" @click="download(single)"><Icon name="download" :size="15" />{{ t('files.download') }}</button>
       <button v-else class="btn btn-sm" @click="downloadZip"><Icon name="download" :size="15" />{{ t('files.downloadZip') }}</button>
+      <button v-if="single && location?.sharing && (single.kind === 'file' || single.kind === 'dir')" class="btn btn-sm" @click="sharing = single">
+        <Icon name="share" :size="15" />{{ t('share.button') }}
+      </button>
       <button v-if="canCopy" class="btn btn-sm" @click="dialog = 'copy'"><Icon name="copy" :size="15" />{{ t('files.copyTo') }}</button>
       <template v-if="canWrite">
         <button v-if="single" class="btn btn-sm" @click="openRename"><Icon name="edit" :size="15" />{{ t('files.rename') }}</button>
@@ -750,6 +755,15 @@ function goUp() {
     danger
     :action="trash"
     @close="dialog = null"
+  />
+  <ShareDialog
+    v-if="sharing"
+    :location-id="locationId"
+    :path="sharing.path"
+    :name="sharing.name"
+    :is-dir="sharing.kind === 'dir'"
+    :can-write="canWrite"
+    @close="sharing = null"
   />
   <div v-if="dragging" class="sr-only" aria-live="polite">{{ t('files.dropHere') }}</div>
 </template>

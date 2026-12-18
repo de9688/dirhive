@@ -420,7 +420,8 @@ def _upload_out(upload: UploadSession, offset: int, settings) -> dict:
 def _load_upload(s: Session, p: Principal, location_id: int, upload_id: str):
     location, _ = load_location(s, p, location_id, "write")
     upload = s.get(UploadSession, upload_id)
-    if upload is None or upload.location_id != location.id or upload.user_id != p.user.id:
+    if (upload is None or upload.location_id != location.id or upload.user_id != p.user.id
+            or upload.share_id is not None):
         raise ApiError(404, "not_found", "this upload does not exist or has expired")
     return location, upload
 

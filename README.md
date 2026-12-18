@@ -36,6 +36,21 @@ web interface and a REST API, for several users with access per folder.
   the next search reads only what changed. The extra copies can be moved to the trash or
   replaced with hard links; each one is compared byte by byte again right before, and
   left alone if it differs.
+- **Search** by name across a whole location or one folder: every word must appear in the
+  name, ignoring case. Filter by type (videos, pictures, documents, archives…), size and
+  date, sort by name, size or date, and from a result preview it, download it or open its
+  folder. Answers come from the index, so millions of files take well under a second.
+- **Share links**: send a file or folder to someone without an account, with an expiry
+  date, a password and a download limit if you like, or make a link that collects files
+  from others into a folder. Links survive renames and moves, and the owner sees how often
+  each was used.
+- **Space analysis**: for any folder, what takes the space (folder totals include
+  everything below them), the disk's free space, totals by file type and extension, the
+  largest files and the files not changed for one to five years.
+- **Scheduled indexing**: each location can be indexed again every 15 minutes to once a
+  week. Scheduled runs skip folders whose own times show nothing was added, removed or
+  renamed in them; at least once a day (`DIRHIVE_FULL_INDEX_HOURS`) the run is a full one,
+  which also notices files changed in place.
 - **File operations** through the API, each one checked, logged and reflected in the
   index at once: nothing is ever replaced unless asked, uploads and copies are written
   under a hidden temporary name first, and deleting moves things to a per-location trash.
@@ -57,7 +72,9 @@ web interface and a REST API, for several users with access per folder.
 - **Job queue** in the database: leases with heartbeats, cancel, retry, recovery after a
   worker crash, and at most one job per target (such as one index run per location).
 - **Accounts**: users, administrators, read / write / manage access per location,
-  sessions with CSRF protection, API tokens, sign-in rate limiting, an audit log.
+  sessions with CSRF protection, two-step sign-in with an authenticator app (can be
+  required), a list of signed-in browsers to sign out, API tokens, sign-in rate limiting,
+  an audit log.
 - **REST API**, described at `/api/openapi.json`. Listings use cursor pagination, so the
   last page is as fast as the first.
 - **SQLite** (default) or **PostgreSQL**, with Alembic migrations.
@@ -119,11 +136,15 @@ systemd units, nginx and Caddy examples, backups and upgrades.
 ## Known limitations
 
 - Locations are local folders only; remote storage (S3, WebDAV, SFTP) is planned.
-- There is no search by name or content yet.
+- Search is by name only, not by what files contain.
+- A quick (scheduled) index run does not notice a file changed in place until the next
+  full run, because changing a file's contents does not change its folder.
 - Job progress is polled every one or two seconds; there is no live push.
 - With PostgreSQL, a path longer than about 2,700 bytes cannot be indexed (a limit of
   PostgreSQL's B-tree indexes); SQLite has no such limit.
 - Encrypted archives are not opened, and previews are chosen by file extension.
+- Share links that collect files take single files; a folder dropped on the page is
+  skipped. Links are not sent by email: copy them and send them yourself.
 
 ## License
 
@@ -143,7 +164,12 @@ DirHive 是一款自托管的文件管理和索引系统，面向本地盘很大
 用户和权限、存储位置、操作日志）；预览（图片、视频、音频、PDF、文本，自动识别编码）和缩略图（在受限的子进程里生成）；
 压缩包（zip、tar 直接读，7z、RAR 和分卷需要 7-Zip；包内浏览、预览，后台解压，链接和不安全的文件名不会解压出来，
 不覆盖已有文件，加密的只提示、不打开）；重复文件（按内容查找，多余副本移到回收站或换成硬链接，动手前逐字节再比一次）；
-大文件分片续传和断点下载；不跟随符号链接的安全文件访问；只写变化的增量索引；带租约和心跳的任务队列；API 令牌；
+分享链接（文件或文件夹发给没有账号的人，可设有效期、密码、下载次数；也可以生成「收集文件」链接让别人上传到指定文件夹，
+看不到已有文件、不覆盖；重命名和移动后链接照常可用）；按文件名搜索（整个位置或某个文件夹，可按类型、大小、修改时间筛选，结果里直接预览、下载或打开所在文件夹，几百万个文件也不到一秒）；
+空间分析（文件夹按大小排序、磁盘剩余、按类型和扩展名统计、最大的文件、很久没动过的文件）；
+定时重新建立索引（每个位置单独设置，没改动的文件夹直接跳过，每天至少完整检查一次）；
+大文件分片续传和断点下载；不跟随符号链接的安全文件访问；只写变化的增量索引；带租约和心跳的任务队列；
+两步验证（手机验证器 App，10 个恢复码，可要求管理员或所有人开启）和登录设备管理；API 令牌；
 审计日志；插件接口；SQLite 或 PostgreSQL；Docker 部署。
 
 安装和配置见 [docs/installation.md](docs/installation.md) 和 [docs/configuration.md](docs/configuration.md)。
