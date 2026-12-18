@@ -695,7 +695,11 @@ def test_https_webhooks_check_the_certificate_of_the_name(monkeypatch):
     """The connection goes to the address that was checked, but TLS still checks the name."""
     seen = {}
 
-    class Context:
+    class Context:  # what HTTPSConnection reads of a context, on every Python we support
+        verify_mode = notify.ssl.CERT_REQUIRED
+        check_hostname = True
+        post_handshake_auth = None
+
         def wrap_socket(self, sock, server_hostname=None):
             seen["sni"] = server_hostname
             raise OSError("stop here")
