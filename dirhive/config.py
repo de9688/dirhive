@@ -104,6 +104,7 @@ class Settings:
     plugin_env: Mapping[str, str] = field(default_factory=dict)  # DIRHIVE_PLUGIN_* variables
     web_dir: Path | None = None  # built web interface; default: the copy inside the package
     allowed_roots: tuple[Path, ...] = ()  # locations must be inside one of these; () = anywhere
+    text_workers: int = 0  # helper processes for one large text job; 0 = half the processors, 1 = none
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -125,6 +126,8 @@ class Settings:
         for attr, name in ints.items():
             if env.get(name):
                 kw[attr] = _int(env[name], name, minimum=5 if attr == "job_lease_seconds" else 1)
+        if env.get("DIRHIVE_TEXT_WORKERS"):
+            kw["text_workers"] = _int(env["DIRHIVE_TEXT_WORKERS"], "DIRHIVE_TEXT_WORKERS", 0)
         if env.get("DIRHIVE_TRASH_DAYS"):
             kw["trash_days"] = _int(env["DIRHIVE_TRASH_DAYS"], "DIRHIVE_TRASH_DAYS", 0)
         bools = {

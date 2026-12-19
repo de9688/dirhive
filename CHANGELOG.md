@@ -23,6 +23,14 @@ upgrades the database).
 
 ### Archives and text files
 
+- Large merges (more than 64 MB of text, also removing the repeats of one file, sorting,
+  shuffling and tidying each file on its own) run on several processes at once: the files
+  are cut into pieces between lines, each piece is read and tidied by a helper process,
+  repeats are found by groups of keys, and the pieces are written back in their order. The
+  new file is the same, byte for byte, as before. `DIRHIVE_TEXT_WORKERS` sets how many
+  processes (half the processors by default; `1` for the old way). On a 96-processor
+  server, removing the repeats of 6.4 GB (530 million lines) went from about 40 minutes
+  to under 2.
 - A **Toolbox** page in the left menu lists every text and archive tool with what it does
   and what it works on; picking one opens the file page with a banner saying what to tick,
   and starts the tool from there.
