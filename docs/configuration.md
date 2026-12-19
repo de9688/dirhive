@@ -64,6 +64,19 @@ comes that long after the last one ended.
 Several workers may share one database, on one machine or several (each must see the
 locations at the same paths).
 
+## Locations
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DIRHIVE_ALLOWED_ROOTS` | none (any folder); `/srv:/mnt:/media` in the Docker image | The folders locations must be inside, separated by `:` like `PATH`. Each must be an absolute path. Administrators can only add locations, and browse the server's folders, inside these. Empty means no limit |
+
+When adding a location or changing its folder, administrators can browse the server's
+folders (**Browse…**, or `GET /api/locations/server-folders`). A folder can be used when
+the account DirHive runs as can read and enter it, it is inside the allowed folders, and
+it neither contains nor is inside DirHive's data folder or another location. A location
+whose folder DirHive cannot write to is marked read-only: it can be browsed and
+downloaded from, but uploads and other changes fail.
+
 ## Uploads and trash
 
 | Variable | Default | Meaning |

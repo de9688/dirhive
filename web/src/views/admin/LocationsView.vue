@@ -1,10 +1,11 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '../../api'
 import ConfirmDialog from '../../components/ConfirmDialog.vue'
 import Icon from '../../components/Icon.vue'
 import Modal from '../../components/Modal.vue'
+import ServerFolderPicker from '../../components/ServerFolderPicker.vue'
 import { formatCount, formatDate, formatSize } from '../../format'
 import { errorText, hasKey, t } from '../../i18n'
 import { refreshLocations, session } from '../../session'
@@ -18,6 +19,9 @@ const form = ref({ name: '', root: '', one_filesystem: true, enabled: true, inde
 const error = ref('')
 const busy = ref(false)
 const deleting = ref<Location | null>(null)
+const picking = ref(false)
+// Editing: the folder was changed (the index is rebuilt and links point into the new folder).
+const rootChanged = computed(() => !isNew.value && !!editing.value && form.value.root.trim() !== (editing.value.root ?? ''))
 let timer = 0
 
 function startNew() {
@@ -47,11 +51,15 @@ async function save() {
       await api.post(`/locations/${created.id}/index`)
       notify(t('locations.created'), 'success')
     } else {
-      await api.patch(`/locations/${editing.value.id}`, {
+      const changes: Record<string, unknown> = {
         name: form.value.name, enabled: form.value.enabled, one_filesystem: form.value.one_filesystem,
         index_every_minutes: form.value.index_every_minutes, sharing: form.value.sharing,
-      })
+      }
+      const newRoot = rootChanged.value ? form.value.root.trim() : null
+      if (newRoot) changes.root = newRoot
+      const updated = await api.patch<Location>(`/locations/${editing.value.id}`, changes)
       notify(t('users.saved'), 'success')
+      if (newRoot && updated?.index_job_id) notify(t('locations.reindexing'))
     }
     editing.value = null
     await refreshLocations()
@@ -129,7 +137,10 @@ onBeforeUnmount(() => window.clearTimeout(timer))
                 <Icon name="database" class="icon-folder" /><span class="name">{{ loc.name }}</span>
               </router-link>
             </td>
-            <td class="hide-narrow"><code>{{ loc.root }}</code></td>
+            <td class="hide-narrow">
+              <code>{{ loc.root }}</code>
+              <span v-if="loc.root_writable === false" class="badge" style="margin-left: 6px" :title="t('locations.readOnlyHint')">{{ t('locations.readOnly') }}</span>
+            </td>
             <td class="num">
               {{ formatSize(loc.size) }}
               <div v-if="loc.files !== null" class="faint" style="font-size: 12px">
@@ -158,7 +169,8 @@ onBeforeUnmount(() => window.clearTimeout(timer))
     </div>
   </section>
 
-  <Modal v-if="editing" :title="isNew ? t('locations.new') : t('locations.edit')" @close="editing = null">
+  <!-- Escape reaches every open dialog: while the folder picker is open, only it closes. -->
+  <Modal v-if="editing" :title="isNew ? t('locations.new') : t('locations.edit')" @close="picking || (editing = null)">
     <form id="loc-form" class="stack" @submit.prevent="save">
       <div class="field">
         <label for="l-name">{{ t('locations.name') }}</label>
@@ -166,8 +178,13 @@ onBeforeUnmount(() => window.clearTimeout(timer))
       </div>
       <div class="field">
         <label for="l-root">{{ t('locations.root') }}</label>
-        <input id="l-root" v-model="form.root" class="input mono" :disabled="!isNew" placeholder="/srv/files" required />
+        <div class="root-row">
+          <input id="l-root" v-model="form.root" class="input mono" placeholder="/srv/files" maxlength="4096" required />
+          <button class="btn" type="button" @click="picking = true"><Icon name="folder" :size="16" />{{ t('locations.browse') }}</button>
+        </div>
         <span v-if="isNew" class="hint">{{ t('locations.rootHint') }}</span>
+        <div v-else-if="rootChanged" class="notice warn root-warn">{{ t('locations.rootChanged') }}</div>
+        <span v-else-if="editing.root_writable === false" class="hint">{{ t('locations.readOnly') }}: {{ t('locations.readOnlyHint') }}</span>
       </div>
       <div class="field">
         <label for="l-schedule">{{ t('locations.schedule') }}</label>
@@ -188,6 +205,7 @@ onBeforeUnmount(() => window.clearTimeout(timer))
       <button class="btn btn-primary" type="submit" form="loc-form" :disabled="busy">{{ isNew ? t('common.create') : t('common.save') }}</button>
     </template>
   </Modal>
+  <ServerFolderPicker v-if="picking" :start="form.root" :exclude-id="isNew ? null : editing?.id" @choose="form.root = $event" @close="picking = false" />
   <ConfirmDialog
     v-if="deleting"
     :title="t('common.delete')"
@@ -198,3 +216,9 @@ onBeforeUnmount(() => window.clearTimeout(timer))
     @close="deleting = null"
   />
 </template>
+
+<style scoped>
+.root-row { display: flex; gap: 8px; }
+.root-row .input { flex: 1; min-width: 0; }
+.root-warn { margin: 6px 0 0; font-size: 13px; }
+</style>

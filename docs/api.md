@@ -642,6 +642,48 @@ the ones of that tool with that name (`200`); `values` is whatever the web page 
 most 20 000 bytes as JSON, at most 100 saved settings a user).
 `DELETE /api/text-presets/{id}` removes them. Nobody sees another user's settings.
 
+## Managing locations (administrators)
+
+`POST /api/locations` with `{"name", "root", ...}` adds a location; `PATCH
+/api/locations/{id}` changes any of `name`, `root`, `enabled`, `one_filesystem`,
+`index_every_minutes` and `sharing`; `DELETE` forgets it (its files stay). For
+administrators every location also has `root` and `root_writable` (`false`: DirHive
+cannot write to the folder, so only browsing and downloading work).
+
+```bash
+# The folders of a server folder, to choose a location's folder from ("" = the allowed
+# folders, or / when there is no limit). Folders only, by name, at most 1000.
+curl -H "$H" "$DIRHIVE/api/locations/server-folders?path=/srv"
+# -> {"path": "/srv", "parent": null, "allowed_roots": ["/srv", "/mnt", "/media"],
+#     "folders": [{"name": "files", "path": "/srv/files", "readable": true, "writable": true,
+#                  "location": {"id": 1, "name": "Files"}, "inside_location": false}, ...],
+#     "truncated": false,
+#     "current": {"readable": true, "writable": true, "usable": false, "reason": "overlap"}}
+
+# Move a location to another folder
+curl -H "$H" -H 'Content-Type: application/json' -X PATCH $DIRHIVE/api/locations/1 \
+     -d '{"root": "/srv/files-new"}'
+# -> the location, with "index_job_id" of the index run that was started
+```
+
+`location` is the location whose folder this is, `inside_location` says the folder is
+inside or contains one; neither can be chosen. `current.usable` says whether `path` itself
+can be a location's folder (`reason` says why not). Add `exclude_id={id}` when choosing a
+new folder for location `{id}`, so that its own folder does not count.
+
+A folder that cannot be used answers `400` with code `invalid_root` and
+`"details": {"reason": ...}`: `not_absolute`, `not_found`, `not_allowed` (outside
+`DIRHIVE_ALLOWED_ROOTS`), `not_readable` (the message says which account DirHive runs as
+and who owns the folder), `data_dir` (contains or is inside DirHive's data folder) or
+`overlap` (another location).
+
+Changing `root` drops the location's index and builds it again from the new folder (a
+full index job, when the location is on); its thumbnails and unfinished uploads are
+removed. Favourites, recent files and share links keep their paths, which now point into
+the new folder. It answers `409` with `job_running` while the location has jobs, and with
+`trash_not_empty` until its trash is emptied (the trash is kept inside the old folder). The
+same folder again changes nothing.
+
 ## Jobs
 
 Long work (indexing, copies and moves between disks or locations, extraction, removing

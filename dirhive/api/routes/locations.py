@@ -18,14 +18,14 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from ...jobs import ACTIVE, QUEUED, active_job, enqueue
-from ...models import Entry, Grant, Job, Location, UploadSession
-from ...paths import join, normalize
+from ...models import ContentHash, DavLock, Entry, Grant, Job, Location, TrashItem, UploadSession
+from ...paths import PathError, join, normalize
 from ...preview import INLINE, PDF, thumb_dir
-from ...roots import RootError, check_root
+from ...roots import RootError, allowed, check_root, inside, not_readable_message, readable, writable
 from ...storage import adapter_for
 from ...storage.base import StorageError
 from ...tasks import INDEX, SCHEDULE_MAX_MINUTES, SCHEDULE_MIN_MINUTES, TRANSFER, index_key, schedule_minutes
@@ -64,6 +64,7 @@ class IndexIn(BaseModel):
 
 class LocationPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
+    root: str | None = Field(default=None, min_length=1, max_length=4096)
     enabled: bool | None = None
     one_filesystem: bool | None = None
     index_every_minutes: int | None = Field(default=None, ge=0)
@@ -107,6 +108,7 @@ def _location_out(loc: Location, rank: int, root: Entry | None, job_id: int | No
     if admin:  # the server path is only shown to administrators
         out["root"] = loc.root
         out["options"] = loc.options
+        out["root_writable"] = writable(loc.root)  # read-only folders can only be browsed
     return out
 
 
@@ -115,11 +117,24 @@ def _one(s: Session, p: Principal, loc: Location, rank: int) -> dict:
     return _location_out(loc, rank, roots.get(loc.id), jobs.get(loc.id), p.user.is_admin)
 
 
-def _check_root(request: Request, s: Session, raw: str) -> str:
+def _root_error(exc: RootError) -> ApiError:
+    return ApiError(400, "invalid_root", str(exc), {"reason": exc.reason})
+
+
+def _check_root(request: Request, s: Session, raw: str, exclude_id: int | None = None) -> str:
     try:
-        return check_root(request.app.state.settings, s, raw)
+        return check_root(request.app.state.settings, s, raw, exclude_id=exclude_id)
     except RootError as exc:
-        raise ApiError(400, "invalid_root", str(exc)) from exc
+        raise _root_error(exc) from exc
+
+
+def _check_no_jobs(s: Session, location: Location) -> None:
+    """409 while a job works in the location (or copies or moves out of it)."""
+    for job in s.scalars(select(Job).where(Job.state.in_(ACTIVE))):
+        params = job.params or {}
+        if job.location_id == location.id or (
+                job.kind == TRANSFER and params.get("source_location_id") == location.id):
+            raise ApiError(409, "job_running", "wait for the location's jobs to end, or cancel them")
 
 
 # -- locations ---------------------------------------------------------------------------
@@ -166,6 +181,91 @@ def create_location(body: LocationIn, request: Request, p: Principal = Depends(r
     return _one(s, p, location, 3)
 
 
+SERVER_FOLDERS_LIMIT = 1000  # folders listed at most; the rest are left out (sorted by name)
+
+
+def _folder_out(name: str, path: str, real: str, locations: list[tuple[int, str, str]]) -> dict:
+    location = next(({"id": i, "name": n} for i, n, r in locations if r == real), None)
+    return {
+        "name": name,
+        "path": path,
+        "readable": readable(real),
+        "writable": writable(real),
+        "location": location,
+        "inside_location": location is None and any(
+            inside(real, r) or inside(r, real) for _, _, r in locations),
+    }
+
+
+@router.get("/server-folders")
+def server_folders(request: Request, path: str = Query(default="", max_length=4096),
+                   exclude_id: int | None = None,
+                   p: Principal = Depends(require_admin), s: Session = Depends(db_session)):
+    """The folders of one folder on the server, to choose a location's folder from.
+    Administrators only; read only. ``exclude_id``: the location being edited, whose own
+    folder does not count as another location's."""
+    settings = request.app.state.settings
+    roots = [str(r) for r in settings.allowed_roots]
+    locations = [(i, n, r) for i, n, r in s.execute(select(Location.id, Location.name, Location.root))
+                 if i != exclude_id]
+    folders: list[dict] = []
+    truncated = False
+    raw = path.strip()
+    if not raw and roots:
+        for root in roots:
+            if os.path.isdir(root):
+                folders.append(_folder_out(root, root, root, locations))
+        return {"path": "", "parent": None, "allowed_roots": roots, "folders": folders,
+                "truncated": False,
+                "current": {"readable": False, "writable": False, "usable": False, "reason": None}}
+    raw = raw or "/"
+    if not os.path.isabs(raw):
+        raise _root_error(RootError("the path must be an absolute path on the server", "not_absolute"))
+    real = os.path.realpath(raw)
+    # Outside the allowed folders first, so nothing is said about whether such a path exists.
+    if not allowed(settings, real):
+        raise _root_error(RootError("this folder is outside the allowed folders: " + ", ".join(roots)
+                                    + " (DIRHIVE_ALLOWED_ROOTS)", "not_allowed"))
+    if not os.path.isdir(real):
+        raise _root_error(RootError("this is not a folder on the server", "not_found"))
+    try:
+        if not readable(real):
+            raise PermissionError
+        with os.scandir(real) as it:
+            found = []
+            for item in it:
+                try:
+                    if not item.is_dir():  # follows links: links to folders count as folders
+                        continue
+                except OSError:
+                    continue
+                target = os.path.realpath(item.path) if item.is_symlink() else item.path
+                if item.is_symlink() and not allowed(settings, target):
+                    continue
+                found.append((item.name, item.path, target))
+    except PermissionError:
+        raise _root_error(RootError(not_readable_message(real, os.stat(real)), "not_readable")) from None
+    except OSError as exc:
+        raise ApiError(400, "invalid_root", f"this folder cannot be listed: {exc.strerror}",
+                       {"reason": "not_readable"}) from None
+    found.sort(key=lambda f: (f[0].casefold(), f[0]))
+    if len(found) > SERVER_FOLDERS_LIMIT:
+        found, truncated = found[:SERVER_FOLDERS_LIMIT], True
+    folders = [_folder_out(name, item_path, target, locations) for name, item_path, target in found]
+    parent = os.path.dirname(real) if real != "/" else None
+    if parent is not None and not allowed(settings, parent):
+        parent = None  # at an allowed root
+    try:
+        check_root(settings, s, real, exclude_id=exclude_id)
+        reason = None
+    except RootError as exc:
+        reason = exc.reason
+    return {"path": real, "parent": parent, "allowed_roots": roots, "folders": folders,
+            "truncated": truncated,
+            "current": {"readable": True, "writable": writable(real), "usable": reason is None,
+                        "reason": reason}}
+
+
 @router.get("/{location_id}")
 def get_location(location_id: int, p: Principal = Depends(principal), s: Session = Depends(db_session)):
     location, rank = load_location(s, p, location_id, "read")
@@ -177,6 +277,16 @@ def update_location(location_id: int, body: LocationPatch, request: Request,
                     p: Principal = Depends(require_admin), s: Session = Depends(db_session)):
     location, rank = load_location(s, p, location_id, "manage")
     changed = []
+    details: dict = {}
+    new_root = None
+    if body.root is not None:
+        real = _check_root(request, s, body.root, exclude_id=location.id)
+        if real != os.path.realpath(location.root):
+            _check_no_jobs(s, location)
+            if s.scalar(select(func.count(TrashItem.id)).where(TrashItem.location_id == location.id)):
+                raise ApiError(409, "trash_not_empty", "empty the location's trash first: it is kept "
+                               "inside the old folder, and could not be restored from the new one")
+            new_root = real
     if body.name is not None and body.name.strip() != location.name:
         name = body.name.strip()
         if s.scalar(select(Location.id).where(Location.name == name, Location.id != location.id)):
@@ -195,10 +305,43 @@ def update_location(location_id: int, body: LocationPatch, request: Request,
     if body.sharing is not None:
         location.options = {**(location.options or {}), "sharing": body.sharing}
         changed.append("sharing")
+    if new_root is not None:
+        details["root"] = {"from": location.root, "to": new_root}
+        _forget_folder(s, location)
+        location.root = new_root
+        changed.append("root")
+        if location.enabled:
+            job = enqueue(s, INDEX, {"location_id": location.id}, location_id=location.id,
+                          created_by=p.user.id, concurrency_key=index_key(location.id))
+            details["index_job_id"] = job.id
     audit(request, s, "location.update", p.user, target_type="location", target_id=location.id,
-          details={"changed": changed})
+          details={"changed": changed, **details})
     s.commit()
+    if new_root is not None:
+        shutil.rmtree(thumb_dir(request.app.state.settings, location.id), ignore_errors=True)
     return _one(s, p, location, rank)
+
+
+def _forget_folder(s: Session, location: Location) -> None:
+    """Before a location gets another folder: drop the index and everything that points at
+    files of the old one. Favourites, recent files and share links keep their paths, which
+    now refer to the new folder."""
+    adapter = adapter_for(location)
+    for upload in s.scalars(select(UploadSession).where(UploadSession.location_id == location.id)):
+        try:
+            adapter.discard_temp(upload.path, upload.temp_name)
+        except (StorageError, PathError):
+            pass  # the old folder may be gone or unmounted: nothing more to do there
+    try:
+        adapter.clear_trash()  # empty (checked); removes DirHive's own folder from the old one
+    except (StorageError, PathError):
+        pass
+    s.execute(delete(UploadSession).where(UploadSession.location_id == location.id))
+    s.execute(delete(DavLock).where(DavLock.location_id == location.id))
+    s.execute(delete(ContentHash).where(ContentHash.location_id == location.id))
+    s.execute(delete(Entry).where(Entry.location_id == location.id)
+              .execution_options(synchronize_session=False))
+    location.last_indexed_at = location.last_full_indexed_at = None
 
 
 @router.delete("/{location_id}", status_code=204)
@@ -207,11 +350,7 @@ def delete_location(location_id: int, request: Request, p: Principal = Depends(r
     """Forget a location and its index. Its files stay on disk, but its trash is emptied
     (nothing could restore it any more) and unfinished uploads are removed."""
     location, _ = load_location(s, p, location_id, "manage")
-    for job in s.scalars(select(Job).where(Job.state.in_(ACTIVE))):
-        params = job.params or {}
-        if job.location_id == location.id or (
-                job.kind == TRANSFER and params.get("source_location_id") == location.id):
-            raise ApiError(409, "job_running", "wait for the location's jobs to end, or cancel them")
+    _check_no_jobs(s, location)
     adapter = adapter_for(location)
     cleanup_error = ""
     try:

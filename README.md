@@ -107,7 +107,9 @@ web interface and a REST API, for several users with access per folder.
   everything was copied and flushed to disk.
 - **Trash upkeep**: trash older than `DIRHIVE_TRASH_DAYS` is deleted by the worker, and
   abandoned resumable uploads are cleaned up (`dirhive maintenance` does it at once).
-- **Locations**: local folders, each one added by an administrator.
+- **Locations**: local folders, each one added by an administrator, who can browse the
+  server's folders to pick one, limit them to some folders (`DIRHIVE_ALLOWED_ROOTS`) and
+  move a location to another folder later.
 - **Safe file access**: every path is walked one component at a time with `O_NOFOLLOW`,
   so symbolic links are never followed and nothing outside a location can be reached.
 - **Incremental indexer**: only changed entries are written; a rescan of an unchanged
@@ -141,14 +143,15 @@ web interface and a REST API, for several users with access per folder.
 
 ```bash
 git clone https://github.com/dirhive/dirhive.git && cd dirhive
-# Edit docker-compose.yml first: mount the folders DirHive should manage.
+# Edit docker-compose.yml first: mount the folders DirHive should manage under /srv.
 docker compose up -d --build
 docker compose exec api dirhive create-admin --username admin
 ```
 
 Then open http://127.0.0.1:8000, sign in and add a location under **Administration →
-Locations**. The compose file explains PostgreSQL, ownership of the mounted folders and
-HTTPS.
+Locations**: **Browse…** shows the server's folders to pick from. The image only allows
+locations inside `/srv`, `/mnt` and `/media` (`DIRHIVE_ALLOWED_ROOTS`). The compose file
+explains PostgreSQL, ownership of the mounted folders and HTTPS.
 
 ### With pip
 
@@ -186,7 +189,7 @@ systemd units, nginx and Caddy examples, backups and upgrades.
 - Job progress is polled every one or two seconds; there is no live push.
 - With PostgreSQL, a path longer than about 2,700 bytes cannot be indexed (a limit of
   PostgreSQL's B-tree indexes); SQLite has no such limit.
-- Encrypted archives are not opened, and previews are chosen by file extension.
+- Previews are chosen by file extension.
 - Share links that collect files take single files; a folder dropped on the page is
   skipped. Links are not sent by email: copy them and send them yourself.
 

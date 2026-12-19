@@ -6,6 +6,21 @@ upgrades the database).
 
 ## [Unreleased]
 
+### Locations
+
+- Administrators can browse the server's folders when adding a location
+  (`GET /api/locations/server-folders`): folders only, with whether DirHive can read and
+  write each one and which are locations already.
+- `DIRHIVE_ALLOWED_ROOTS` limits locations (and browsing) to some folders, separated by
+  `:`. The Docker image sets it to `/srv:/mnt:/media`; unset means no limit.
+- A location can be moved to another folder (`root` in `PATCH /api/locations/{id}`): its
+  index is built again from the new folder; its trash must be empty and no job running.
+- When a folder cannot be used, the error says why (`details.reason`: `not_absolute`,
+  `not_found`, `not_allowed`, `not_readable`, `data_dir`, `overlap`); for a folder DirHive
+  cannot read, which account it runs as and who owns the folder.
+- Administrators see `root_writable` for each location: `false` when DirHive cannot write
+  to its folder.
+
 ### Archives and text files
 
 - A **Toolbox** page in the left menu lists every text and archive tool with what it does

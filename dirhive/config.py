@@ -50,6 +50,21 @@ def parse_concurrency(value: str) -> dict[str, int]:
 TWO_FACTOR_POLICIES = ("optional", "admins", "all")
 
 
+def parse_allowed_roots(value: str) -> tuple[Path, ...]:
+    """Parse ``/srv:/mnt``: the folders locations must be inside, as real paths."""
+    roots: list[Path] = []
+    for item in value.split(":"):
+        item = item.strip()
+        if not item:
+            continue
+        if not os.path.isabs(item):
+            raise ValueError(f"DIRHIVE_ALLOWED_ROOTS: {item!r} is not an absolute path")
+        root = Path(os.path.realpath(item))
+        if root not in roots:
+            roots.append(root)
+    return tuple(roots)
+
+
 def _base_url(value: str, name: str) -> str:
     value = value.strip().rstrip("/")
     parts = urlsplit(value)
@@ -88,6 +103,7 @@ class Settings:
     plugins: tuple[str, ...] = ()  # enabled plugins; "*" enables every installed one
     plugin_env: Mapping[str, str] = field(default_factory=dict)  # DIRHIVE_PLUGIN_* variables
     web_dir: Path | None = None  # built web interface; default: the copy inside the package
+    allowed_roots: tuple[Path, ...] = ()  # locations must be inside one of these; () = anywhere
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -141,6 +157,8 @@ class Settings:
             kw["sevenzip"] = env["DIRHIVE_7Z"]
         if env.get("DIRHIVE_WEB_DIR"):
             kw["web_dir"] = Path(env["DIRHIVE_WEB_DIR"]).expanduser().resolve()
+        if env.get("DIRHIVE_ALLOWED_ROOTS"):
+            kw["allowed_roots"] = parse_allowed_roots(env["DIRHIVE_ALLOWED_ROOTS"])
         if env.get("DIRHIVE_PLUGINS"):
             kw["plugins"] = tuple(n.strip() for n in env["DIRHIVE_PLUGINS"].split(",") if n.strip())
         kw["plugin_env"] = {k: v for k, v in env.items() if k.startswith("DIRHIVE_PLUGIN_")}

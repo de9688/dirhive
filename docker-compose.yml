@@ -2,6 +2,8 @@
 # DirHive with Docker Compose.
 #
 #   1. Under "volumes" below, mount the folders DirHive should manage (same path in both services).
+#      Mount them under /srv (or /mnt, /media): the image only lets locations be inside these
+#      (DIRHIVE_ALLOWED_ROOTS; set it to "" below to allow any folder of the container).
 #   2. docker compose up -d --build
 #   3. docker compose exec api dirhive create-admin --username admin
 #   4. Open http://127.0.0.1:8000 and add a location (for example /srv/files).
@@ -26,6 +28,7 @@ x-dirhive: &dirhive
     DIRHIVE_COOKIE_SECURE: "${DIRHIVE_COOKIE_SECURE:-true}"
     # DIRHIVE_TRUST_PROXY_HEADERS: "true"  # behind a reverse proxy that sets X-Forwarded-For
     # DIRHIVE_MAX_UPLOAD_MB: "0"           # 0 = no limit
+    # DIRHIVE_ALLOWED_ROOTS: "/srv:/mnt:/media"  # the image's default; "" = any folder
   volumes:
     - dirhive-data:/data
     - /srv/files:/srv/files
