@@ -3,7 +3,7 @@
 """Packing files and folders into a new archive on the server (a job).
 
 params: {"location_id", "paths": [...] (all in one folder), "dest": folder, "name": file name,
-         "format": "zip" | "7z", "level": 0-9}
+         "format": "zip" | "7z", "level": 0-9, "secret": a password kept apart (jobsecrets)}
 
 zip is written by DirHive itself (ZIP64 where needed, names in UTF-8, symbolic links and
 special files left out and listed). 7z is written by 7-Zip, which reads the chosen names
@@ -11,6 +11,10 @@ from the folder they are in, handed to it as an open folder; symbolic links are 
 links, never followed. Either way the archive is written into a staging folder next to its
 destination, listed back and checked against what was packed, and only then given its name
 (a taken name gets a number). Nothing that was packed is changed.
+
+With a password, 7-Zip writes both: a 7z archive with its names encrypted too, a zip
+archive with AES-256 (which Windows' own zip folders cannot open; 7-Zip, WinRAR and
+macOS's Archive Utility can).
 """
 
 from __future__ import annotations
@@ -24,8 +28,8 @@ import zipfile
 from datetime import datetime, UTC
 
 from . import limits
-from .archives import (ArchiveError, MAX_ENTRIES, _files_of, _list_new, _sevenzip, _write_list,
-                       sevenzip_path)
+from .archives import (ArchiveError, MAX_ENTRIES, _files_of, _list_new, _password_input, _sevenzip,
+                       _write_list, job_password, sevenzip_path)
 from .jobs import JobContext, register
 from .paths import RESERVED_DIR, normalize, split
 from .storage.base import EntryInfo, StorageAdapter, StorageError
@@ -93,7 +97,8 @@ def _write_zip(ctx: JobContext, adapter: StorageAdapter, members, out_fd: int, l
 
 
 def _write_7z(ctx: JobContext, adapter: StorageAdapter, parent: str, names: list[str], left_out: list[str],
-              staging_fd: int, out_name: str, level: int, total: int, workdir: str) -> None:
+              staging_fd: int, out_name: str, level: int, total: int, workdir: str, fmt: str = "7z",
+              password: str | None = None) -> None:
     settings = ctx.settings
     folder_fd = adapter.open_folder(parent)
     try:
@@ -112,12 +117,14 @@ def _write_7z(ctx: JobContext, adapter: StorageAdapter, parent: str, names: list
                 share = min(int(found[-1]), 100)
                 ctx.progress(done=total * share // 100, total=total, message=f"{share}%")
 
+        kind = ["-t7z", *(["-p", "-mhe=on"] if password else [])] if fmt == "7z" else \
+            ["-tzip", "-mcu=on", *(["-p", "-mem=AES256"] if password else [])]
         result = limits.stream(
-            _sevenzip(settings, "a", "-t7z", f"-mx={level}", "-bd", "-bso0", "-bsp1", "-bse2", "-snl", "-spd",
+            _sevenzip(settings, "a", *kind, f"-mx={level}", "-bd", "-bso0", "-bsp1", "-bse2", "-snl", "-spd",
                       "-scsUTF-8", f"-i@{listfile}", *exclude, "--", f"/proc/self/fd/{staging_fd}/{out_name}",
                       cpu=timeout, files=total * 2 + 64 * 1024 * 1024),
             on_output=on_output, check=ctx.check, pass_fds=(folder_fd, staging_fd), timeout=timeout,
-            cwd=f"/proc/self/fd/{folder_fd}")
+            cwd=f"/proc/self/fd/{folder_fd}", stdin_data=_password_input(password))
     finally:
         os.close(folder_fd)
     if result.returncode not in (0, 1):
@@ -138,8 +145,9 @@ def pack(ctx: JobContext, params: dict) -> dict:
     fmt = params.get("format", "zip")
     if fmt not in FORMATS:
         raise ArchiveError("", "this server cannot write that kind of archive", "bad_format", 400)
-    if fmt == "7z" and not sevenzip_path(ctx.settings):
-        raise ArchiveError("", "this server has no 7-Zip to write 7z archives", "no_sevenzip", 400)
+    password = job_password(ctx, params)
+    if (fmt == "7z" or password) and not sevenzip_path(ctx.settings):
+        raise ArchiveError("", "this server has no 7-Zip to write 7z or encrypted archives", "no_sevenzip", 400)
     level = max(0, min(9, int(params.get("level", 5))))
     paths = [normalize(p) for p in params.get("paths") or []]
     if not paths or any(not p for p in paths) or len({split(p)[0] for p in paths}) != 1:
@@ -169,7 +177,7 @@ def pack(ctx: JobContext, params: dict) -> dict:
     ctx.checkpoint({"staging": staging})
     out_name = "new." + fmt
     try:
-        if fmt == "zip":
+        if fmt == "zip" and not password:
             out_fd = os.open(out_name, _NEW_FILE, 0o644, dir_fd=staging_fd)
             try:
                 _write_zip(ctx, adapter, members, out_fd, level, total)
@@ -179,10 +187,10 @@ def pack(ctx: JobContext, params: dict) -> dict:
             (ctx.settings.data_dir / "tmp").mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=ctx.settings.data_dir / "tmp") as workdir:
                 _write_7z(ctx, adapter, parent, [split(p)[1] for p in paths if p not in skipped_paths(skipped)],
-                          left_out, staging_fd, out_name, level, total, workdir)
+                          left_out, staging_fd, out_name, level, total, workdir, fmt, password)
         # What was packed must be what is in the archive (by path, files only).
         expect = _files_of([{"path": name, "kind": info.kind} for info, name in members])
-        if _files_of(_list_new(ctx.settings, fmt, staging_fd, out_name)) != expect:
+        if _files_of(_list_new(ctx.settings, fmt, staging_fd, out_name, password)) != expect:
             raise ArchiveError(dest, "the new archive did not hold what it should", "verify_failed")
         os.close(staging_fd)
         staging_fd = -1
@@ -203,4 +211,5 @@ def pack(ctx: JobContext, params: dict) -> dict:
         "path": info.path, "format": fmt, "files": sum(1 for i, _ in members if i.kind == "file"),
         "dirs": sum(1 for i, _ in members if i.kind == "dir"), "bytes_in": total, "size": info.size,
         "skipped": [list(x) for x in skipped][:50], "skipped_count": len(skipped),
+        "encrypted": bool(password),
     }

@@ -341,9 +341,72 @@ listed before anything is replaced and must hold exactly the files that stay
 (`verify_failed` otherwise, and nothing changes). With `replace` (the default) every
 volume of the original goes to the trash and the new archive takes its name (or
 `name.7z`); with `"replace": false` the new one is saved next to it as "name (2).zip". The
-job fails with `nothing_left` when no file would stay and `encrypted_archive` for
+job fails with `nothing_left` when no file would stay and `encrypted_readonly` for
 encrypted archives. Its result has `path`, `removed`, `removed_bytes`, `kept`,
-`old_size`, `new_size`, `converted` and `trashed`. Both need write access.
+`old_size`, `new_size`, `converted` and `trashed`. Both need write access. Besides the
+rules, `entries` removes entries ticked in the archive browser (as for extraction).
+
+## Archives inside archives
+
+`"nested": 1` (to 3) extracts the archives found among the extracted files too, each into
+a new folder next to it named after it ("inner.zip" becomes "inner/"), after which the
+inner archive is removed (it is a copy just made); 2 and 3 go on into what those hold.
+Split archives inside, archives that cannot be read and encrypted ones without the
+password are left as they are. Everything stays within the free space left and at most
+500 archives; it all happens in the hidden staging folder, so it is cleaned and checked
+like the rest. The result's `nested` has `extracted`, `archives`, `skipped` (path and
+reason) and `skipped_count`.
+
+## Encrypted archives
+
+zip (ZipCrypto and AES), 7z and RAR archives with a password are opened by 7-Zip, which
+is handed the password on its input, never on its command line. 7z and RAR archives can
+encrypt the names too: they are then listed (`encrypted: true`, no entries) only once the
+password is given.
+
+```bash
+# Check the password and keep it for this session, for listing and previews (half an hour)
+curl -H "$H" -H "Content-Type: application/json" -d '{"path": "in/locked.7z",
+  "password": "the password"}' $DIRHIVE/api/locations/1/archive/unlock
+# Extract with it (given here, or the one given to /archive/unlock)
+curl -H "$H" -H "Content-Type: application/json" -d '{"path": "in/locked.7z",
+  "password": "the password"}' $DIRHIVE/api/locations/1/extract
+```
+
+`archive/unlock` answers with the listing (`unlocked: true`), `422 wrong_password` when the
+password does not open the archive (the smallest encrypted file is test-read) and `429
+too_many_passwords` after 20 wrong ones in ten minutes. A password is kept in the API's
+memory only, for the session or token that gave it. A job is handed it in a file of its
+own in the data folder (`secrets/`, readable only by DirHive), whose name goes into the
+job's parameters (shown as `"password": true`) and which is removed when the job ends, so
+it is never in the database; a retried job asks for it again (`password_needed`). The
+extraction fails with `encrypted_archive` without the password and `wrong_password` with
+a wrong one. Encrypted archives cannot be changed (removing, adding, renaming:
+`encrypted_readonly`).
+
+## Adding files to an archive and renaming inside it
+
+```bash
+# Rename a folder and a file inside, and add two files of in/ under "extra/"
+curl -H "$H" -H "Content-Type: application/json" -d '{"path": "in/photos.zip",
+  "rename": [["2024", "old/2024"], ["readme.txt", "README.md"]],
+  "add": ["in/list.txt", "in/notes"], "add_to": "extra"}' $DIRHIVE/api/locations/1/archive/edit
+```
+
+`rename` takes entry paths as the listing shows them (a folder takes everything below it,
+also when the archive does not list the folder itself); `add` files and folders of one
+folder of the location, with all below them, under `add_to` ("" for the top). An added
+file whose name the archive has replaces it (`"on_conflict": "skip"` keeps the old one).
+The job fails, and nothing changes, for a name that is not there (`not_found`), a rename
+into itself or inside another (`bad_rename`), two entries or a file and a folder of one
+name (`name_taken`), a name that cannot be used (`invalid_name`), adding the archive to
+itself (`invalid_path`) or nothing to do (`nothing_to_change`). zip and tar are copied
+entry by entry with the changes (tar keeps its compression); 7z archives are extracted,
+changed and packed again by 7-Zip; RAR and split archives become `convert_to` (7z or zip)
+as for removing. The new archive is checked like a cleaned one and replaces the original
+(to the trash) unless `"replace": false`. The result has `path`, `renamed`, `added`,
+`overwritten`, `left_alone`, `skipped` (links and special files that were not added),
+`old_size`, `new_size`, `converted` and `trashed`. Needs write access.
 
 ## Packing files into an archive
 
@@ -360,8 +423,13 @@ end with it, and a number when it is taken, in `dest` (default: that folder). `l
 for large files); 7z needs 7-Zip (`400 no_sevenzip` without it). Symbolic links and
 special files are left out and listed in `skipped`. The archive is written into a hidden
 folder, listed back and checked against what was packed before it gets its name
-(`verify_failed` otherwise). The result has `path`, `files`, `dirs`, `bytes_in`, `size`
-and `skipped`. Needs write access.
+(`verify_failed` otherwise). The result has `path`, `files`, `dirs`, `bytes_in`, `size`,
+`skipped` and `encrypted`. Needs write access.
+
+`password` encrypts it (with 7-Zip): a 7z archive with its names encrypted too, a zip
+archive with AES-256, which 7-Zip, WinRAR and macOS open but Windows' built-in zip folders
+do not. 7-Zip takes only ASCII passwords for zip (`400 bad_password` otherwise; 7z takes
+any).
 
 ## Merging text files
 

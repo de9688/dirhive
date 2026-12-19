@@ -153,9 +153,11 @@ def _job_payload(s: Session, job: Job) -> dict[str, Any]:
     elif job.kind == "dedupe":
         data.update({"done": len(r.get("done") or []), "skipped": len(r.get("skipped") or []),
                      "bytes": r.get("freed_bytes") or 0})
-    elif job.kind in ("archive_clean", "archive_create", "text_merge", "text_split", "text_compare", "text_stats"):
+    elif job.kind in ("archive_clean", "archive_create", "archive_edit", "text_merge", "text_split", "text_compare",
+                      "text_stats"):
         data.update({k: r.get(k) or 0 for k in ("removed", "old_size", "new_size", "files", "lines_in",
-                                                  "lines_out", "duplicates", "lines", "distinct", "repeated", "size")})
+                                                  "lines_out", "duplicates", "lines", "distinct", "repeated", "size",
+                                                  "renamed", "added")})
         data["path"] = r.get("path") or p.get("path") or ""
         saved = r.get("error")
         if isinstance(saved, dict) and saved.get("message"):
@@ -245,12 +247,12 @@ _KINDS = {
            "duplicates": "Find duplicates", "dedupe": "Remove duplicates",
            "archive_clean": "Remove files from an archive", "text_merge": "Merge text files",
            "text_split": "Split a text file", "text_compare": "Compare text files", "text_stats": "Count lines",
-           "archive_create": "Pack into an archive"},
+           "archive_create": "Pack into an archive", "archive_edit": "Change an archive"},
     "zh": {"index": "建立索引", "copy": "复制", "move": "移动", "transfer": "复制或移动", "extract": "解压",
            "duplicates": "查找重复文件", "dedupe": "清理重复文件",
            "archive_clean": "删除压缩包里的文件", "text_merge": "合并文本",
            "text_split": "拆分文本", "text_compare": "比对文本", "text_stats": "统计行数",
-           "archive_create": "打包压缩"},
+           "archive_create": "打包压缩", "archive_edit": "修改压缩包"},
 }
 _WORDS = {
     "en": {
@@ -267,6 +269,7 @@ _WORDS = {
         "text_merge_sum": "{files} files · {lines_in} lines → {lines_out} · {duplicates} repeats removed",
         "text_split_sum": "{files} files",
         "archive_create_sum": "{files} files · {size}",
+        "archive_edit_sum": "{renamed} renamed · {added} added · {size}",
         "text_compare_sum": "{lines_out} lines",
         "text_stats_sum": "{lines} lines · {distinct} different · {repeated} repeats",
         "took": "Took {time}", "error": "Error: {error}",
@@ -289,6 +292,7 @@ _WORDS = {
         "text_merge_sum": "{files} 个文件 · {lines_in} 行 → {lines_out} 行 · 去掉重复 {duplicates} 行",
         "text_split_sum": "{files} 个文件",
         "archive_create_sum": "{files} 个文件 · {size}",
+        "archive_edit_sum": "重命名 {renamed} 个 · 加入 {added} 个 · {size}",
         "text_compare_sum": "{lines_out} 行",
         "text_stats_sum": "{lines} 行 · 不同的 {distinct} 行 · 重复 {repeated} 行",
         "took": "用时 {time}", "error": "错误：{error}",
@@ -362,7 +366,8 @@ def render(settings, topic: str, payload: dict[str, Any], lang: str) -> tuple[li
         lines.append(_w(lang, "transfer", payload.get("count", 0), src=payload.get("from", ""), dst=dst))
     elif kind == "extract":
         lines.append(f"{location} / {payload.get('path', '')} → {payload.get('dest') or '/'}")
-    elif kind in ("archive_clean", "archive_create", "text_merge", "text_split", "text_compare", "text_stats"):
+    elif kind in ("archive_clean", "archive_create", "archive_edit", "text_merge", "text_split", "text_compare",
+                      "text_stats"):
         lines.append(f"{location} / {payload.get('path', '')}".rstrip(" /"))
     elif kind == "index":
         where = f"{location} / {payload['path']}" if payload.get("path") else _w(lang, "whole", location=location)
@@ -396,6 +401,9 @@ def render(settings, topic: str, payload: dict[str, Any], lang: str) -> tuple[li
         elif kind == "archive_create":
             lines.append(_w(lang, "archive_create_sum", files=_num(payload.get("files")),
                             size=format_size(payload.get("size"))))
+        elif kind == "archive_edit":
+            lines.append(_w(lang, "archive_edit_sum", renamed=_num(payload.get("renamed")),
+                            added=_num(payload.get("added")), size=format_size(payload.get("new_size"))))
         elif kind == "text_compare":
             lines.append(_w(lang, "text_compare_sum", lines_out=_num(payload.get("lines_out"))))
         elif kind == "text_stats":

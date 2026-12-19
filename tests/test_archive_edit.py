@@ -348,7 +348,7 @@ def test_clean_refuses_what_it_cannot_do(client, db, settings, box):
     c.post(f"/api/locations/{loc}/index")
     Worker(db, settings).run_until_idle()
     job = _clean(c, db, settings, loc, "locked.zip", extensions=["url"])
-    assert job["state"] == "failed" and job["result"]["error"]["code"] == "encrypted_archive"
+    assert job["state"] == "failed" and job["result"]["error"]["code"] == "encrypted_readonly"
     assert _names_zip(box / "mixed.zip") == sorted(FILES)
     _no_staging_left(box)
 

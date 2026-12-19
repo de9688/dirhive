@@ -63,16 +63,31 @@ def child_env() -> dict[str, str]:
     return env
 
 
-def run(argv: list[str], *, pass_fds: tuple[int, ...] = (), timeout: float = 30,
-        max_output: int = 16 * 1024 * 1024, max_errors: int = 16 * 1024,
-        cwd: str | None = None, keep_partial: bool = False) -> Result:
-    """Run ``argv`` and collect what it prints, killing it when a limit is passed.
-    With ``keep_partial``, output beyond ``max_output`` stops the program but is no error:
-    the result holds the first ``max_output`` bytes (for previews of large files)."""
+def _start(argv: list[str], pass_fds: tuple[int, ...], cwd: str | None,
+           stdin_data: bytes | None) -> subprocess.Popen:
     proc = subprocess.Popen(
-        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        argv, stdin=subprocess.DEVNULL if stdin_data is None else subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         pass_fds=pass_fds, start_new_session=True, cwd=cwd or "/", env=child_env(),
     )
+    if stdin_data is not None:
+        # Small enough for the pipe's buffer: written at once, so it never blocks.
+        try:
+            proc.stdin.write(stdin_data[:4096])
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+    return proc
+
+
+def run(argv: list[str], *, pass_fds: tuple[int, ...] = (), timeout: float = 30,
+        max_output: int = 16 * 1024 * 1024, max_errors: int = 16 * 1024,
+        cwd: str | None = None, keep_partial: bool = False, stdin_data: bytes | None = None) -> Result:
+    """Run ``argv`` and collect what it prints, killing it when a limit is passed.
+    With ``keep_partial``, output beyond ``max_output`` stops the program but is no error:
+    the result holds the first ``max_output`` bytes (for previews of large files).
+    ``stdin_data`` (a password, say) is what the program reads; otherwise it reads nothing."""
+    proc = _start(argv, pass_fds, cwd, stdin_data)
     timed_out = threading.Event()
 
     def kill() -> None:
@@ -120,13 +135,10 @@ def run(argv: list[str], *, pass_fds: tuple[int, ...] = (), timeout: float = 30,
 
 def stream(argv: list[str], *, on_output: Callable[[bytes], None], check: Callable[[], None] | None = None,
            pass_fds: tuple[int, ...] = (), timeout: float = 3600, max_errors: int = 64 * 1024,
-           cwd: str | None = None) -> Result:
+           cwd: str | None = None, stdin_data: bytes | None = None) -> Result:
     """Run ``argv``, handing what it prints to ``on_output`` as it comes. ``check`` is
     called about once a second and may raise (a cancelled job) to stop the program."""
-    proc = subprocess.Popen(
-        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        pass_fds=pass_fds, start_new_session=True, cwd=cwd or "/", env=child_env(),
-    )
+    proc = _start(argv, pass_fds, cwd, stdin_data)
     errors = bytearray()
 
     def read_errors() -> None:

@@ -477,3 +477,6 @@ svg[class*='type-'] { color: var(--type); }
 @media (max-width: 560px) { .tt-stats { grid-template-columns: repeat(2, 1fr); } }
 
 .archive-table .check-col { width: 34px; padding-right: 0; }
+.unlock-form { flex-wrap: wrap; }
+.unlock-form .input { width: 200px; height: 32px; }
+.unlock-form .error-text { flex-basis: 100%; }

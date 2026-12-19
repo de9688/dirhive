@@ -35,7 +35,13 @@ def run(sessions: sessionmaker[Session], settings) -> dict:
         "uploads_expired": expire_uploads(sessions, settings.upload_expire_hours),
         "thumbnails_purged": purge_thumbnails(sessions, settings),
         "notifications_purged": _purge_notifications(sessions),
+        "secrets_removed": _sweep_secrets(settings),
     }
+
+
+def _sweep_secrets(settings) -> int:
+    from . import jobsecrets
+    return jobsecrets.sweep(settings)
 
 
 def _purge_notifications(sessions: sessionmaker[Session]) -> int:

@@ -75,7 +75,7 @@ def unregister(kind: str) -> None:
 
 
 def registered_handlers() -> dict[str, Handler]:
-    from . import archive_pack, archives, duplicates, tasks, textmerge, texttools  # noqa: F401  (registers the built-in handlers)
+    from . import archive_edit, archive_pack, archives, duplicates, tasks, textmerge, texttools  # noqa: F401  (registers the built-in handlers)
 
     return dict(_HANDLERS)
 
@@ -141,7 +141,9 @@ def retry(session: Session, job: Job, created_by: int | None) -> Job:
     """Queue a fresh copy of a failed or cancelled job."""
     if job.state not in (FAILED, CANCELLED):
         raise ValueError("only failed or cancelled jobs can be retried")
-    new = enqueue(session, job.kind, dict(job.params or {}), location_id=job.location_id,
+    params = dict(job.params or {})
+    params.pop("secret", None)  # removed when the job ended; it is asked for again
+    new = enqueue(session, job.kind, params, location_id=job.location_id,
                   created_by=created_by, concurrency_key=job.concurrency_key,
                   priority=job.priority, max_attempts=job.max_attempts)
     if job.kind in _RESUMABLE and job.result:
@@ -638,6 +640,9 @@ class Worker:
             with self.sessions() as s:
                 job = s.get(Job, ctx.job_id)
                 state = job.state if job is not None else "unknown"
+            if state in (SUCCEEDED, FAILED, CANCELLED) and ctx.params.get("secret"):
+                from . import jobsecrets
+                jobsecrets.drop(self.settings, ctx.params["secret"])
             if state in (SUCCEEDED, FAILED, CANCELLED):
                 announce_finished(self.sessions, ctx.job_id, ctx.kind, state, ctx.location_id)
         except Exception:

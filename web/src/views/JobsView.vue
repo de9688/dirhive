@@ -9,7 +9,7 @@ import { hasKey, t } from '../i18n'
 import { FINISHED, jobProgress, jobError } from '../jobs'
 import { can, locationById, refreshLocations, session } from '../session'
 import { notifyError } from '../toast'
-import type { CleanResult, CompareResult, ExtractResult, Job, JobEvent, JobState, MergeResult, PackResult, Page, SplitResult, StatsResult, TransferResult } from '../types'
+import type { CleanResult, CompareResult, ExtractResult, Job, JobEvent, JobState, MergeResult, EditResult, PackResult, Page, SplitResult, StatsResult, TransferResult } from '../types'
 
 const STATES: JobState[] = ['queued', 'running', 'succeeded', 'failed', 'cancelled']
 const jobs = ref<Job[]>([])
@@ -98,7 +98,7 @@ function target(job: Job): string {
     const loc = locName(job.location_id)
     return `${loc} / ${job.params.path} → ${job.params.dest || '/'}`
   }
-  if (job.kind === 'archive_clean') return `${locName(job.location_id)} / ${job.params.path}`
+  if (job.kind === 'archive_clean' || job.kind === 'archive_edit') return `${locName(job.location_id)} / ${job.params.path}`
   if (job.kind === 'text_merge') {
     return t('jobs.mergeTarget', { n: job.params.paths?.length ?? 0, to: `${locName(job.location_id)} / ${job.params.dest ? `${job.params.dest}/` : ''}${job.params.name}` })
   }
@@ -151,6 +151,11 @@ function summary(job: Job): string {
     const m = job.result as MergeResult | null
     if (!m || job.state !== 'succeeded') return ''
     return t('jobs.mergeSummary', { files: formatCount(m.files ?? 0), lines: formatCount(m.lines_out ?? 0), duplicates: formatCount(m.duplicates ?? 0) })
+  }
+  if (job.kind === 'archive_edit') {
+    const r = job.result as EditResult | null
+    if (!r || job.state !== 'succeeded') return ''
+    return t('jobs.editSummary', { renamed: formatCount(r.renamed ?? 0), added: formatCount(r.added ?? 0), size: formatSize(r.new_size ?? 0) })
   }
   if (job.kind === 'archive_create') {
     const r = job.result as PackResult | null

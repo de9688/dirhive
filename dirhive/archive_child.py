@@ -6,6 +6,7 @@
     python -I -m dirhive.archive_child read    FORMAT FD ENTRY MAX_BYTES [partial]
     python -I -m dirhive.archive_child extract FORMAT FD DEST_FD MAX_FILE_BYTES [ONLY_FD]
     python -I -m dirhive.archive_child rewrite FORMAT FD OUT_FD DROP_FD COMPRESSION MAX_OUT_BYTES
+    python -I -m dirhive.archive_child edit    FORMAT FD OUT_FD PLAN_FD COMPRESSION MAX_OUT_BYTES [SRC_FD]
 
 The archive is the open file FD. ``list`` prints one JSON object per entry, then
 {"end": true, "truncated": ...}. ``read`` prints one entry's bytes. ``extract`` writes
@@ -15,7 +16,10 @@ ONLY_FD (an open file holding a JSON list of entry paths, as ``list`` prints the
 those entries. ``rewrite`` writes a copy of the archive to the open file OUT_FD without
 the entries listed in DROP_FD (zip: entries keep their compression method, names are
 stored as UTF-8; tar: COMPRESSION is "", gz, bz2 or xz), printing progress the same way.
-Encrypted entries are reported as such and never opened.
+``edit`` does the same with a plan (an open file holding JSON): {"drop": [entry paths],
+"rename": {entry path: new name}, "add": [[path below SRC_FD, name in the archive, "file" |
+"dir"], ...]}. Added files are opened below the folder SRC_FD without following links and
+must be regular files. Encrypted entries are reported as such and never opened.
 """
 
 from __future__ import annotations
@@ -228,7 +232,8 @@ def _progress(out, files: int, total: int, last: float) -> float:
     return last
 
 
-def _rewrite_zip(fd: int, dest, drop: set[str]) -> tuple[int, int, int]:
+def _rewrite_zip(fd: int, dest, drop: set[str], rename: dict[str, str] | None = None,
+                 adds: list | None = None, src_fd: int = -1) -> tuple[int, int, int]:
     source = os.fdopen(fd, "rb", closefd=False)
     out = sys.stdout
     kept = dropped = total = 0
@@ -243,7 +248,7 @@ def _rewrite_zip(fd: int, dest, drop: set[str]) -> tuple[int, int, int]:
                 continue
             if info.flag_bits & 0x1:
                 raise ValueError(f"{name} is encrypted")
-            copy = zipfile.ZipInfo(name, date_time=info.date_time)
+            copy = zipfile.ZipInfo((rename or {}).get(name, name), date_time=info.date_time)
             copy.compress_type = info.compress_type
             copy.create_system = info.create_system
             copy.external_attr = info.external_attr
@@ -259,10 +264,56 @@ def _rewrite_zip(fd: int, dest, drop: set[str]) -> tuple[int, int, int]:
                         total += len(chunk)
                         last = _progress(out, kept, total, last)
             kept += 1
+        for _rel, name, kind, src, st in _added(adds, src_fd):
+            mtime = time.gmtime(st.st_mtime)
+            when = (1980, 1, 1, 0, 0, 0) if mtime.tm_year < 1980 else tuple(mtime[:6])
+            entry = zipfile.ZipInfo(name + ("/" if kind == "dir" else ""), date_time=when)
+            entry.create_system = 3
+            entry.external_attr = (stat.S_IMODE(st.st_mode) | (stat.S_IFDIR if kind == "dir" else stat.S_IFREG)) << 16
+            if kind == "dir":
+                entry.external_attr |= 0x10
+                new.writestr(entry, b"")
+                continue
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            with src, new.open(entry, "w", force_zip64=st.st_size >= 2**31) as dst:
+                while chunk := src.read(_CHUNK):
+                    dst.write(chunk)
+                    total += len(chunk)
+                    last = _progress(out, kept, total, last)
+            kept += 1
     return kept, dropped, total
 
 
-def _rewrite_tar(fd: int, dest, drop: set[str], compression: str) -> tuple[int, int, int]:
+def _open_source(src_fd: int, rel: str, kind: str):
+    """An added file (opened) or folder below ``src_fd``, never through a link; and its stat."""
+    parts = [p for p in rel.split("/") if p]
+    fd = os.open(".", _DIR, dir_fd=src_fd)
+    try:
+        for part in parts[:-1] if kind == "file" else parts:
+            child = os.open(part, _DIR, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        if kind == "dir":
+            return None, os.fstat(fd)
+        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+    st = os.fstat(file_fd)
+    if not stat.S_ISREG(st.st_mode):
+        os.close(file_fd)
+        raise ValueError(f"{rel} is not a regular file")
+    os.set_blocking(file_fd, True)
+    return os.fdopen(file_fd, "rb"), st
+
+
+def _added(adds: list | None, src_fd: int):
+    for rel, name, kind in adds or []:
+        src, st = _open_source(src_fd, rel, kind)
+        yield rel, name, kind, src, st
+
+
+def _rewrite_tar(fd: int, dest, drop: set[str], compression: str, rename: dict[str, str] | None = None,
+                 adds: list | None = None, src_fd: int = -1) -> tuple[int, int, int]:
     source = os.fdopen(fd, "rb", closefd=False)
     out = sys.stdout
     kept = dropped = total = 0
@@ -274,6 +325,8 @@ def _rewrite_tar(fd: int, dest, drop: set[str], compression: str) -> tuple[int, 
             if member.name in drop:
                 dropped += 1
                 continue
+            if rename and member.name in rename:
+                member.name = rename[member.name]
             if member.isreg():
                 new.addfile(member, archive.extractfile(member))
                 total += member.size
@@ -281,15 +334,30 @@ def _rewrite_tar(fd: int, dest, drop: set[str], compression: str) -> tuple[int, 
             else:
                 new.addfile(member)
             kept += 1
+        for _rel, name, kind, src, st in _added(adds, src_fd):
+            info = tarfile.TarInfo(name)
+            info.mtime = int(st.st_mtime)
+            info.mode = stat.S_IMODE(st.st_mode)
+            if kind == "dir":
+                info.type = tarfile.DIRTYPE
+                new.addfile(info)
+            else:
+                info.size = st.st_size
+                with src:
+                    new.addfile(info, src)
+                total += st.st_size
+                last = _progress(out, kept, total, last)
+            kept += 1
     return kept, dropped, total
 
 
-def cmd_rewrite(fmt: str, fd: int, out_fd: int, drop: set[str], compression: str) -> None:
+def cmd_rewrite(fmt: str, fd: int, out_fd: int, drop: set[str], compression: str,
+                rename: dict[str, str] | None = None, adds: list | None = None, src_fd: int = -1) -> None:
     dest = os.fdopen(out_fd, "wb", closefd=False)
     if fmt == "zip":
-        kept, dropped, total = _rewrite_zip(fd, dest, drop)
+        kept, dropped, total = _rewrite_zip(fd, dest, drop, rename, adds, src_fd)
     else:
-        kept, dropped, total = _rewrite_tar(fd, dest, drop, compression)
+        kept, dropped, total = _rewrite_tar(fd, dest, drop, compression, rename, adds, src_fd)
     dest.flush()
     os.fsync(out_fd)
     sys.stdout.write(json.dumps({"end": True, "kept": kept, "dropped": dropped, "bytes": total}) + "\n")
@@ -313,14 +381,20 @@ def main() -> int:
         limits.apply(1024, 6 * 3600, allow_files=True, max_file_bytes=max_file + 1024 * 1024)
         cmd_extract(fmt, fd, int(sys.argv[4]), max_file, only)
         return 0
-    if command == "rewrite":
-        drop = _read_list(int(sys.argv[5]))
+    if command in ("rewrite", "edit"):
+        if command == "edit":
+            with os.fdopen(int(sys.argv[5]), "rb", closefd=False) as f:
+                plan = json.loads(f.read().decode("utf-8"))
+            drop, rename, adds = set(plan.get("drop") or []), plan.get("rename") or {}, plan.get("add") or []
+            src_fd = int(sys.argv[8]) if len(sys.argv) > 8 else -1
+        else:
+            drop, rename, adds, src_fd = _read_list(int(sys.argv[5])), None, None, -1
         compression = sys.argv[6]
         if compression not in ("", "gz", "bz2", "xz") or (fmt == "zip" and compression):
             print(f"unknown compression {compression}", file=sys.stderr)
             return 2
         limits.apply(1024, 6 * 3600, allow_files=True, max_file_bytes=int(sys.argv[7]))
-        cmd_rewrite(fmt, fd, int(sys.argv[4]), drop, compression)
+        cmd_rewrite(fmt, fd, int(sys.argv[4]), drop, compression, rename, adds, src_fd)
         return 0
     print(f"unknown command {command}", file=sys.stderr)
     return 2
