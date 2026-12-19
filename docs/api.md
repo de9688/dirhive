@@ -507,6 +507,14 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
 - `replace`: up to 20 replacements, done one after the other; plain text unless `regex`
   (Python syntax; `\1` in `to` refers to a group). `replaced` counts the changed lines.
 - `filter`: `keep` only the lines containing one of `words`, or `drop` them (`filtered`).
+- `check`: `{"format", "separator", "fields", "keep", "pattern"}`: the chosen columns of the
+  line as read (before `column`; without `separator` the whole line), spaces around them
+  ignored, must have `format`: `email`, `phone` (7 to 15 digits, with `+ ( ) -` and
+  spaces), `mobile_cn`, `integer`, `number`, `url` (http or https), `ipv4`, `date`
+  (year-month-day, a real date), `hex`, `letters_digits` or `regex` (`pattern` must match
+  the whole value). A line without the columns fails. `keep` is `valid` (the default:
+  the lines that fail are dropped) or `invalid` (only they are kept). The result counts
+  the dropped lines in `invalid`.
 - `dedupe_key`: `{"separator", "fields"}` (as for `column`): lines are repeats when those
   columns are the same (trimmed; `ignore_case` applies), and the line is kept whole, such
   as one line per e-mail of `email:password` lines. A line without the separator is its
@@ -605,6 +613,15 @@ in `column`, `{"separator", "fields"}`) or `domain` (an e-mail address's domain 
 address's host); then `top` holds the most common values, `no_value` the lines without
 one. `save` (a file name) also writes every value and its count, `value<TAB>count`, most
 common first, next to the first chosen file (`saved` in the result).
+
+### Saved settings
+
+`GET /api/text-presets` (`?tool=merge` for one tool) lists the user's own saved settings of
+the text tools: `{"items": [{"id", "tool", "name", "values", "updated_at"}]}`.
+`PUT /api/text-presets` with `{"tool", "name", "values"}` saves them (`201`), or replaces
+the ones of that tool with that name (`200`); `values` is whatever the web page keeps (at
+most 20 000 bytes as JSON, at most 100 saved settings a user).
+`DELETE /api/text-presets/{id}` removes them. Nobody sees another user's settings.
 
 ## Jobs
 

@@ -484,6 +484,22 @@ class Favorite(Base):
     )
 
 
+class TextPreset(Base):
+    """Settings of a text tool a user saved under a name, to use them again (the web page's
+    own form values; the server only keeps them)."""
+
+    __tablename__ = "text_presets"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    tool: Mapped[str] = mapped_column(String(16))
+    name: Mapped[str] = mapped_column(String(100))
+    values: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+    __table_args__ = (UniqueConstraint("user_id", "tool", "name"),)
+
+
 class RecentItem(Base):
     """A file a user opened in the web interface (shown, edited or downloaded). Only the
     newest ones are kept; nobody else sees them. The path follows renames and moves."""

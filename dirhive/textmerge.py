@@ -9,6 +9,7 @@ params: {"location_id", "paths": [...], "dest": folder, "name": file name,
          "filter": {"mode": "keep" | "drop", "words": [...], "regex", "ignore_case"} | None,
          "min_length": int | None, "max_length": int | None, "drop_empty": bool,
          "case": "none" | "upper" | "lower",
+         "check": {"format", "pattern", "separator", "fields", "keep": "valid" | "invalid"} | None,
          "dedupe": bool, "dedupe_key": {"separator", "fields"} | None, "keep": "first" | "last",
          "each": bool, "each_mode": "new" | "replace", "name_suffix": str,
          "ignore_case": bool, "sort": "none" | "asc" | "desc" | "shuffle",
@@ -17,7 +18,9 @@ params: {"location_id", "paths": [...], "dest": folder, "name": file name,
 Files are read in the order given (a folder's files sorted by path), each decoded on its
 own (UTF-8, UTF-16 with a byte order mark, otherwise GB18030), and written as UTF-8 into a
 new file: nothing is ever replaced, a taken name gets a number. Each line goes through the
-steps in the order listed above: trimmed, cut down to some of its columns, find and
+steps in the order listed above: trimmed, checked (``check``: the chosen columns of the
+line as read, or the whole line, must have a format such as an e-mail address; the lines
+that fail are dropped, or with "keep": "invalid" only they are kept), cut down to some of its columns, find and
 replace, made upper or lower case, kept or dropped by words, by length, empty lines
 dropped, repeats removed (the first copy is kept, or the last; with ``dedupe_key`` a line is a repeat when those columns
 are, and is kept whole); at the end, if asked, everything is
@@ -113,6 +116,7 @@ class Stats:
     filtered: int = 0  # lines dropped by the words
     by_length: int = 0  # lines too short or too long
     replaced: int = 0  # lines a replacement changed
+    invalid: int = 0  # lines dropped by the format check
     skipped: list[list[str]] = field(default_factory=list)
     skipped_count: int = 0
     encodings: dict[str, int] = field(default_factory=dict)
@@ -252,6 +256,63 @@ def _decode(data: bytes) -> str:
 
 # -- the steps a line goes through -----------------------------------------------------------
 
+# Formats a column (or the line) can be checked against: the whole value must match.
+FORMATS = {
+    "email": re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+                        r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,63}"),
+    "phone": re.compile(r"\+?[0-9(][0-9 ()-]{5,22}[0-9]"),  # 7 to 15 digits, checked below
+    "mobile_cn": re.compile(r"(?:\+?86[ -]?)?1[3-9][0-9]{9}"),
+    "integer": re.compile(r"[-+]?[0-9]+"),
+    "number": re.compile(r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?"),
+    "url": re.compile(r"https?://[^\s/?#]+\.[^\s/?#]+(?:[/?#]\S*)?", re.I),
+    "ipv4": re.compile(r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}"
+                       r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"),
+    "date": re.compile(r"([0-9]{4})[-/.]([0-9]{1,2})[-/.]([0-9]{1,2})"),
+    "hex": re.compile(r"(?:0x)?[0-9A-Fa-f]+"),
+    "letters_digits": re.compile(r"[A-Za-z0-9]+"),
+}
+
+
+def _value_ok(value: str, fmt: str, rx: re.Pattern) -> bool:
+    m = rx.fullmatch(value)
+    if m is None:
+        return False
+    if fmt == "phone":
+        return 7 <= sum(c.isdigit() for c in value) <= 15
+    if fmt == "date":
+        import datetime
+
+        try:
+            datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return False
+    return True
+
+
+def format_check(spec):
+    """A function telling whether a line passes ``spec`` ({"format", "pattern", "separator",
+    "fields", "keep"}): every chosen column (or the whole line) must have the format. A line
+    without the columns fails."""
+    if not spec:
+        return None
+    fmt = spec.get("format")
+    rx = re.compile(spec.get("pattern") or "") if fmt == "regex" else FORMATS[fmt]
+    separator = spec.get("separator") or None
+    ranges = parse_fields(spec.get("fields") or "1") if separator else None
+
+    def ok(line: str) -> bool:
+        if ranges is None:
+            values = [line.strip()]
+        else:
+            parts = line.split(separator)
+            if any(len(parts) < (last or first) for first, last in ranges):
+                return False  # a column asked for is missing
+            values = [part.strip() for first, last in ranges for part in parts[first - 1:last]]
+        return all(_value_ok(v, fmt, rx) for v in values)
+
+    want_valid = (spec.get("keep") or "valid") == "valid"
+    return lambda line: ok(line) == want_valid
+
 
 def parse_fields(text: str) -> list[tuple[int, int | None]]:
     """``"2"``, ``"1,3"``, ``"2-4"``, ``"3-"`` as 1-based (first, last) ranges; last None = to the end."""
@@ -330,6 +391,22 @@ def check_steps(params: dict) -> None:
         if not key.get("separator"):
             raise ValueError("a key column needs a separator")
         parse_fields(key.get("fields") or "")
+    check = params.get("check")
+    if check:
+        if check.get("format") not in (*FORMATS, "regex"):
+            raise ValueError("unknown format")
+        if (check.get("keep") or "valid") not in ("valid", "invalid"):
+            raise ValueError("keep the valid lines or the others")
+        if check.get("format") == "regex":
+            pattern = check.get("pattern") or ""
+            if not pattern or len(pattern) > MAX_PATTERN:
+                raise ValueError("give a regular expression")
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ValueError(f"not a regular expression: {exc}") from exc
+        if check.get("separator"):
+            parse_fields(check.get("fields") or "1")
     if (params.get("keep") or "first") not in ("first", "last"):
         raise ValueError("keep is first or last")
     if params.get("each_mode", "new") not in ("new", "replace"):
@@ -359,10 +436,14 @@ def line_steps(params: dict, stats: Stats):
     keep_drop = compile_filter(params.get("filter"))
     low, high = params.get("min_length"), params.get("max_length")
     case = {"upper": str.upper, "lower": str.lower}.get(params.get("case") or "none")
+    passes = format_check(params.get("check"))
 
     def step(line: str) -> str | None:
         if trim:
             line = line.strip()
+        if passes is not None and not passes(line):
+            stats.invalid += 1
+            return None
         if column:
             parts = line.split(separator)
             if len(parts) < widest and all(len(parts) < first for first, _ in ranges):
@@ -705,7 +786,8 @@ def _tidy(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]]
 
 def _counts(stats: Stats) -> dict:
     return {"duplicates": stats.duplicates, "empty": stats.empty, "no_column": stats.no_column,
-            "filtered": stats.filtered, "by_length": stats.by_length, "replaced": stats.replaced}
+            "filtered": stats.filtered, "by_length": stats.by_length, "replaced": stats.replaced,
+            "invalid": stats.invalid}
 
 
 @register(TEXT_MERGE)
@@ -880,7 +962,7 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
             shutil.rmtree(workdir, ignore_errors=True)
         created(ctx, location, info)
         done_files += 1
-        for name in ("lines_in", "lines_out", "duplicates", "empty", "no_column", "filtered", "by_length",
+        for name in ("lines_in", "lines_out", "duplicates", "empty", "no_column", "filtered", "by_length", "invalid",
                      "replaced"):
             setattr(totals, name, getattr(totals, name) + getattr(stats, name))
         for enc, n in stats.encodings.items():

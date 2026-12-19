@@ -125,6 +125,7 @@ function announceMerge(job: Job): void {
   }
   const counts = { path: r?.path ?? '', n: formatCount(r?.files ?? 0), lines: formatCount(r?.lines_out ?? 0), duplicates: formatCount(r?.duplicates ?? 0) }
   notify(t(r?.each ? 'merge.doneEach' : 'merge.done', counts), 'success', 8000)
+  if (r?.invalid) notify(t(job.params.check?.keep === 'invalid' ? 'merge.invalidKept' : 'merge.invalid', { n: formatCount(r.invalid) }), 'info', 8000)
   if (r?.skipped_count) notify(t('merge.skipped', { n: r.skipped_count }), 'info', 8000)
 }
 
