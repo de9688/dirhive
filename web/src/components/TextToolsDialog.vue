@@ -3,12 +3,13 @@
      split one file, compare two sets of lines, join two files by a column, add new lines to
      a master file, count lines or the values of a column. -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { api } from '../api'
 import { words } from '../archiveRules'
 import { formatCount, formatSize } from '../format'
 import { errorText, t } from '../i18n'
 import { FINISHED, followJob, jobError, jobProgress } from '../jobs'
+import { notify } from '../toast'
 import type { Entry, Job, StatsResult } from '../types'
 import ColumnPicker, { type Columns } from './ColumnPicker.vue'
 import Modal from './Modal.vue'
@@ -83,7 +84,13 @@ const merge = reactive({
   minLength: '' as string | number,
   maxLength: '' as string | number,
   replace: [] as { find: string; to: string; regex: boolean }[],
+  checkFormat: 'off' as string,
+  checkPattern: '',
+  checkWhole: false,
+  checkCols: { separator: saved.separator ?? ':', fields: '1' },
+  checkKeep: 'valid' as 'valid' | 'invalid',
 })
+const FORMATS = ['email', 'phone', 'mobile_cn', 'integer', 'number', 'url', 'ipv4', 'date', 'hex', 'letters_digits', 'regex'] as const
 const SEPARATORS = [':', '----', '\t', ',', ';', '|', ' ']
 const separatorLabel = (s: string) => (s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
 const separator = computed(() => (merge.separator === 'custom' ? merge.customSeparator : merge.separator))
@@ -104,6 +111,13 @@ function mergeBody(): Record<string, unknown> {
   if (merge.dedupe && merge.byKey) body.dedupe_key = { separator: merge.keySeparator, fields: merge.keyFields.trim() || '1' }
   body.keep = merge.keep
   if (merge.output !== 'one') Object.assign(body, { each: true, each_mode: merge.output, name_suffix: t('merge.eachSuffix') })
+  if (merge.checkFormat !== 'off') {
+    body.check = {
+      format: merge.checkFormat, keep: merge.checkKeep,
+      ...(merge.checkFormat === 'regex' ? { pattern: merge.checkPattern } : {}),
+      ...(merge.checkWhole ? {} : { separator: merge.checkCols.separator, fields: merge.checkCols.fields.trim() || '1' }),
+    }
+  }
   const filterWords = merge.filterText.split('\n').map((w) => w.trim()).filter(Boolean)
   if (merge.filterMode !== 'off' && filterWords.length) {
     body.filter = { mode: merge.filterMode, words: filterWords, regex: merge.filterRegex, ignore_case: merge.filterIgnoreCase }
@@ -121,7 +135,7 @@ function remember(): void {
 }
 
 const steps = computed(() => [
-  merge.sort !== 'none', merge.column, merge.replace.some((r) => r.find), merge.filterMode !== 'off',
+  merge.sort !== 'none', merge.column, merge.replace.some((r) => r.find), merge.filterMode !== 'off', merge.checkFormat !== 'off',
   merge.minLength !== '' || merge.maxLength !== '', merge.case !== 'none', !!(merge.prefix || merge.suffix),
 ].filter(Boolean).length)
 
@@ -194,6 +208,7 @@ const statsResult = computed(() => (statsJob.value?.state === 'succeeded' ? stat
 
 const canStart = computed(() => {
   if (busy.value) return false
+  if (tool.value === 'merge' && merge.checkFormat === 'regex' && !merge.checkPattern) return false
   if (tool.value === 'merge') return (merge.output !== 'one' || !badName(merge.name)) && (!merge.column || !!separator.value)
   if (tool.value === 'split') {
     if (badName(split.name)) return false
@@ -267,6 +282,77 @@ async function submit() {
   }
 }
 
+// -- saved settings ----------------------------------------------------------------------
+
+interface Preset { id: number; tool: TextTool; name: string; values: { parts?: Record<string, unknown>[] } }
+const presets = ref<Preset[]>([])
+const presetId = ref(0)
+const naming = ref(false)
+const presetName = ref('')
+const toolPresets = computed(() => presets.value.filter((p) => p.tool === tool.value))
+// What a tab's settings are; the file names and the chosen master are not kept.
+const NOT_KEPT = new Set(['name', 'saveName', 'target'])
+function formsOf(k: TextTool): Record<string, unknown>[] {
+  if (k === 'merge') return [merge]
+  if (k === 'split') return [split]
+  if (k === 'compare') return [compare, compareKey]
+  if (k === 'join') return [joining]
+  if (k === 'append') return [appending]
+  return [stats]
+}
+const copy = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T
+
+onMounted(async () => {
+  try {
+    presets.value = (await api.get<{ items: Preset[] }>('/text-presets')).items
+  } catch {
+    presets.value = []  // the tools work without them
+  }
+})
+
+function applyPreset() {
+  const preset = presets.value.find((p) => p.id === presetId.value)
+  if (!preset) return
+  formsOf(preset.tool).forEach((form, i) => {
+    for (const [key, value] of Object.entries(preset.values.parts?.[i] ?? {})) {
+      if (key in form && !NOT_KEPT.has(key) && typeof value === typeof form[key]) form[key] = copy(value)
+    }
+  })
+}
+
+function startNaming() {
+  presetName.value = toolPresets.value.find((p) => p.id === presetId.value)?.name ?? ''
+  naming.value = true
+}
+
+async function savePreset() {
+  const name = presetName.value.trim()
+  if (!name) return
+  error.value = ''
+  try {
+    const parts = formsOf(tool.value).map((form) => Object.fromEntries(Object.entries(copy(form)).filter(([k]) => !NOT_KEPT.has(k))))
+    const row = await api.put<Preset>('/text-presets', { tool: tool.value, name, values: { parts } })
+    presets.value = [...presets.value.filter((p) => p.id !== row.id), row].sort((a, b) => a.name.localeCompare(b.name))
+    presetId.value = row.id
+    naming.value = false
+    notify(t('presets.saved', { name }), 'success')
+  } catch (e) {
+    error.value = errorText(e)
+  }
+}
+
+async function deletePreset() {
+  const preset = presets.value.find((p) => p.id === presetId.value)
+  if (!preset || !window.confirm(t('presets.confirmDelete', { name: preset.name }))) return
+  try {
+    await api.del(`/text-presets/${preset.id}`)
+    presets.value = presets.value.filter((p) => p.id !== preset.id)
+    presetId.value = 0
+  } catch (e) {
+    error.value = errorText(e)
+  }
+}
+
 const title = computed(() => (single.value ? t('textTools.titleOne', { name: single.value.name }) : t('textTools.title', { n: formatCount(props.entries.length) })))
 </script>
 
@@ -274,12 +360,26 @@ const title = computed(() => (single.value ? t('textTools.titleOne', { name: sin
   <Modal :title="title" wide @close="emit('close')">
     <div class="stack">
       <div class="segmented" role="tablist">
-        <button v-for="k in tools" :key="k" type="button" class="btn btn-sm" :class="{ active: tool === k }" role="tab" :aria-selected="tool === k" @click="tool = k; error = ''">
+        <button v-for="k in tools" :key="k" type="button" class="btn btn-sm" :class="{ active: tool === k }" role="tab" :aria-selected="tool === k" @click="tool = k; error = ''; presetId = 0; naming = false">
           {{ t(`textTools.tab.${k}`) }}
         </button>
       </div>
 
       <form id="text-tools-form" class="stack" @submit.prevent="submit">
+        <div class="tt-row">
+          <label class="label" for="tt-preset">{{ t('presets.label') }}</label>
+          <select id="tt-preset" v-model="presetId" class="select" style="width: auto; min-width: 160px" @change="applyPreset">
+            <option :value="0">{{ toolPresets.length ? t('presets.choose') : t('presets.none') }}</option>
+            <option v-for="p in toolPresets" :key="p.id" :value="p.id">{{ p.name }}</option>
+          </select>
+          <template v-if="naming">
+            <input v-model="presetName" class="input" style="width: 180px" maxlength="100" :placeholder="t('presets.namePlaceholder')" :aria-label="t('presets.name')" @keydown.enter.prevent="savePreset" />
+            <button type="button" class="btn btn-sm" :disabled="!presetName.trim()" @click="savePreset">{{ t('common.save') }}</button>
+            <button type="button" class="btn btn-sm btn-ghost" @click="naming = false">{{ t('common.cancel') }}</button>
+          </template>
+          <button v-else type="button" class="btn btn-sm btn-ghost" @click="startNaming">{{ t('presets.save') }}</button>
+          <button v-if="presetId && !naming" type="button" class="btn btn-sm btn-ghost" @click="deletePreset">{{ t('presets.delete') }}</button>
+        </div>
         <!-- files taken from folders, for every tool -->
         <template v-if="folders && tool !== 'split'">
           <div class="field">
@@ -381,6 +481,28 @@ const title = computed(() => (single.value ? t('textTools.titleOne', { name: sin
                     <label class="option-row"><input v-model="merge.filterIgnoreCase" type="checkbox" />{{ t('textTools.ignoreCase') }}</label>
                     <label class="option-row"><input v-model="merge.filterRegex" type="checkbox" />{{ t('textTools.regex') }}</label>
                   </div>
+                </template>
+              </div>
+
+              <div class="stack" style="gap: 6px">
+                <div class="tt-row">
+                  <label class="label" for="tt-check">{{ t('check.label') }}</label>
+                  <select id="tt-check" v-model="merge.checkFormat" class="select" style="width: auto">
+                    <option value="off">{{ t('check.off') }}</option>
+                    <option v-for="f in FORMATS" :key="f" :value="f">{{ t(`check.format.${f}`) }}</option>
+                  </select>
+                  <select v-if="merge.checkFormat !== 'off'" v-model="merge.checkKeep" class="select" style="width: auto" :aria-label="t('check.keep')">
+                    <option value="valid">{{ t('check.keepValid') }}</option>
+                    <option value="invalid">{{ t('check.keepInvalid') }}</option>
+                  </select>
+                </div>
+                <template v-if="merge.checkFormat !== 'off'">
+                  <input v-if="merge.checkFormat === 'regex'" v-model="merge.checkPattern" class="input" :placeholder="t('check.pattern')" spellcheck="false" />
+                  <div class="tt-row">
+                    <label class="option-row"><input v-model="merge.checkWhole" type="checkbox" />{{ t('check.whole') }}</label>
+                    <ColumnPicker v-if="!merge.checkWhole" v-model="merge.checkCols" />
+                  </div>
+                  <span class="hint-text">{{ t('check.hint') }}</span>
                 </template>
               </div>
 

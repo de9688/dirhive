@@ -223,6 +223,7 @@ export interface Job {
     a?: string[]
     b?: string[]
     each?: boolean  // text_merge: every file on its own
+    check?: { format: string; keep?: 'valid' | 'invalid' }
     each_mode?: 'new' | 'replace'
   }
   result: Record<string, unknown> | null
@@ -362,6 +363,7 @@ export interface MergeResult {
   filtered?: number
   by_length?: number
   replaced?: number
+  invalid?: number
   skipped?: [string, string][]
   skipped_count?: number
   each?: boolean

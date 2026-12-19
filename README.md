@@ -58,7 +58,9 @@ web interface and a REST API, for several users with access per folder.
   join two files by a column (add B's columns to A's lines); add only the new lines to a
   master file; count lines, repeats and the most repeated lines, or the values of a
   column or the e-mail domains, and save the counts. Text files found by a search can be
-  chosen and handled the same way. GB18030 and UTF-16 files are read correctly, and memory
+  chosen and handled the same way. Keep or find the lines whose columns are not a valid
+  e-mail, phone number, number, web address, IP address, date or match a pattern; save
+  the settings of a tool under a name to use them again. GB18030 and UTF-16 files are read correctly, and memory
   stays bounded for files of any size.
 - **Duplicate files**: a background search per location finds files with the same
   contents. Only files that share a size are read, first their start and end, and in full

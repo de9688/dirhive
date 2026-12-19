@@ -8,6 +8,11 @@ upgrades the database).
 
 ### Archives and text files
 
+- Format checks in the merge (`check`): keep the lines whose columns are a valid e-mail
+  address, phone number, number, web address, IPv4 address, date or match a regular
+  expression, or only the ones that are not.
+- Saved settings of the text tools, per user (`/api/text-presets`), shown as "Saved
+  settings" in each tab of the dialog.
 - Join two text files by a column (`POST /api/locations/{id}/text/join`): every line of A
   with B's other columns (or B's whole line) added.
 - Add only the new lines to a master file, by whole lines or by some columns

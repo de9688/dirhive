@@ -67,6 +67,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     for module in (auth, users, locations, search, files, editor, preview, archives, duplicates, text, shares,
                    jobs, notifications, bookmarks, audit):
         app.include_router(module.router)
+    app.include_router(text.presets_router)
 
     @app.get("/api/health", tags=["meta"])
     def health():

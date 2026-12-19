@@ -7,11 +7,16 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Request
+import json
+
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ...jobs import enqueue
+from ...models import TextPreset
+from ...types import utcnow
 from ...paths import normalize, split
 from ...textmerge import TEXT_MERGE, check_steps
 from ...texttools import MAX_PARTS, MAX_TOP, TEXT_APPEND, TEXT_COMPARE, TEXT_JOIN, TEXT_SPLIT, TEXT_STATS, check_key
@@ -21,6 +26,7 @@ from ..out import job_out
 from .files import _name
 
 router = APIRouter(prefix="/api/locations", tags=["files"])
+presets_router = APIRouter(prefix="/api", tags=["text"])
 
 Text = Field(default="", max_length=1000)
 
@@ -44,6 +50,15 @@ class FilterIn(BaseModel):
     ignore_case: bool = True
 
 
+class CheckIn(BaseModel):
+    format: Literal["email", "phone", "mobile_cn", "integer", "number", "url", "ipv4", "date", "hex",
+                    "letters_digits", "regex"]
+    pattern: str | None = Field(default=None, max_length=1000)  # format "regex"
+    separator: str | None = Field(default=None, min_length=1, max_length=20)  # none: the whole line
+    fields: str = Field(default="1", min_length=1, max_length=200)
+    keep: Literal["valid", "invalid"] = "valid"
+
+
 class Sources(BaseModel):
     recursive: bool = True  # folders: also their subfolders
     extensions: list[str] = Field(default_factory=lambda: ["txt"], max_length=50)  # files taken from folders
@@ -60,6 +75,7 @@ class MergeIn(Sources):
     min_length: int | None = Field(default=None, ge=0, le=1_000_000)
     max_length: int | None = Field(default=None, ge=0, le=1_000_000)
     drop_empty: bool = False  # remove empty lines (also lines of only spaces)
+    check: CheckIn | None = None  # keep the lines whose columns have a format (or the others)
     dedupe: bool = True  # remove repeated lines, keeping the first
     dedupe_key: ColumnIn | None = None  # repeats by these columns only; the line is kept whole
     keep: Literal["first", "last"] = "first"  # which copy of a repeat stays
@@ -256,3 +272,64 @@ def start_stats(location_id: int, body: StatsIn, request: Request,
               "save": _name(body.save) if body.save else None}
     return _start(request, s, p, location, TEXT_STATS, params, "file.text_stats", paths[0],
                   {"count": len(paths)})
+
+
+# -- saved settings ----------------------------------------------------------------------
+
+MAX_PRESETS = 100
+MAX_PRESET_BYTES = 20_000
+PresetTool = Literal["merge", "split", "compare", "join", "append", "stats"]
+
+
+class PresetIn(BaseModel):
+    tool: PresetTool
+    name: str = Field(min_length=1, max_length=100)
+    values: dict = Field(default_factory=dict)
+
+
+def _preset_out(row: TextPreset) -> dict:
+    return {"id": row.id, "tool": row.tool, "name": row.name, "values": row.values, "updated_at": row.updated_at}
+
+
+@presets_router.get("/text-presets")
+def list_presets(tool: PresetTool | None = None, p: Principal = Depends(principal),
+                 s: Session = Depends(db_session)):
+    """The user's own saved settings of the text tools, by name."""
+    query = select(TextPreset).where(TextPreset.user_id == p.user.id)
+    if tool:
+        query = query.where(TextPreset.tool == tool)
+    return {"items": [_preset_out(row) for row in s.scalars(query.order_by(TextPreset.name))]}
+
+
+@presets_router.put("/text-presets")
+def save_preset(body: PresetIn, response: Response, p: Principal = Depends(principal),
+                s: Session = Depends(db_session)):
+    """Saves settings under a name; a name already used for the tool is replaced."""
+    name = body.name.strip()
+    if not name:
+        raise ApiError(400, "invalid_name", "give the settings a name")
+    if len(json.dumps(body.values)) > MAX_PRESET_BYTES:
+        raise ApiError(413, "too_large", "these settings are too large to save")
+    row = s.scalar(select(TextPreset).where(TextPreset.user_id == p.user.id, TextPreset.tool == body.tool,
+                                            TextPreset.name == name))
+    if row is None:
+        count = s.scalar(select(func.count(TextPreset.id)).where(TextPreset.user_id == p.user.id)) or 0
+        if count >= MAX_PRESETS:
+            raise ApiError(409, "too_many", f"you can save at most {MAX_PRESETS} settings")
+        row = TextPreset(user_id=p.user.id, tool=body.tool, name=name)
+        s.add(row)
+        response.status_code = 201
+    row.values = body.values
+    row.updated_at = utcnow()
+    s.commit()
+    return _preset_out(row)
+
+
+@presets_router.delete("/text-presets/{preset_id}", status_code=204)
+def delete_preset(preset_id: int, p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    row = s.get(TextPreset, preset_id)
+    if row is None or row.user_id != p.user.id:
+        raise ApiError(404, "not_found", "these saved settings do not exist")
+    s.delete(row)
+    s.commit()
+    return Response(status_code=204)
