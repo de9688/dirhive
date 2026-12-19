@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Extra files for the source package (the wheel takes only the dirhive package).
+include CHANGELOG.md CONTRIBUTING.md SECURITY.md
+graft docs
+graft examples
+global-exclude __pycache__ *.py[cod] *.egg-info

@@ -48,6 +48,11 @@ So that you can judge what counts as a vulnerability:
   you revoke them. Sign-in attempts are limited per user name and address, per address
   and per user name, so that no single address can lock anyone out; every change is
   written to the audit log.
+- **Two ways in without a session.** A share link gives the item shared and nothing else
+  (for a link that collects files, not even a listing), and only while it is valid and
+  its owner still has access; wrong share passwords are limited per link and address,
+  and per link. WebDAV at `/dav/` takes only WebDAV passwords, which the REST API
+  refuses, and gives each one the access of its user (or less, for a read-only one).
 - **Plugin routes need a signed-in user** unless the plugin marks them public.
 
 Out of scope: problems that need administrator access, a malicious plugin, or control of
