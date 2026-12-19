@@ -507,11 +507,18 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
 - `replace`: up to 20 replacements, done one after the other; plain text unless `regex`
   (Python syntax; `\1` in `to` refers to a group). `replaced` counts the changed lines.
 - `filter`: `keep` only the lines containing one of `words`, or `drop` them (`filtered`).
+- `structure`: `{"separator", "columns", "mode", "types"}`: a line has the structure when
+  it splits into exactly `columns` columns of `separator` (and, with `types`, a list of a
+  format or `null`/`"text"` per column, each column has its format). `mode` `keep` (the
+  default) keeps only those lines, `drop` removes them. Applied first, on the line as
+  read; `column` then picks the columns written (`"fields": "3,1"` reorders them). The
+  result counts the removed lines in `structure`.
 - `check`: `{"format", "separator", "fields", "keep", "pattern"}`: the chosen columns of the
   line as read (before `column`; without `separator` the whole line), spaces around them
   ignored, must have `format`: `email`, `phone` (7 to 15 digits, with `+ ( ) -` and
   spaces), `mobile_cn`, `integer`, `number`, `url` (http or https), `ipv4`, `date`
-  (year-month-day, a real date), `hex`, `letters_digits` or `regex` (`pattern` must match
+  (year-month-day, a real date), `hex`, `letters_digits`, `address` (an address with any
+  scheme, or a bare domain or IP with an optional port and path) or `regex` (`pattern` must match
   the whole value). A line without the columns fails. `keep` is `valid` (the default:
   the lines that fail are dropped) or `invalid` (only they are kept). The result counts
   the dropped lines in `invalid`.
@@ -613,6 +620,18 @@ in `column`, `{"separator", "fields"}`) or `domain` (an e-mail address's domain 
 address's host); then `top` holds the most common values, `no_value` the lines without
 one. `save` (a file name) also writes every value and its count, `value<TAB>count`, most
 common first, next to the first chosen file (`saved` in the result).
+
+### Finding the structure of lines
+
+`POST /api/locations/{id}/text/detect` with `{"paths", "extensions", "recursive",
+"separator"}` answers right away (it needs only read access): it reads the first 5000
+non-empty lines (at most 8 MB) of the first 20 text files chosen, tries `----`, `|`, Tab,
+`;`, `,`, `:` and space (or only `separator`), and gives the one most lines split the same
+way with (of those about as common, the one with most columns): `separator`, `columns`,
+`matching`, `lines`, `share`, `found` (at least 60% of the lines; when every column is
+plain text and the separator was not given, 90%, and never with spaces: `unsure` then), `samples` (up to 5 lines
+split up), `types` (each column's likely format, or `text`) and `candidates`. The web page
+starts a structure merge only once `found` is true.
 
 ### Saved settings
 

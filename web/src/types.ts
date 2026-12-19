@@ -364,6 +364,7 @@ export interface MergeResult {
   by_length?: number
   replaced?: number
   invalid?: number
+  structure?: number
   skipped?: [string, string][]
   skipped_count?: number
   each?: boolean

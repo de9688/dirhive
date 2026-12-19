@@ -131,7 +131,7 @@ async function chooseEverything() {
   }
 }
 
-async function startText(tool: Exclude<TextTool, 'stats'>, body: Record<string, unknown>) {
+async function startText(tool: Exclude<TextTool, 'stats' | 'structure'>, body: Record<string, unknown>) {
   const job = await api.post<Job>(`/locations/${locationId.value}/text/${tool}`, body)
   trackTransfer(job)
   chosen.value = new Set()

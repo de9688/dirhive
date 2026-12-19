@@ -8,6 +8,11 @@ upgrades the database).
 
 ### Archives and text files
 
+- Extract or remove the lines of one structure, such as `address|account|password`
+  (`structure` in the merge), optionally writing only some of the columns. The separator
+  and number of columns are found from the first lines (`POST .../text/detect`), shown
+  with examples and the likely type of each column; the tool starts once one is found.
+- A format for addresses with any scheme or none (`address`).
 - Format checks in the merge (`check`): keep the lines whose columns are a valid e-mail
   address, phone number, number, web address, IPv4 address, date or match a regular
   expression, or only the ones that are not.
