@@ -18,11 +18,12 @@ import ShareDialog from '../components/ShareDialog.vue'
 import TextEditor from '../components/TextEditor.vue'
 import TextToolsDialog, { type TextTool } from '../components/TextToolsDialog.vue'
 import ToolsMenu, { type ToolItem } from '../components/ToolsMenu.vue'
+import { ARCHIVE_TOOLS, isToolKey, TEXT_TOOLS, TOOL_NEEDS, toolLabelKey } from '../tools'
 import PackDialog, { type PackOptions } from '../components/PackDialog.vue'
 import AddToArchiveDialog, { type AddOptions } from '../components/AddToArchiveDialog.vue'
 import ConvertArchiveDialog from '../components/ConvertArchiveDialog.vue'
 import { formatCount, formatDate, formatSize, joinPath } from '../format'
-import { errorText, hasKey, t } from '../i18n'
+import { errorText, hasKey, t, type Key } from '../i18n'
 import { cancelJob, FINISHED, followJob, jobProgress, onTransferEnd, trackTransfer, transfers } from '../jobs'
 import { can, locationById, refreshLocations, session } from '../session'
 import { notify, notifyError } from '../toast'
@@ -512,7 +513,6 @@ const archivesHere = computed(() => items.value.filter((e) => e.kind === 'file' 
 
 // -- the tools menus -------------------------------------------------------------------------
 
-const TEXT_TABS: Exclude<TextTool, never>[] = ['merge', 'structure', 'split', 'compare', 'join', 'append', 'stats']
 const textStart = ref<TextTool>('merge')
 const plainChoice = computed(() => selectedEntries.value.every((e) => e.kind === 'file' || e.kind === 'dir'))
 
@@ -538,12 +538,11 @@ function archiveBlocked(key: string): string {
   return single.value?.archive ? '' : t('tools.needArchive')
 }
 
-const ARCHIVE_TOOLS = ['extract', 'open', 'clean', 'convert', 'pack', 'addTo'] as const
 const archiveItems = computed<ToolItem[]>(() => ARCHIVE_TOOLS.map((key) => ({
   key: `archive:${key}`, group: t('tools.archives'), label: t(`tools.archive.${key}`), desc: t(`tools.archive.${key}Desc`),
   disabled: archiveBlocked(key) || undefined,
 })))
-const textItems = computed<ToolItem[]>(() => TEXT_TABS.map((tab) => ({
+const textItems = computed<ToolItem[]>(() => TEXT_TOOLS.map((tab) => ({
   key: `text:${tab}`, group: t('tools.text'), label: t(`textTools.tab.${tab}`), desc: t(`textTools.about.${tab}`),
   disabled: textBlocked(tab) || undefined,
 })))
@@ -571,6 +570,40 @@ function runTool(key: string) {
   else if (name === 'convert' && entry) converting.value = entry
   else if (name === 'pack') packing.value = selectedEntries.value
   else if (name === 'addTo') adding.value = selectedEntries.value
+}
+
+// -- a tool picked on the toolbox page (?tool=<key>) ------------------------------------------
+
+const pickedTool = computed(() => (isToolKey(route.query.tool) ? route.query.tool : ''))
+/** Why the picked tool cannot run on what is ticked ('' when it can). */
+const pickedBlocked = computed(() => {
+  const key = pickedTool.value
+  if (!key) return ''
+  const [kind, name] = key.split(':')
+  return kind === 'text' ? textBlocked(name as TextTool) : archiveBlocked(name)
+})
+const pickedText = computed(() => {
+  const key = pickedTool.value
+  if (!key) return ''
+  const tool = t(toolLabelKey(key) as Key)
+  return pickedBlocked.value
+    ? t('toolbox.banner', { tool, need: t(`toolbox.need.${TOOL_NEEDS[key]}` as Key) })
+    : t('toolbox.bannerReady', { tool })
+})
+
+function dropPickedTool() {
+  router.replace({ query: { ...route.query, tool: undefined } })
+}
+
+function startPickedTool() {
+  if (!pickedTool.value || pickedBlocked.value) return
+  runTool(pickedTool.value)
+  dropPickedTool()
+}
+
+/** Folder links keep the picked tool, so the user can browse to the right folder. */
+function keepTool<T extends object>(to: T): T & { query?: Record<string, string> } {
+  return pickedTool.value ? { ...to, query: { tool: pickedTool.value } } : to
 }
 
 async function startPack(entries: Entry[], options: PackOptions) {
@@ -725,22 +758,22 @@ onBeforeUnmount(() => {
 })
 
 function folderRoute(entry: Entry) {
-  return { name: 'files', params: { id: locationId.value, path: entry.path.split('/') } }
+  return keepTool({ name: 'files', params: { id: locationId.value, path: entry.path.split('/') } })
 }
 
 function crumbRoute(i: number) {
-  return { name: 'files', params: { id: locationId.value, path: segments.value.slice(0, i + 1) } }
+  return keepTool({ name: 'files', params: { id: locationId.value, path: segments.value.slice(0, i + 1) } })
 }
 
 function goUp() {
-  router.push({ name: 'files', params: { id: locationId.value, path: segments.value.slice(0, -1) } })
+  router.push(keepTool({ name: 'files', params: { id: locationId.value, path: segments.value.slice(0, -1) } }))
 }
 </script>
 
 <template>
   <header class="topbar">
     <nav class="crumbs grow" aria-label="breadcrumb">
-      <router-link v-if="segments.length" :to="{ name: 'files', params: { id: locationId, path: [] } }">{{ location?.name }}</router-link>
+      <router-link v-if="segments.length" :to="keepTool({ name: 'files', params: { id: locationId, path: [] } })">{{ location?.name }}</router-link>
       <span v-else class="current">{{ location?.name }}</span>
       <template v-for="(segment, i) in segments" :key="i">
         <Icon name="right" :size="15" />
@@ -845,6 +878,14 @@ function goUp() {
         <button class="btn btn-sm" @click="dialog = 'move'"><Icon name="move" :size="15" />{{ t('files.moveTo') }}</button>
         <button class="btn btn-sm btn-danger" @click="dialog = 'trash'"><Icon name="trash" :size="15" />{{ t('files.trash') }}</button>
       </template>
+    </div>
+
+    <div v-if="pickedTool" class="tool-banner">
+      <Icon name="menu" :size="16" />
+      <span>{{ pickedText }}</span>
+      <span class="grow" />
+      <button class="btn btn-sm btn-primary" :disabled="!!pickedBlocked" :title="pickedBlocked || undefined" @click="startPickedTool">{{ t('toolbox.start') }}</button>
+      <button class="btn btn-sm btn-ghost" @click="dropPickedTool">{{ t('toolbox.cancel') }}</button>
     </div>
 
     <div v-if="loadError?.code === 'not_indexed'" class="card empty">
@@ -1121,3 +1162,18 @@ function goUp() {
   />
   <div v-if="dragging" class="sr-only" aria-live="polite">{{ t('files.dropHere') }}</div>
 </template>
+
+<style scoped>
+.tool-banner {
+  display: flex;
+  flex-direction: row;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  background: var(--info-soft);
+  color: var(--info);
+  border-radius: var(--radius);
+}
+.tool-banner .grow { flex: 1; }
+</style>
