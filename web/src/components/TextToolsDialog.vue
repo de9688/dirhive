@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Text tools for the chosen files and folders: merge and tidy lines into a new file,
-     split one file, compare two sets of lines, count lines. -->
+     split one file, compare two sets of lines, join two files by a column, add new lines to
+     a master file, count lines or the values of a column. -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref } from 'vue'
 import { api } from '../api'
@@ -9,9 +10,10 @@ import { formatCount, formatSize } from '../format'
 import { errorText, t } from '../i18n'
 import { FINISHED, followJob, jobError, jobProgress } from '../jobs'
 import type { Entry, Job, StatsResult } from '../types'
+import ColumnPicker, { type Columns } from './ColumnPicker.vue'
 import Modal from './Modal.vue'
 
-export type TextTool = 'merge' | 'split' | 'compare' | 'stats'
+export type TextTool = 'merge' | 'split' | 'compare' | 'join' | 'append' | 'stats'
 
 const props = defineProps<{
   locationId: number
@@ -26,8 +28,11 @@ const emit = defineEmits<{ close: [] }>()
 
 const single = computed(() => (props.entries.length === 1 && props.entries[0].kind === 'file' ? props.entries[0] : null))
 const folders = computed(() => props.entries.some((e) => e.kind === 'dir'))
+const pair = computed(() => props.entries.length >= 2)
 const tools = computed<TextTool[]>(() => [
-  'merge', ...(single.value ? ['split' as const] : []), ...(props.entries.length >= 2 ? ['compare' as const] : []), 'stats',
+  'merge', ...(single.value ? ['split' as const] : []),
+  ...(pair.value ? ['compare' as const, 'join' as const] : []),
+  ...(pair.value && props.entries.some((e) => e.kind === 'file') ? ['append' as const] : []), 'stats',
 ])
 const tool = ref<TextTool>('merge')
 const busy = ref(false)
@@ -155,10 +160,31 @@ const compare = reactive({
 })
 const sideA = computed(() => props.entries.filter((e) => sides[e.path] === 'a'))
 const sideB = computed(() => props.entries.filter((e) => sides[e.path] === 'b'))
+const columns = (fields = '1'): Columns => ({ separator: saved.separator ?? ':', fields })
+const compareKey = reactive({ on: false, cols: columns() })
+
+// -- join ------------------------------------------------------------------------------------
+
+const joining = reactive({
+  keyA: columns(), otherB: false, keyB: columns(), take: 'rest' as 'rest' | 'line',
+  unmatched: 'keep' as 'keep' | 'drop', ignoreCase: false, name: t('join.defaultName'),
+})
+
+// -- add to a master file --------------------------------------------------------------------
+
+const masters = computed(() => props.entries.filter((e) => e.kind === 'file'))
+const appending = reactive({
+  // The biggest chosen file is most likely the master.
+  target: [...masters.value].sort((x, y) => y.size - x.size)[0]?.path ?? '',
+  byKey: false, key: columns(), ignoreCase: false,
+})
 
 // -- stats -----------------------------------------------------------------------------------
 
-const stats = reactive({ ignoreCase: false, trim: false, top: 20 })
+const stats = reactive({
+  ignoreCase: false, trim: false, top: 20, group: 'line' as 'line' | 'column' | 'domain', column: columns(),
+  save: false, saveName: t('stats.saveName'),
+})
 const statsJob = ref<Job | null>(null)
 let stopFollowing: (() => void) | null = null
 onBeforeUnmount(() => stopFollowing?.())
@@ -175,8 +201,13 @@ const canStart = computed(() => {
     return split.rule !== 'column' || (!!split.separator && Number(split.field) >= 1)
   }
   if (tool.value === 'compare') return sideA.value.length > 0 && sideB.value.length > 0 && !badName(compare.name)
+  if (tool.value === 'join') return sideA.value.length > 0 && sideB.value.length > 0 && !badName(joining.name) && !!joining.keyA.fields.trim()
+  if (tool.value === 'append') return !!appending.target && props.entries.some((e) => e.path !== appending.target)
+  if (stats.save && badName(stats.saveName)) return false
   return !statsJob.value || FINISHED.has(statsJob.value.state)
 })
+
+const cols = (c: Columns) => ({ separator: c.separator, fields: c.fields.trim() || '1' })
 
 async function submit() {
   busy.value = true
@@ -198,12 +229,30 @@ async function submit() {
         a: sideA.value.map((e) => e.path), b: sideB.value.map((e) => e.path), mode: compare.mode,
         ignore_case: compare.ignoreCase, trim: compare.trim, dedupe: compare.dedupe, name: compare.name.trim(),
         dest: props.folder, recursive: merge.recursive, extensions: exts.length ? exts : ['txt'],
+        ...(compareKey.on ? { key: cols(compareKey.cols) } : {}),
+      })
+    } else if (tool.value === 'join') {
+      const exts = words(merge.extText)
+      await props.action('join', {
+        a: sideA.value.map((e) => e.path), b: sideB.value.map((e) => e.path), key: cols(joining.keyA),
+        ...(joining.otherB ? { key_b: cols(joining.keyB) } : {}), take: joining.take, unmatched: joining.unmatched,
+        ignore_case: joining.ignoreCase, name: joining.name.trim(), dest: props.folder,
+        recursive: merge.recursive, extensions: exts.length ? exts : ['txt'],
+      })
+    } else if (tool.value === 'append') {
+      const exts = words(merge.extText)
+      await props.action('append', {
+        paths: props.entries.filter((e) => e.path !== appending.target).map((e) => e.path), target: appending.target,
+        ...(appending.byKey ? { key: cols(appending.key) } : {}), ignore_case: appending.ignoreCase,
+        recursive: merge.recursive, extensions: exts.length ? exts : ['txt'],
       })
     } else {
       const exts = words(merge.extText)
       const job = await api.post<Job>(`/locations/${props.locationId}/text/stats`, {
         paths: props.entries.map((e) => e.path), ignore_case: stats.ignoreCase, trim: stats.trim, top: stats.top,
-        recursive: merge.recursive, extensions: exts.length ? exts : ['txt'],
+        recursive: merge.recursive, extensions: exts.length ? exts : ['txt'], group: stats.group,
+        ...(stats.group === 'column' ? { column: cols(stats.column) } : {}),
+        ...(stats.save ? { save: stats.saveName.trim() } : {}),
       })
       statsJob.value = job
       stopFollowing?.()
@@ -422,6 +471,9 @@ const title = computed(() => (single.value ? t('textTools.titleOne', { name: sin
             <label><input v-model="compare.mode" type="radio" value="both" />{{ t('compare.both') }}</label>
             <label><input v-model="compare.mode" type="radio" value="only_b" />{{ t('compare.onlyB') }}</label>
           </fieldset>
+          <label class="option-row"><input v-model="compareKey.on" type="checkbox" />{{ t('compare.byKey') }}</label>
+          <ColumnPicker v-if="compareKey.on" v-model="compareKey.cols" style="padding-left: 24px" />
+          <span v-if="compareKey.on" class="hint-text">{{ t('compare.byKeyHint') }}</span>
           <label class="option-row"><input v-model="compare.trim" type="checkbox" />{{ t('compare.trim') }}</label>
           <label class="option-row"><input v-model="compare.ignoreCase" type="checkbox" />{{ t('merge.ignoreCase') }}</label>
           <label class="option-row"><input v-model="compare.dedupe" type="checkbox" />{{ t('compare.dedupe') }}</label>
@@ -431,12 +483,73 @@ const title = computed(() => (single.value ? t('textTools.titleOne', { name: sin
           </div>
         </template>
 
+        <template v-else-if="tool === 'join'">
+          <div class="stack" style="gap: 4px">
+            <span class="label">{{ t('join.sides') }}</span>
+            <div v-for="e in entries" :key="e.path" class="tt-row">
+              <div class="segmented">
+                <label :class="{ active: sides[e.path] === 'a' }"><input v-model="sides[e.path]" type="radio" value="a" />A</label>
+                <label :class="{ active: sides[e.path] === 'b' }"><input v-model="sides[e.path]" type="radio" value="b" />B</label>
+              </div>
+              <span class="ellipsis">{{ e.name }}</span>
+            </div>
+          </div>
+          <div class="stack" style="gap: 6px">
+            <span class="label">{{ t('join.key') }}</span>
+            <ColumnPicker v-model="joining.keyA" :name="joining.otherB ? 'A' : undefined" />
+            <label class="option-row"><input v-model="joining.otherB" type="checkbox" />{{ t('join.otherB') }}</label>
+            <ColumnPicker v-if="joining.otherB" v-model="joining.keyB" name="B" />
+          </div>
+          <fieldset class="choice">
+            <legend class="label">{{ t('join.take') }}</legend>
+            <label><input v-model="joining.take" type="radio" value="rest" />{{ t('join.takeRest') }}</label>
+            <label><input v-model="joining.take" type="radio" value="line" />{{ t('join.takeLine') }}</label>
+          </fieldset>
+          <fieldset class="choice">
+            <legend class="label">{{ t('join.unmatched') }}</legend>
+            <label><input v-model="joining.unmatched" type="radio" value="keep" />{{ t('join.unmatchedKeep') }}</label>
+            <label><input v-model="joining.unmatched" type="radio" value="drop" />{{ t('join.unmatchedDrop') }}</label>
+          </fieldset>
+          <label class="option-row"><input v-model="joining.ignoreCase" type="checkbox" />{{ t('merge.ignoreCase') }}</label>
+          <div class="field">
+            <label for="tt-join-name">{{ t('merge.name') }}</label>
+            <input id="tt-join-name" v-model="joining.name" class="input" autocomplete="off" spellcheck="false" />
+          </div>
+          <p class="hint-text">{{ t('join.hint') }}</p>
+        </template>
+
+        <template v-else-if="tool === 'append'">
+          <div class="field">
+            <label for="tt-master">{{ t('append.target') }}</label>
+            <select id="tt-master" v-model="appending.target" class="select">
+              <option v-for="e in masters" :key="e.path" :value="e.path">{{ e.name }} ({{ formatSize(e.size) }})</option>
+            </select>
+          </div>
+          <label class="option-row"><input v-model="appending.byKey" type="checkbox" />{{ t('append.byKey') }}</label>
+          <ColumnPicker v-if="appending.byKey" v-model="appending.key" style="padding-left: 24px" />
+          <label class="option-row"><input v-model="appending.ignoreCase" type="checkbox" />{{ t('merge.ignoreCase') }}</label>
+          <p class="hint-text">{{ t('append.hint', { n: formatCount(entries.length - 1) }) }}</p>
+        </template>
+
         <template v-else>
+          <div class="tt-row">
+            <label class="label" for="tt-group">{{ t('stats.group') }}</label>
+            <select id="tt-group" v-model="stats.group" class="select" style="width: auto">
+              <option value="line">{{ t('stats.groupLine') }}</option>
+              <option value="column">{{ t('stats.groupColumn') }}</option>
+              <option value="domain">{{ t('stats.groupDomain') }}</option>
+            </select>
+            <ColumnPicker v-if="stats.group === 'column'" v-model="stats.column" />
+          </div>
           <label class="option-row"><input v-model="stats.trim" type="checkbox" />{{ t('merge.trim') }}</label>
           <label class="option-row"><input v-model="stats.ignoreCase" type="checkbox" />{{ t('merge.ignoreCase') }}</label>
           <div class="tt-row">
             <label class="label" for="tt-top">{{ t('stats.top') }}</label>
             <input id="tt-top" v-model.number="stats.top" type="number" min="1" max="100" class="input tt-short" />
+          </div>
+          <div class="tt-row">
+            <label class="option-row"><input v-model="stats.save" type="checkbox" />{{ t('stats.save') }}</label>
+            <input v-if="stats.save" v-model="stats.saveName" class="input" style="width: 220px" :aria-label="t('merge.name')" autocomplete="off" spellcheck="false" />
           </div>
           <div v-if="statsJob && !FINISHED.has(statsJob.state)" class="stack" style="gap: 6px">
             <span class="muted">{{ t('stats.counting') }} {{ statsJob.progress.message }}</span>
@@ -446,12 +559,14 @@ const title = computed(() => (single.value ? t('textTools.titleOne', { name: sin
           <template v-if="statsResult">
             <div class="tt-stats">
               <div><strong>{{ formatCount(statsResult.lines ?? 0) }}</strong><span>{{ t('stats.lines') }}</span></div>
-              <div><strong>{{ formatCount(statsResult.distinct ?? 0) }}</strong><span>{{ t('stats.distinct') }}</span></div>
-              <div><strong>{{ formatCount(statsResult.repeated ?? 0) }}</strong><span>{{ t('stats.repeated') }}</span></div>
+              <div><strong>{{ formatCount(statsResult.distinct ?? 0) }}</strong><span>{{ t(statsResult.group && statsResult.group !== 'line' ? 'stats.distinctValues' : 'stats.distinct') }}</span></div>
+              <div><strong>{{ formatCount(statsResult.repeated ?? 0) }}</strong><span>{{ t(statsResult.group && statsResult.group !== 'line' ? 'stats.repeatedValues' : 'stats.repeated') }}</span></div>
               <div><strong>{{ formatCount(statsResult.empty ?? 0) }}</strong><span>{{ t('stats.empty') }}</span></div>
               <div><strong>{{ formatCount(statsResult.longest ?? 0) }}</strong><span>{{ t('stats.longest') }}</span></div>
               <div><strong>{{ statsResult.average ?? 0 }}</strong><span>{{ t('stats.average') }}</span></div>
             </div>
+            <p v-if="statsResult.group && statsResult.group !== 'line'" class="hint-text">{{ t('stats.groupNote', { distinct: formatCount(statsResult.distinct ?? 0), none: formatCount(statsResult.no_value ?? 0) }) }}</p>
+            <p v-if="statsResult.saved" class="hint-text">{{ t('stats.saved', { path: statsResult.saved }) }}</p>
             <div v-if="statsResult.top?.length" class="rule-preview">
               <div v-for="([line, n], i) in statsResult.top" :key="i"><span class="grow ellipsis">{{ line || t('stats.emptyLine') }}</span><span class="muted">× {{ formatCount(n) }}</span></div>
             </div>

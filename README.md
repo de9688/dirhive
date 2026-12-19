@@ -54,8 +54,11 @@ web interface and a REST API, for several users with access per folder.
   or lower case, add text before and after each line, and sort
   (also by number) or shuffle. Split a file by lines, size or number of parts, or by a
   rule (first letter, e-mail or web domain, value of a column);
-  compare two sets of files (lines only in A, in both, only in B); count lines, repeats
-  and the most repeated lines. GB18030 and UTF-16 files are read correctly, and memory
+  compare two sets of files (lines only in A, in both, only in B, also by some columns);
+  join two files by a column (add B's columns to A's lines); add only the new lines to a
+  master file; count lines, repeats and the most repeated lines, or the values of a
+  column or the e-mail domains, and save the counts. Text files found by a search can be
+  chosen and handled the same way. GB18030 and UTF-16 files are read correctly, and memory
   stays bounded for files of any size.
 - **Duplicate files**: a background search per location finds files with the same
   contents. Only files that share a size are read, first their start and end, and in full

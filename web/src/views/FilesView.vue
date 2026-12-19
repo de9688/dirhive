@@ -397,6 +397,8 @@ function transferLabel(job: Job): string {
   if (job.kind === 'archive_convert') return `${t('convert.running')} ${name}`
   if (job.kind === 'text_merge') return `${t('merge.running')} ${job.params.each ? t('merge.runningEach') : String(job.params.name ?? '')} · ${amount}`
   if (job.kind === 'text_compare') return `${t('compare.running')} ${String(job.params.name ?? '')} · ${amount}`
+  if (job.kind === 'text_join') return `${t('join.running')} ${String(job.params.name ?? '')} · ${amount}`
+  if (job.kind === 'text_append') return `${t('append.running')} ${String(job.params.target ?? '')} · ${amount}`
   if (job.kind === 'text_split') return `${t('split.running')} ${name} · ${amount}`
   return `${t(job.params.op === 'move' ? 'files.moving' : 'files.copying')} · ${amount}`
 }

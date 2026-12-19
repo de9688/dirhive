@@ -8,6 +8,15 @@ upgrades the database).
 
 ### Archives and text files
 
+- Join two text files by a column (`POST /api/locations/{id}/text/join`): every line of A
+  with B's other columns (or B's whole line) added.
+- Add only the new lines to a master file, by whole lines or by some columns
+  (`POST /api/locations/{id}/text/append`).
+- Compare by some columns only (`key`), such as the lines of A whose e-mail is in B.
+- Count the values of some columns or the e-mail domains instead of whole lines
+  (`group`), and save every value with its count (`save`).
+- Search results: text files found can be chosen (all of them across pages too) and
+  handed to the text tools.
 - Extract only some files of an archive, chosen by extension or by name and path
   patterns, with a preview of what will be extracted and an option to put every file side
   by side without the archive's folders. What macOS adds to archives (`__MACOSX`,

@@ -19,9 +19,27 @@ text_compare {"location_id", "a": [...], "b": [...], "mode": "only_a" | "both" |
     The lines of A that are not in B (or that are, or the lines of B not in A), in their
     order, into a new file. Large inputs go through bucket files like the merge does.
 
-text_stats   {"location_id", "paths", "recursive", "extensions", "ignore_case", "trim", "top"}
+text_compare also takes "key": {"separator", "fields"}: lines are matched by those columns
+    (A's lines whose e-mail is in B), the line kept whole.
+
+text_join    {"location_id", "a", "b", "key": {"separator", "fields"}, "key_b", "take": "rest" |
+              "line", "unmatched": "keep" | "drop", "ignore_case", "trim", "dest", "name", ...}
+    Every line of A, with the first B line of the same key added after it (after the key
+    separator): B's other columns ("rest") or the whole B line. A's lines without a match
+    stay as they are or are left out. B's lines are held in memory, or in bucket files.
+
+text_append  {"location_id", "paths", "target", "key", "ignore_case", "trim", ...}
+    The lines of the chosen files that the master file ``target`` has not got (by the whole
+    line or by ``key``), each once, added at its end. A UTF-8 master is copied as it is; one
+    in another encoding is written out as UTF-8. The master's line ends are kept.
+
+text_stats   {"location_id", "paths", "recursive", "extensions", "ignore_case", "trim", "top",
+              "group": "line" | "column" | "domain", "column", "save"}
     Counts lines, empty lines, distinct lines and repeats, and finds the lines repeated
-    most often. Writes nothing; the numbers are the job's result.
+    most often; with "group" the values of some columns or the e-mail domains are counted
+    instead. With "save" (a file name) every value and its count ("value<TAB>n", most
+    common first) is written next to the first file; otherwise the numbers are the job's
+    result only.
 """
 
 from __future__ import annotations
@@ -41,6 +59,8 @@ from .storage.base import StorageError
 TEXT_SPLIT = "text_split"
 TEXT_COMPARE = "text_compare"
 TEXT_STATS = "text_stats"
+TEXT_JOIN = "text_join"
+TEXT_APPEND = "text_append"
 MAX_PARTS = 10_000
 MAX_TOP = 100
 MAX_GROUPS = 1000
@@ -339,6 +359,119 @@ def _plain(lines, trim: bool):
         yield line.strip() if trim else line
 
 
+def _key_of(spec, ignore_case: bool):
+    """The key of a line: the whole line, or with ``spec`` ({"separator", "fields"}) some
+    of its columns; None for a line without them."""
+    return tm.key_function({"ignore_case": ignore_case, "dedupe_key": spec or None})
+
+
+def check_key(spec, *, required: bool = False) -> None:
+    """Raises ValueError when a key column spec cannot be used."""
+    if not spec:
+        if required:
+            raise ValueError("say which column the files are matched by")
+        return
+    if not spec.get("separator"):
+        raise ValueError("a key column needs a separator")
+    tm.parse_fields(spec.get("fields") or "1")
+
+
+def _checked_key(spec, *, required: bool = False) -> None:
+    try:
+        check_key(spec, required=required)
+    except ValueError as exc:
+        raise tm.TextError("", str(exc), "bad_key", 400) from exc
+
+
+def _bucket_of(key: bytes | None, seq: int, count: int) -> int:
+    return (seq if key is None else int.from_bytes(key[:4], "little")) % count
+
+
+def _against(keep_lines, look_lines, key_keep, key_look, *, want_in: bool, deduping: bool, big: bool,
+             workdir: str, count: int, counter: dict, check):
+    """The lines of ``keep_lines`` whose key is (``want_in``) or is not among the keys of
+    ``look_lines``, in their order; with ``deduping`` only the first line of each key. A line
+    without a key is never "in". ``look_lines`` is read first, all of it."""
+    def wanted(key, seen) -> bool:
+        if (key is not None and key in look) != want_in:
+            return False
+        if deduping and key is not None:
+            if key in seen:
+                counter["duplicates"] += 1
+                return False
+            seen.add(key)
+        return True
+
+    if not big:
+        look = {k for line in look_lines if (k := key_look(line)) is not None}
+        seen: set[bytes] = set()
+        for line in keep_lines:
+            if wanted(key_keep(line), seen):
+                yield line
+        return
+    os.makedirs(workdir, mode=0o700)
+    with contextlib.ExitStack() as stack:
+        outs = [stack.enter_context(open(os.path.join(workdir, f"b-{i}"), "wb", buffering=256 * 1024))
+                for i in range(count)]
+        for line in look_lines:
+            key = key_look(line)
+            if key is not None:
+                outs[_bucket_of(key, 0, count)].write(key)
+    with contextlib.ExitStack() as stack:
+        outs = [stack.enter_context(open(os.path.join(workdir, f"a-{i}"), "wb", buffering=1024 * 1024))
+                for i in range(count)]
+        for seq, line in enumerate(keep_lines):
+            data = tm._encode(line)
+            key = key_keep(line)
+            outs[_bucket_of(key, seq, count)].write(tm._RECORD.pack(seq, key is None, len(data)) + data)
+    for i in range(count):
+        with open(os.path.join(workdir, f"b-{i}"), "rb") as f:
+            raw = f.read()
+        look = {raw[j:j + 16] for j in range(0, len(raw), 16)}
+        del raw
+        seen = set()
+        with open(os.path.join(workdir, f"a-{i}"), "rb", buffering=1024 * 1024) as src, \
+                open(os.path.join(workdir, f"out-{i}"), "wb", buffering=1024 * 1024) as dst:
+            for seq, nokey, data in tm.records(src):
+                if wanted(None if nokey else key_keep(tm._decode(data)), seen):
+                    dst.write(tm._RECORD.pack(seq, 0, len(data)) + data)
+        os.unlink(os.path.join(workdir, f"a-{i}"))
+        os.unlink(os.path.join(workdir, f"b-{i}"))
+        check()
+    for _, line in tm.merge_back(workdir, count):
+        yield line
+
+
+class _Reading:
+    """Reads text files line by line for a job, counting the bytes for its progress."""
+
+    def __init__(self, ctx: JobContext, adapter, total: int, trim: bool):
+        self.ctx, self.adapter, self.total, self.trim = ctx, adapter, total, trim
+        self.done = 0
+        self.lines = 0
+
+    def on_bytes(self, n: int) -> None:
+        self.done += n
+        self.ctx.progress(done=self.done, total=max(self.total, self.done), message=f"{self.lines:,} lines")
+
+    def __call__(self, files, stats: tm.Stats):
+        for line in _plain(tm._lines(self.adapter, files, stats, headers=False, on_bytes=self.on_bytes,
+                                     check=self.ctx.check), self.trim):
+            stats.lines_in += 1
+            self.lines += 1
+            yield line
+
+
+def _sides(adapter, params: dict, first: str, second: str, walk_skipped: list):
+    keep_files = tm.gather(adapter, params.get(first) or [], tm.extensions_of(params),
+                           bool(params.get("recursive", True)), walk_skipped)
+    look_files = tm.gather(adapter, params.get(second) or [], tm.extensions_of(params),
+                           bool(params.get("recursive", True)), walk_skipped)
+    if not keep_files or not look_files:
+        raise tm.TextError("", "both sides need at least one text file", "no_text_files")
+    return keep_files, look_files
+
+
 @register(TEXT_COMPARE)
 @tm.failing
 def compare(ctx: JobContext, params: dict) -> dict:
@@ -348,14 +481,11 @@ def compare(ctx: JobContext, params: dict) -> dict:
     mode = params.get("mode", "only_a")
     if mode not in ("only_a", "both", "only_b"):
         raise tm.TextError("", "say which lines to keep", "bad_mode", 400)
+    key_spec = params.get("key") or None
+    _checked_key(key_spec)
     first, second = ("b", "a") if mode == "only_b" else ("a", "b")
     walk_skipped: list[tuple[str, str]] = []
-    keep_files = tm.gather(adapter, params.get(first) or [], tm.extensions_of(params),
-                           bool(params.get("recursive", True)), walk_skipped)
-    look_files = tm.gather(adapter, params.get(second) or [], tm.extensions_of(params),
-                           bool(params.get("recursive", True)), walk_skipped)
-    if not keep_files or not look_files:
-        raise tm.TextError("", "both sides need at least one text file", "no_text_files")
+    keep_files, look_files = _sides(adapter, params, first, second, walk_skipped)
     keep_total = sum(s for _, s in keep_files)
     look_total = sum(s for _, s in look_files)
     paths = params.get(first) or [""]
@@ -366,84 +496,21 @@ def compare(ctx: JobContext, params: dict) -> dict:
     if big:
         tm.tmp_space(ctx, dest, 2 * keep_total + look_total // 2)
     ignore_case, trim = bool(params.get("ignore_case")), bool(params.get("trim", True))
-    deduping = bool(params.get("dedupe", True))
-    want_in = mode == "both"
     stats_keep, stats_look = tm.Stats(), tm.Stats()
     for path, why in walk_skipped:
         stats_keep.skip(path, why)
     total = keep_total + look_total
-    done = 0
-
-    def on_bytes(n: int) -> None:
-        nonlocal done
-        done += n
-        ctx.progress(done=done, total=max(total, done), message=f"{stats_keep.lines_in + stats_look.lines_in:,} lines")
-
-    def read(files, stats):
-        for line in _plain(tm._lines(adapter, files, stats, headers=False, on_bytes=on_bytes, check=ctx.check), trim):
-            stats.lines_in += 1
-            yield line
-
+    read = _Reading(ctx, adapter, total, trim)
+    key_of = _key_of(key_spec, ignore_case)
     name = free_name(adapter, dest, split(normalize(params.get("name") or ""))[1] or "compared.txt", False)
     pending = adapter.begin_write(join(dest, name))
     workdir = tm.workdir_for(ctx, "compare")
-    duplicates = 0
+    counter = {"duplicates": 0}
     try:
-        if not big:
-            look = {tm._key(line, ignore_case) for line in read(look_files, stats_look)}
-
-            def kept():
-                nonlocal duplicates
-                seen: set[bytes] = set()
-                for line in read(keep_files, stats_keep):
-                    key = tm._key(line, ignore_case)
-                    if (key in look) != want_in:
-                        continue
-                    if deduping:
-                        if key in seen:
-                            duplicates += 1
-                            continue
-                        seen.add(key)
-                    yield line
-            lines = kept()
-        else:
-            count = tm.bucket_count(max(keep_total, look_total))
-            os.makedirs(workdir, mode=0o700)
-            with contextlib.ExitStack() as stack:
-                outs = [stack.enter_context(open(os.path.join(workdir, f"b-{i}"), "wb", buffering=256 * 1024))
-                        for i in range(count)]
-                for line in read(look_files, stats_look):
-                    key = tm._key(line, ignore_case)
-                    outs[int.from_bytes(key[:4], "little") % count].write(key)
-            with contextlib.ExitStack() as stack:
-                outs = [stack.enter_context(open(os.path.join(workdir, f"a-{i}"), "wb", buffering=1024 * 1024))
-                        for i in range(count)]
-                for seq, line in enumerate(read(keep_files, stats_keep)):
-                    data = tm._encode(line)
-                    key = tm._key(line, ignore_case)
-                    outs[int.from_bytes(key[:4], "little") % count].write(tm._RECORD.pack(seq, 0, len(data)) + data)
-            for i in range(count):
-                with open(os.path.join(workdir, f"b-{i}"), "rb") as f:
-                    raw = f.read()
-                look = {raw[j:j + 16] for j in range(0, len(raw), 16)}
-                del raw
-                seen: set[bytes] = set()
-                with open(os.path.join(workdir, f"a-{i}"), "rb", buffering=1024 * 1024) as src, \
-                        open(os.path.join(workdir, f"out-{i}"), "wb", buffering=1024 * 1024) as dst:
-                    for seq, header, data in tm.records(src):
-                        key = tm._key(tm._decode(data), ignore_case)
-                        if (key in look) != want_in:
-                            continue
-                        if deduping:
-                            if key in seen:
-                                duplicates += 1
-                                continue
-                            seen.add(key)
-                        dst.write(tm._RECORD.pack(seq, header, len(data)) + data)
-                os.unlink(os.path.join(workdir, f"a-{i}"))
-                os.unlink(os.path.join(workdir, f"b-{i}"))
-                ctx.check()
-            lines = (line for _, line in tm.merge_back(workdir, count))
+        lines = _against(read(keep_files, stats_keep), read(look_files, stats_look), key_of, key_of,
+                         want_in=mode == "both", deduping=bool(params.get("dedupe", True)), big=big,
+                         workdir=workdir, count=tm.bucket_count(max(keep_total, look_total)),
+                         counter=counter, check=ctx.check)
         newline = "\r\n" if params.get("newline") == "crlf" else "\n"
         lines_out = tm.write_lines(pending, lines, newline, ctx.check)
         info = pending.commit()
@@ -458,48 +525,355 @@ def compare(ctx: JobContext, params: dict) -> dict:
         "path": info.path, "mode": mode, "files_a": len(params.get("a") or []), "files_b": len(params.get("b") or []),
         "lines_a": (stats_keep if first == "a" else stats_look).lines_in,
         "lines_b": (stats_look if first == "a" else stats_keep).lines_in,
-        "lines_out": lines_out, "duplicates": duplicates, "bytes_out": info.size,
+        "lines_out": lines_out, "duplicates": counter["duplicates"], "bytes_out": info.size,
         "skipped": (stats_keep.skipped + stats_look.skipped)[:50],
         "skipped_count": stats_keep.skipped_count + stats_look.skipped_count,
+    }
+
+
+# -- joining ---------------------------------------------------------------------------------
+
+
+def _payload_of(spec: dict, take: str):
+    """What of a B line is added to the A line it matches: all of it, or its other columns."""
+    if take == "line":
+        return lambda line: line
+    separator = spec["separator"]
+    ranges = tm.parse_fields(spec.get("fields") or "1")
+
+    def rest(line: str) -> str:
+        parts = line.split(separator)
+        used = {i for first, last in ranges for i in range(first - 1, len(parts) if last is None else last)}
+        return separator.join(part for i, part in enumerate(parts) if i not in used)
+    return rest
+
+
+@register(TEXT_JOIN)
+@tm.failing
+def join_files(ctx: JobContext, params: dict) -> dict:
+    from .tasks import free_name
+
+    location, adapter = tm.open_location(ctx, params)
+    key_a = params.get("key") or None
+    key_b = params.get("key_b") or key_a
+    _checked_key(key_a, required=True)
+    _checked_key(key_b, required=True)
+    take = params.get("take", "rest")
+    unmatched = params.get("unmatched", "keep")
+    if take not in ("rest", "line") or unmatched not in ("keep", "drop"):
+        raise tm.TextError("", "say what is added and what happens to lines without a match", "bad_mode", 400)
+    walk_skipped: list[tuple[str, str]] = []
+    a_files, b_files = _sides(adapter, params, "a", "b", walk_skipped)
+    a_total = sum(s for _, s in a_files)
+    b_total = sum(s for _, s in b_files)
+    dest = tm.folder_of(adapter, params.get("dest") if params.get("dest") is not None
+                        else split(normalize((params.get("a") or [""])[0]))[0])
+    tm.dest_space(adapter, dest, a_total + b_total)
+    big = b_total > tm.MEMORY_LIMIT
+    if big:
+        tm.tmp_space(ctx, dest, 2 * a_total + 2 * b_total)
+    ignore_case, trim = bool(params.get("ignore_case")), bool(params.get("trim", True))
+    stats_a, stats_b = tm.Stats(), tm.Stats()
+    for path, why in walk_skipped:
+        stats_a.skip(path, why)
+    total = a_total + b_total
+    read = _Reading(ctx, adapter, total, trim)
+    ka, kb = _key_of(key_a, ignore_case), _key_of(key_b, ignore_case)
+    payload = _payload_of(key_b, take)
+    joiner = key_a["separator"]
+    counts = {"matched": 0, "unmatched": 0}
+
+    def joined(line: str, extra: str | None) -> str | None:
+        if extra is None:
+            counts["unmatched"] += 1
+            return line if unmatched == "keep" else None
+        counts["matched"] += 1
+        return f"{line}{joiner}{extra}" if extra else line
+
+    def in_memory():
+        table: dict[bytes, str] = {}
+        for line in read(b_files, stats_b):
+            key = kb(line)
+            if key is not None and key not in table:
+                table[key] = payload(line)
+        for line in read(a_files, stats_a):
+            key = ka(line)
+            out = joined(line, None if key is None else table.get(key))
+            if out is not None:
+                yield out
+
+    def bucketed():
+        count = tm.bucket_count(max(a_total, b_total))
+        os.makedirs(workdir, mode=0o700)
+        with contextlib.ExitStack() as stack:
+            outs = [stack.enter_context(open(os.path.join(workdir, f"b-{i}"), "wb", buffering=256 * 1024))
+                    for i in range(count)]
+            for line in read(b_files, stats_b):
+                key = kb(line)
+                if key is not None:
+                    data = tm._encode(payload(line))
+                    outs[_bucket_of(key, 0, count)].write(key + tm._LENGTH.pack(len(data)) + data)
+        with contextlib.ExitStack() as stack:
+            outs = [stack.enter_context(open(os.path.join(workdir, f"a-{i}"), "wb", buffering=1024 * 1024))
+                    for i in range(count)]
+            for seq, line in enumerate(read(a_files, stats_a)):
+                data = tm._encode(line)
+                key = ka(line)
+                outs[_bucket_of(key, seq, count)].write(tm._RECORD.pack(seq, key is None, len(data)) + data)
+        for i in range(count):
+            table: dict[bytes, str] = {}
+            with open(os.path.join(workdir, f"b-{i}"), "rb", buffering=1024 * 1024) as f:
+                while key := f.read(16):
+                    (length,) = tm._LENGTH.unpack(f.read(tm._LENGTH.size))
+                    data = f.read(length)
+                    if key not in table:
+                        table[key] = tm._decode(data)
+            with open(os.path.join(workdir, f"a-{i}"), "rb", buffering=1024 * 1024) as src, \
+                    open(os.path.join(workdir, f"out-{i}"), "wb", buffering=1024 * 1024) as dst:
+                for seq, nokey, data in tm.records(src):
+                    line = tm._decode(data)
+                    out = joined(line, None if nokey else table.get(ka(line)))
+                    if out is not None:
+                        encoded = tm._encode(out)
+                        dst.write(tm._RECORD.pack(seq, 0, len(encoded)) + encoded)
+            os.unlink(os.path.join(workdir, f"a-{i}"))
+            os.unlink(os.path.join(workdir, f"b-{i}"))
+            ctx.check()
+        for _, line in tm.merge_back(workdir, count):
+            yield line
+
+    name = free_name(adapter, dest, split(normalize(params.get("name") or ""))[1] or "joined.txt", False)
+    pending = adapter.begin_write(join(dest, name))
+    workdir = tm.workdir_for(ctx, "join")
+    try:
+        newline = "\r\n" if params.get("newline") == "crlf" else "\n"
+        lines_out = tm.write_lines(pending, bucketed() if big else in_memory(), newline, ctx.check)
+        info = pending.commit()
+    except BaseException:
+        pending.abort()
+        raise
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    tm.created(ctx, location, info)
+    ctx.progress(done=total, total=total, message="done", force=True)
+    return {
+        "path": info.path, "files_a": stats_a.files, "files_b": stats_b.files, "lines_a": stats_a.lines_in,
+        "lines_b": stats_b.lines_in, "lines_out": lines_out, "matched": counts["matched"],
+        "unmatched": counts["unmatched"], "bytes_out": info.size,
+        "skipped": (stats_a.skipped + stats_b.skipped)[:50],
+        "skipped_count": stats_a.skipped_count + stats_b.skipped_count,
+    }
+
+
+# -- adding to a master file -----------------------------------------------------------------
+
+
+@register(TEXT_APPEND)
+@tm.failing
+def append(ctx: JobContext, params: dict) -> dict:
+    """The lines of the chosen files that the master file has not got, added at its end."""
+    location, adapter = tm.open_location(ctx, params)
+    target = normalize(params.get("target") or "")
+    if not target:
+        raise tm.TextError("", "say which file the lines go into", "bad_target", 400)
+    key_spec = params.get("key") or None
+    _checked_key(key_spec)
+    before = adapter.stat(target)
+    if before.kind != "file":
+        raise tm.TextError(target, "the master file must be a file", "not_a_file", 400)
+    walk_skipped: list[tuple[str, str]] = []
+    sources = [f for f in tm.gather(adapter, params.get("paths") or [], tm.extensions_of(params),
+                                    bool(params.get("recursive", True)), walk_skipped) if f[0] != target]
+    if not sources:
+        raise tm.TextError("", "no text file was found to take lines from", "no_text_files")
+    handle = adapter.open_read(target)
+    try:
+        sample = handle.read(tm._SAMPLE)
+    finally:
+        handle.close()
+    encoding = tm.detect_encoding(sample)
+    if encoding is None:
+        raise tm.TextError(target, "the master file is not a text file", "binary", 400)
+    newline = "\r\n" if b"\r\n" in sample else "\n"
+    as_is = encoding == "utf-8"  # copied byte for byte; other encodings are written out as UTF-8
+    src_total = sum(s for _, s in sources)
+    folder = split(target)[0]
+    tm.dest_space(adapter, folder, before.size + src_total)
+    big = before.size > tm.MEMORY_LIMIT
+    if big:
+        tm.tmp_space(ctx, folder, 2 * src_total + before.size // 2)
+    ignore_case, trim = bool(params.get("ignore_case")), bool(params.get("trim", True))
+    stats_new, stats_master = tm.Stats(), tm.Stats()
+    for path, why in walk_skipped:
+        stats_new.skip(path, why)
+    total = before.size * 2 + src_total
+    read = _Reading(ctx, adapter, total, trim)
+    key_of = _key_of(key_spec, ignore_case)
+    master = [(target, before.size)]
+    workdir = tm.workdir_for(ctx, "append")
+    counter = {"duplicates": 0}
+    pending = adapter.begin_write(target, overwrite=True)
+    try:
+        if as_is:
+            last = b""
+            with adapter.open_read(target) as f:
+                while chunk := f.read(1024 * 1024):
+                    pending.write(chunk)
+                    read.on_bytes(len(chunk))
+                    last = chunk[-1:]
+                    ctx.check()
+            if last and last != b"\n":
+                pending.write(newline.encode())
+        else:
+            copy_stats = tm.Stats()
+            tm.write_lines(pending, (line for _, line in tm._lines(adapter, master, copy_stats, headers=False,
+                                                                     on_bytes=read.on_bytes, check=ctx.check)),
+                           newline, ctx.check)
+        lines = _against(read(sources, stats_new), read(master, stats_master), key_of, key_of, want_in=False,
+                         deduping=True, big=big, workdir=workdir,
+                         count=tm.bucket_count(max(before.size, src_total)), counter=counter, check=ctx.check)
+        added = tm.write_lines(pending, lines, newline, ctx.check)
+        now = adapter.stat(target)
+        if (now.size, now.mtime_ns) != (before.size, before.mtime_ns):
+            raise tm.TextError(target, "the master file changed while it was read", "changed", 409)
+        if added:
+            info = pending.commit()
+        else:
+            pending.abort()
+            info = before
+    except BaseException:
+        pending.abort()
+        raise
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    if added:
+        tm.created(ctx, location, info)
+    ctx.progress(done=total, total=total, message="done", force=True)
+    return {
+        "path": target, "files": stats_new.files, "lines_in": stats_new.lines_in, "lines_master": stats_master.lines_in,
+        "added": added, "already": stats_new.lines_in - added - counter["duplicates"],
+        "duplicates": counter["duplicates"], "bytes_before": before.size, "bytes_out": info.size,
+        "rewritten": added > 0 and not as_is, "skipped": stats_new.skipped[:50],
+        "skipped_count": stats_new.skipped_count,
     }
 
 
 # -- counting --------------------------------------------------------------------------------
 
 
-def _count(lines, ignore_case: bool, counts: dict[bytes, int], texts: dict[bytes, str]) -> None:
-    for line in lines:
-        key = tm._key(line, ignore_case)
+GROUPS = ("line", "column", "domain")
+
+
+def _value_of(params: dict):
+    """What is counted of a line: the line, some of its columns, or its e-mail domain or web
+    host; None when the line has none."""
+    group = params.get("group") or "line"
+    if group == "domain":
+        def domain(line: str) -> str | None:
+            m = _URL_HOST.match(line) or _EMAIL_DOMAIN.search(line)
+            return m.group(1).lower() if m else None
+        return domain
+    if group == "column":
+        spec = params.get("column") or {}
+        separator = spec["separator"]
+        ranges = tm.parse_fields(spec.get("fields") or "1")
+
+        def column(line: str) -> str | None:
+            parts = line.split(separator)
+            picked = [part.strip() for first, last in ranges for part in parts[first - 1:last]]
+            return separator.join(picked) if any(picked) else None
+        return column
+    return lambda line: line
+
+
+def _count(values, ignore_case: bool, counts: dict[bytes, int], texts: dict[bytes, str], every: bool) -> None:
+    keep_at = 1 if every else 2  # lines: only repeated ones are kept as text
+    for value in values:
+        key = tm._key(value, ignore_case)
         n = counts.get(key, 0) + 1
         counts[key] = n
-        if n == 2:  # only repeated lines are kept as text
-            texts[key] = line
+        if n == keep_at:
+            texts[key] = value
 
 
-def _top(counts: dict[bytes, int], texts: dict[bytes, str], top: int) -> list[tuple[int, str]]:
-    best = heapq.nlargest(top, ((n, texts[k]) for k, n in counts.items() if n > 1), key=lambda x: x[0])
-    return best
+def _top(counts: dict[bytes, int], texts: dict[bytes, str], top: int, least: int = 2) -> list[tuple[int, str]]:
+    return heapq.nlargest(top, ((n, texts[k]) for k, n in counts.items() if n >= least), key=lambda x: x[0])
+
+
+_EXACT = 64  # counts below this get a file each while saving; the rest are sorted in memory
+
+
+class _CountTable:
+    """Every value and its count, written out most common first, through files by count."""
+
+    def __init__(self, workdir: str):
+        self.workdir = workdir
+        self.files: dict[int, io.BufferedWriter] = {}
+
+    def add(self, text: str, n: int) -> None:
+        slot = n if n < _EXACT else 0
+        f = self.files.get(slot)
+        if f is None:
+            path = os.path.join(self.workdir, f"count-{slot}")
+            f = self.files[slot] = open(path, "wb", buffering=256 * 1024)  # noqa: SIM115 (closed by close())
+        data = tm._encode(text)
+        f.write(tm._LENGTH.pack(n) + tm._LENGTH.pack(len(data)) + data)
+
+    def close(self) -> None:
+        for f in self.files.values():
+            f.close()
+
+    def rows(self):
+        self.close()
+
+        def read(slot):
+            path = os.path.join(self.workdir, f"count-{slot}")
+            if not os.path.exists(path):
+                return
+            with open(path, "rb", buffering=1024 * 1024) as f:
+                while head := f.read(tm._LENGTH.size):
+                    (n,) = tm._LENGTH.unpack(head)
+                    (length,) = tm._LENGTH.unpack(f.read(tm._LENGTH.size))
+                    yield tm._decode(f.read(length)), n
+        yield from sorted(read(0), key=lambda r: -r[1])
+        for slot in range(_EXACT - 1, 0, -1):
+            yield from read(slot)
 
 
 @register(TEXT_STATS)
 @tm.failing
 def count_lines(ctx: JobContext, params: dict) -> dict:
-    _location, adapter = tm.open_location(ctx, params)
+    from .tasks import free_name
+
+    location, adapter = tm.open_location(ctx, params)
+    group = params.get("group") or "line"
+    if group not in GROUPS:
+        raise tm.TextError("", "say what is counted", "bad_mode", 400)
+    if group == "column":
+        _checked_key(params.get("column"), required=True)
+    value_of = _value_of(params)
+    grouping = group != "line"
+    save = split(normalize(params.get("save") or ""))[1]
     walk_skipped: list[tuple[str, str]] = []
     files = tm.gather(adapter, params.get("paths") or [], tm.extensions_of(params),
                       bool(params.get("recursive", True)), walk_skipped)
     if not files:
         raise tm.TextError("", "no text file was found in what was chosen", "no_text_files")
     total = sum(s for _, s in files)
+    dest = ""
+    if save:
+        dest = tm.folder_of(adapter, split(normalize((params.get("paths") or [""])[0]))[0])
+        tm.dest_space(adapter, dest, total)
     if total > tm.MEMORY_LIMIT:
-        tm.tmp_space(ctx, "", total)
+        tm.tmp_space(ctx, "", total * (2 if save else 1))
     ignore_case, trim = bool(params.get("ignore_case")), bool(params.get("trim"))
     top = max(1, min(MAX_TOP, int(params.get("top") or 20)))
+    least = 1 if grouping else 2
     stats = tm.Stats()
     for path, why in walk_skipped:
         stats.skip(path, why)
     done = 0
-    empty = longest = chars = 0
+    empty = longest = chars = no_value = 0
 
     def on_bytes(n: int) -> None:
         nonlocal done
@@ -507,57 +881,84 @@ def count_lines(ctx: JobContext, params: dict) -> dict:
         ctx.progress(done=done, total=max(total, done), message=f"{stats.lines_in:,} lines")
 
     def read():
-        nonlocal empty, longest, chars
+        nonlocal empty, longest, chars, no_value
         for line in _plain(tm._lines(adapter, files, stats, headers=False, on_bytes=on_bytes, check=ctx.check), trim):
             stats.lines_in += 1
             chars += len(line)
             longest = max(longest, len(line))
             if not line.strip():
                 empty += 1
-            yield line
+            value = value_of(line)
+            if value is None:
+                no_value += 1
+                continue
+            yield value
 
     distinct = repeated_lines = 0
     best: list[tuple[int, str]] = []
-    if total <= tm.MEMORY_LIMIT:
-        counts: dict[bytes, int] = {}
-        texts: dict[bytes, str] = {}
-        _count(read(), ignore_case, counts, texts)
-        distinct = len(counts)
-        repeated_lines = sum(n - 1 for n in counts.values())
-        best = _top(counts, texts, top)
-    else:
-        workdir = tm.workdir_for(ctx, "stats")
-        count = tm.bucket_count(total)
-        try:
+    workdir = tm.workdir_for(ctx, "stats")
+    saved = None
+    table = None
+    try:
+        if save:
             os.makedirs(workdir, mode=0o700)
+            table = _CountTable(workdir)
+        if total <= tm.MEMORY_LIMIT:
+            counts: dict[bytes, int] = {}
+            texts: dict[bytes, str] = {}
+            _count(read(), ignore_case, counts, texts, grouping or bool(save))
+            distinct = len(counts)
+            repeated_lines = sum(n - 1 for n in counts.values())
+            best = _top(counts, texts, top, least)
+            if table is not None:
+                for key, n in counts.items():
+                    table.add(texts[key], n)
+        else:
+            count = tm.bucket_count(total)
+            os.makedirs(workdir, mode=0o700, exist_ok=True)
             with contextlib.ExitStack() as stack:
                 outs = [stack.enter_context(open(os.path.join(workdir, f"in-{i}"), "wb", buffering=1024 * 1024))
                         for i in range(count)]
-                for line in read():
-                    data = tm._encode(line)
-                    key = tm._key(line, ignore_case)
+                for value in read():
+                    data = tm._encode(value)
+                    key = tm._key(value, ignore_case)
                     outs[int.from_bytes(key[:4], "little") % count].write(tm._LENGTH.pack(len(data)) + data)
             for i in range(count):
                 counts, texts = {}, {}
                 with open(os.path.join(workdir, f"in-{i}"), "rb", buffering=1024 * 1024) as f:
-                    def lines(f=f):
+                    def values(f=f):
                         while head := f.read(tm._LENGTH.size):
                             (length,) = tm._LENGTH.unpack(head)
                             yield tm._decode(f.read(length))
-                    _count(lines(), ignore_case, counts, texts)
+                    _count(values(), ignore_case, counts, texts, grouping or bool(save))
                 os.unlink(os.path.join(workdir, f"in-{i}"))
                 distinct += len(counts)
                 repeated_lines += sum(n - 1 for n in counts.values())
-                best = heapq.nlargest(top, [*best, *_top(counts, texts, top)], key=lambda x: x[0])
+                best = heapq.nlargest(top, [*best, *_top(counts, texts, top, least)], key=lambda x: x[0])
+                if table is not None:
+                    for key, n in counts.items():
+                        table.add(texts[key], n)
                 ctx.check()
-        finally:
-            shutil.rmtree(workdir, ignore_errors=True)
+        if table is not None:
+            name = free_name(adapter, dest, save, False)
+            pending = adapter.begin_write(join(dest, name))
+            try:
+                tm.write_lines(pending, (f"{text}\t{n}" for text, n in table.rows()), "\n", ctx.check)
+                info = pending.commit()
+            except BaseException:
+                pending.abort()
+                raise
+            tm.created(ctx, location, info)
+            saved = info.path
+    finally:
+        if table is not None:
+            table.close()
+        shutil.rmtree(workdir, ignore_errors=True)
     ctx.progress(done=total, total=total, message="done", force=True)
     return {
         "files": stats.files, "bytes": done, "lines": stats.lines_in, "empty": empty, "distinct": distinct,
-        "repeated": repeated_lines, "longest": longest,
+        "repeated": repeated_lines, "longest": longest, "group": group, "no_value": no_value, "saved": saved,
         "average": round(chars / stats.lines_in, 1) if stats.lines_in else 0,
         "top": [[text[:300], n] for n, text in best], "encodings": stats.encodings,
         "skipped": stats.skipped, "skipped_count": stats.skipped_count,
     }
-

@@ -242,18 +242,20 @@ def _add_file(payload: dict[str, Any], name: str, size: int) -> dict[str, Any]:
 # -- the words -----------------------------------------------------------------------------
 
 _TOOL_KINDS = ("archive_clean", "archive_create", "archive_edit", "archive_convert", "text_merge", "text_split",
-               "text_compare", "text_stats")
+               "text_compare", "text_stats", "text_join", "text_append")
 _KINDS = {
     "en": {"index": "Index", "copy": "Copy", "move": "Move", "transfer": "Copy or move", "extract": "Extract",
            "duplicates": "Find duplicates", "dedupe": "Remove duplicates",
            "archive_clean": "Remove files from an archive", "text_merge": "Merge text files",
            "text_split": "Split a text file", "text_compare": "Compare text files", "text_stats": "Count lines",
+           "text_join": "Join text files", "text_append": "Add to a master file",
            "archive_create": "Pack into an archive", "archive_edit": "Change an archive",
            "archive_convert": "Pack an archive again"},
     "zh": {"index": "建立索引", "copy": "复制", "move": "移动", "transfer": "复制或移动", "extract": "解压",
            "duplicates": "查找重复文件", "dedupe": "清理重复文件",
            "archive_clean": "删除压缩包里的文件", "text_merge": "合并文本",
            "text_split": "拆分文本", "text_compare": "比对文本", "text_stats": "统计行数",
+           "text_join": "关联文本", "text_append": "追加到总库",
            "archive_create": "打包压缩", "archive_edit": "修改压缩包", "archive_convert": "重新打包压缩包"},
 }
 _WORDS = {
@@ -275,6 +277,8 @@ _WORDS = {
         "archive_convert_sum": "{files} files · {old} → {new}",
         "archive_convert_damaged": "{n} damaged file left out|{n} damaged files left out",
         "text_compare_sum": "{lines_out} lines",
+        "text_join_sum": "{lines_out} lines · {matched} matched",
+        "text_append_sum": "{added} new lines added",
         "text_stats_sum": "{lines} lines · {distinct} different · {repeated} repeats",
         "took": "Took {time}", "error": "Error: {error}",
         "uploads": "📥 {n} file ({size}) arrived in “{name}” through a share link"
@@ -300,6 +304,8 @@ _WORDS = {
         "archive_convert_sum": "{files} 个文件 · {old} → {new}",
         "archive_convert_damaged": "{n} 个损坏的文件没有放进去",
         "text_compare_sum": "{lines_out} 行",
+        "text_join_sum": "{lines_out} 行 · 匹配上 {matched} 行",
+        "text_append_sum": "新增 {added} 行",
         "text_stats_sum": "{lines} 行 · 不同的 {distinct} 行 · 重复 {repeated} 行",
         "took": "用时 {time}", "error": "错误：{error}",
         "uploads": "📥 有人通过分享链接往「{name}」传了 {n} 个文件（{size}）",
@@ -416,6 +422,11 @@ def render(settings, topic: str, payload: dict[str, Any], lang: str) -> tuple[li
                 lines.append(_w(lang, "archive_convert_damaged", int(payload["damaged_count"])))
         elif kind == "text_compare":
             lines.append(_w(lang, "text_compare_sum", lines_out=_num(payload.get("lines_out"))))
+        elif kind == "text_join":
+            lines.append(_w(lang, "text_join_sum", lines_out=_num(payload.get("lines_out")),
+                            matched=_num(payload.get("matched"))))
+        elif kind == "text_append":
+            lines.append(_w(lang, "text_append_sum", added=_num(payload.get("added"))))
         elif kind == "text_stats":
             lines.append(_w(lang, "text_stats_sum", lines=_num(payload.get("lines")),
                             distinct=_num(payload.get("distinct")), repeated=_num(payload.get("repeated"))))

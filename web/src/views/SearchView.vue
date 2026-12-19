@@ -1,5 +1,6 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- Search a location's index by name, with filters for type, size and date. -->
+<!-- Search a location's index by name, with filters for type, size and date; the text files
+     found can be chosen and handed to the text tools. -->
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -8,11 +9,14 @@ import ArchiveModal from '../components/ArchiveModal.vue'
 import FileIcon from '../components/FileIcon.vue'
 import Icon from '../components/Icon.vue'
 import PreviewModal from '../components/PreviewModal.vue'
+import TextToolsDialog, { type TextTool } from '../components/TextToolsDialog.vue'
 import { formatCount, formatDate, formatSize, parentPath } from '../format'
 import { errorText, t, type Key } from '../i18n'
 import { apiFilters, FILE_TYPES, isSearch, readState, SIZE_PRESETS, stateQuery, TIME_PRESETS, type SearchState } from '../searchFilters'
-import { locationById, session } from '../session'
-import type { Entry, SearchCount, SearchPage } from '../types'
+import { trackTransfer } from '../jobs'
+import { can, locationById, session } from '../session'
+import { notify } from '../toast'
+import type { Entry, Job, SearchCount, SearchPage } from '../types'
 
 const PAGE = 100
 const route = useRoute()
@@ -30,6 +34,15 @@ const previewing = ref<number | null>(null)
 const archiveOpen = ref<Entry | null>(null)
 const input = ref<HTMLInputElement | null>(null)
 const files = computed(() => items.value.filter((e) => e.kind === 'file'))
+const canWrite = computed(() => can(location.value, 'write'))
+// Text files found can be chosen for the text tools (up to what one job takes).
+const MAX_CHOSEN = 10_000
+const chosen = ref<Set<string>>(new Set())
+const choosable = computed(() => items.value.filter((e) => e.kind === 'file' && e.preview === 'text'))
+const chosenEntries = computed(() => items.value.filter((e) => chosen.value.has(e.path)))
+const allChosen = computed(() => choosable.value.length > 0 && choosable.value.every((e) => chosen.value.has(e.path)))
+const loadingAll = ref(false)
+const textTools = ref<Entry[] | null>(null)
 let generation = 0
 let typingTimer = 0
 
@@ -55,6 +68,7 @@ async function load(more = false) {
     total.value = null
     loadError.value = null
     previewing.value = null
+    chosen.value = new Set()
   }
   if (!isSearch(state.value)) return
   const filters = apiFilters(state.value)
@@ -92,6 +106,37 @@ onMounted(async () => {
   input.value?.focus()
 })
 onBeforeUnmount(() => window.clearTimeout(typingTimer))
+
+function toggle(entry: Entry) {
+  const next = new Set(chosen.value)
+  if (next.has(entry.path)) next.delete(entry.path)
+  else next.add(entry.path)
+  chosen.value = next
+}
+
+function toggleAll() {
+  chosen.value = allChosen.value ? new Set() : new Set(choosable.value.slice(0, MAX_CHOSEN).map((e) => e.path))
+}
+
+/** Loads the rest of the results, then chooses every text file among them. */
+async function chooseEverything() {
+  loadingAll.value = true
+  try {
+    const gen = generation
+    while (cursor.value && choosable.value.length < MAX_CHOSEN && gen === generation) await load(true)
+    if (gen !== generation) return
+    chosen.value = new Set(choosable.value.slice(0, MAX_CHOSEN).map((e) => e.path))
+  } finally {
+    loadingAll.value = false
+  }
+}
+
+async function startText(tool: Exclude<TextTool, 'stats'>, body: Record<string, unknown>) {
+  const job = await api.post<Job>(`/locations/${locationId.value}/text/${tool}`, body)
+  trackTransfer(job)
+  chosen.value = new Set()
+  notify(t(`textTools.started.${tool}`), 'info')
+}
 
 function setSort(key: SearchState['sort']) {
   if (state.value.sort === key) change({ order: state.value.order === 'asc' ? 'desc' : 'asc' })
@@ -185,6 +230,13 @@ const summary = computed(() => {
     </div>
     <template v-else>
       <p class="hint-text search-summary">{{ loading && !items.length ? t('common.loading') : summary }}</p>
+      <div v-if="chosen.size" class="selection-bar">
+        <strong>{{ t('files.selected', { n: chosen.size }) }}</strong>
+        <button class="btn btn-sm btn-ghost" @click="chosen = new Set()">{{ t('files.clearSelection') }}</button>
+        <button v-if="allChosen && cursor && chosen.size < MAX_CHOSEN" class="btn btn-sm btn-ghost" :disabled="loadingAll" @click="chooseEverything">{{ loadingAll ? t('common.loading') : t('search.chooseAll') }}</button>
+        <span class="grow" />
+        <button v-if="canWrite" class="btn btn-sm" @click="textTools = chosenEntries"><Icon name="file" :size="15" />{{ t('textTools.button') }}</button>
+      </div>
       <div v-if="!loading && !items.length" class="card empty">
         <Icon name="search" :size="40" />
         <div class="title">{{ t('search.none') }}</div>
@@ -193,6 +245,7 @@ const summary = computed(() => {
         <table class="table">
           <thead>
             <tr>
+              <th v-if="canWrite" class="col-check"><input type="checkbox" :checked="allChosen" :disabled="!choosable.length" :aria-label="t('search.chooseText')" :title="t('search.chooseText')" @change="toggleAll" /></th>
               <th class="sortable" @click="setSort('name')">
                 {{ t('common.name') }} <Icon v-if="state.sort === 'name'" :name="state.order === 'asc' ? 'up' : 'down'" :size="13" />
               </th>
@@ -206,7 +259,10 @@ const summary = computed(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="entry in items" :key="entry.id">
+            <tr v-for="entry in items" :key="entry.id" :class="{ selected: chosen.has(entry.path) }">
+              <td v-if="canWrite" class="col-check">
+                <input v-if="entry.kind === 'file' && entry.preview === 'text'" type="checkbox" :checked="chosen.has(entry.path)" :aria-label="entry.name" @change="toggle(entry)" />
+              </td>
               <td class="result-cell">
                 <div class="name-cell">
                   <template v-if="entry.kind === 'dir'">
@@ -244,6 +300,14 @@ const summary = computed(() => {
   </section>
 
   <ArchiveModal v-if="archiveOpen" :location-id="locationId" :entry="archiveOpen" :can-extract="false" @close="archiveOpen = null" @extract="archiveOpen = null" />
+  <TextToolsDialog
+    v-if="textTools"
+    :location-id="locationId"
+    :entries="textTools"
+    :folder="state.path"
+    :action="startText"
+    @close="textTools = null"
+  />
   <PreviewModal
     v-if="previewing !== null && previewing >= 0"
     :location-id="locationId"
