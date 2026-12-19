@@ -4,12 +4,17 @@
 
     python -I -m dirhive.archive_child list    FORMAT FD MAX_ENTRIES
     python -I -m dirhive.archive_child read    FORMAT FD ENTRY MAX_BYTES [partial]
-    python -I -m dirhive.archive_child extract FORMAT FD DEST_FD MAX_FILE_BYTES
+    python -I -m dirhive.archive_child extract FORMAT FD DEST_FD MAX_FILE_BYTES [ONLY_FD]
+    python -I -m dirhive.archive_child rewrite FORMAT FD OUT_FD DROP_FD COMPRESSION MAX_OUT_BYTES
 
 The archive is the open file FD. ``list`` prints one JSON object per entry, then
 {"end": true, "truncated": ...}. ``read`` prints one entry's bytes. ``extract`` writes
 regular files and folders below the folder DEST_FD (never links or special files, never
-outside it), printing {"files": n, "bytes": n} now and then and a final summary.
+outside it), printing {"files": n, "bytes": n} now and then and a final summary; with
+ONLY_FD (an open file holding a JSON list of entry paths, as ``list`` prints them) only
+those entries. ``rewrite`` writes a copy of the archive to the open file OUT_FD without
+the entries listed in DROP_FD (zip: entries keep their compression method, names are
+stored as UTF-8; tar: COMPRESSION is "", gz, bz2 or xz), printing progress the same way.
 Encrypted entries are reported as such and never opened.
 """
 
@@ -144,7 +149,12 @@ def _open_dirs(root: int, parts: list[str], cache: dict[str, int]) -> int:
     return fd
 
 
-def cmd_extract(fmt: str, fd: int, dest: int, max_file: int) -> None:
+def _read_list(fd: int) -> set[str]:
+    with os.fdopen(fd, "rb", closefd=False) as f:
+        return set(json.loads(f.read().decode("utf-8")))
+
+
+def cmd_extract(fmt: str, fd: int, dest: int, max_file: int, only: set[str] | None = None) -> None:
     out = sys.stdout
     cache: dict[str, int] = {}
     files = dirs = total = 0
@@ -159,6 +169,8 @@ def cmd_extract(fmt: str, fd: int, dest: int, max_file: int) -> None:
             skipped.append([name, why])
 
     for name, kind, size, mtime, encrypted, opener in _members(fmt, fd):
+        if only is not None and name not in only:
+            continue
         path = clean_path(name)
         if path is None:
             skip(name, "unsafe path")
@@ -207,6 +219,82 @@ def cmd_extract(fmt: str, fd: int, dest: int, max_file: int) -> None:
                           "skipped": skipped, "skipped_count": skipped_count}, ensure_ascii=False) + "\n")
 
 
+def _progress(out, files: int, total: int, last: float) -> float:
+    now = time.monotonic()
+    if now - last > 0.5:
+        out.write(json.dumps({"files": files, "bytes": total}) + "\n")
+        out.flush()
+        return now
+    return last
+
+
+def _rewrite_zip(fd: int, dest, drop: set[str]) -> tuple[int, int, int]:
+    source = os.fdopen(fd, "rb", closefd=False)
+    out = sys.stdout
+    kept = dropped = total = 0
+    last = 0.0
+    with zipfile.ZipFile(source) as archive, \
+            zipfile.ZipFile(dest, "w", allowZip64=True, strict_timestamps=False) as new:
+        new.comment = archive.comment
+        for info in archive.infolist():
+            name = zip_name(info)
+            if name in drop:
+                dropped += 1
+                continue
+            if info.flag_bits & 0x1:
+                raise ValueError(f"{name} is encrypted")
+            copy = zipfile.ZipInfo(name, date_time=info.date_time)
+            copy.compress_type = info.compress_type
+            copy.create_system = info.create_system
+            copy.external_attr = info.external_attr
+            copy.comment = info.comment
+            if info.is_dir() and not copy.is_dir():
+                copy.filename += "/"
+            if copy.is_dir():
+                new.writestr(copy, b"")
+            else:
+                with archive.open(info) as src, new.open(copy, "w", force_zip64=info.file_size >= 2**31) as dst:
+                    while chunk := src.read(_CHUNK):
+                        dst.write(chunk)
+                        total += len(chunk)
+                        last = _progress(out, kept, total, last)
+            kept += 1
+    return kept, dropped, total
+
+
+def _rewrite_tar(fd: int, dest, drop: set[str], compression: str) -> tuple[int, int, int]:
+    source = os.fdopen(fd, "rb", closefd=False)
+    out = sys.stdout
+    kept = dropped = total = 0
+    last = 0.0
+    options = {"compresslevel": 6} if compression in ("gz", "bz2") else {"preset": 6} if compression == "xz" else {}
+    with tarfile.open(fileobj=source, mode="r:*") as archive, \
+            tarfile.open(fileobj=dest, mode=f"w:{compression}", format=tarfile.PAX_FORMAT, **options) as new:
+        for member in archive:
+            if member.name in drop:
+                dropped += 1
+                continue
+            if member.isreg():
+                new.addfile(member, archive.extractfile(member))
+                total += member.size
+                last = _progress(out, kept, total, last)
+            else:
+                new.addfile(member)
+            kept += 1
+    return kept, dropped, total
+
+
+def cmd_rewrite(fmt: str, fd: int, out_fd: int, drop: set[str], compression: str) -> None:
+    dest = os.fdopen(out_fd, "wb", closefd=False)
+    if fmt == "zip":
+        kept, dropped, total = _rewrite_zip(fd, dest, drop)
+    else:
+        kept, dropped, total = _rewrite_tar(fd, dest, drop, compression)
+    dest.flush()
+    os.fsync(out_fd)
+    sys.stdout.write(json.dumps({"end": True, "kept": kept, "dropped": dropped, "bytes": total}) + "\n")
+
+
 def main() -> int:
     command, fmt, fd = sys.argv[1], sys.argv[2], int(sys.argv[3])
     if fmt not in ("zip", "tar"):
@@ -221,8 +309,18 @@ def main() -> int:
         return cmd_read(fmt, fd, sys.argv[4], int(sys.argv[5]), sys.argv[6:7] == ["partial"])
     if command == "extract":
         max_file = int(sys.argv[5])
+        only = _read_list(int(sys.argv[6])) if len(sys.argv) > 6 else None
         limits.apply(1024, 6 * 3600, allow_files=True, max_file_bytes=max_file + 1024 * 1024)
-        cmd_extract(fmt, fd, int(sys.argv[4]), max_file)
+        cmd_extract(fmt, fd, int(sys.argv[4]), max_file, only)
+        return 0
+    if command == "rewrite":
+        drop = _read_list(int(sys.argv[5]))
+        compression = sys.argv[6]
+        if compression not in ("", "gz", "bz2", "xz") or (fmt == "zip" and compression):
+            print(f"unknown compression {compression}", file=sys.stderr)
+            return 2
+        limits.apply(1024, 6 * 3600, allow_files=True, max_file_bytes=int(sys.argv[7]))
+        cmd_rewrite(fmt, fd, int(sys.argv[4]), drop, compression)
         return 0
     print(f"unknown command {command}", file=sys.stderr)
     return 2
@@ -231,6 +329,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (zipfile.BadZipFile, tarfile.TarError, EOFError, ValueError) as exc:
+    except (zipfile.BadZipFile, tarfile.TarError, EOFError, ValueError, NotImplementedError) as exc:
         print(f"unreadable: {exc}", file=sys.stderr)
         sys.exit(6)

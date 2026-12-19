@@ -2,10 +2,10 @@
 // Follow a job until it ends. Polling for now; server-sent events are planned.
 import { reactive } from 'vue'
 import { api, ApiError } from './api'
-import { formatSize } from './format'
+import { formatCount, formatSize } from './format'
 import { errorText, t } from './i18n'
 import { notify } from './toast'
-import type { ExtractResult, Job, TransferResult } from './types'
+import type { CleanResult, ExtractResult, Job, MergeResult, TransferResult } from './types'
 
 export const FINISHED = new Set(['succeeded', 'failed', 'cancelled'])
 
@@ -78,6 +78,26 @@ function announceExtract(job: Job): void {
   if (r?.skipped_count) notify(t('archive.skipped', { n: r.skipped_count }), 'info', 8000)
 }
 
+function announceClean(job: Job): void {
+  const r = job.result as CleanResult | null
+  if (job.state === 'failed') {
+    notify(`${t('clean.failed')}: ${jobError(job)}`, 'error', 9000)
+    return
+  }
+  notify(t('clean.done', { n: r?.removed ?? 0, old: formatSize(r?.old_size ?? 0), new: formatSize(r?.new_size ?? 0) }), 'success', 8000)
+  if (r?.converted) notify(t('clean.converted', { path: r.path ?? '' }), 'info', 8000)
+}
+
+function announceMerge(job: Job): void {
+  const r = job.result as MergeResult | null
+  if (job.state === 'failed') {
+    notify(`${t('merge.failed')}: ${jobError(job)}`, 'error', 9000)
+    return
+  }
+  notify(t('merge.done', { path: r?.path ?? '', lines: formatCount(r?.lines_out ?? 0), duplicates: formatCount(r?.duplicates ?? 0) }), 'success', 8000)
+  if (r?.skipped_count) notify(t('merge.skipped', { n: r.skipped_count }), 'info', 8000)
+}
+
 export async function cancelJob(id: number): Promise<void> {
   await api.post(`/jobs/${id}/cancel`)
 }
@@ -89,6 +109,14 @@ function announce(job: Job): void {
   }
   if (job.kind === 'extract') {
     announceExtract(job)
+    return
+  }
+  if (job.kind === 'archive_clean') {
+    announceClean(job)
+    return
+  }
+  if (job.kind === 'text_merge') {
+    announceMerge(job)
     return
   }
   const r = job.result as TransferResult | null

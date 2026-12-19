@@ -153,6 +153,13 @@ def _job_payload(s: Session, job: Job) -> dict[str, Any]:
     elif job.kind == "dedupe":
         data.update({"done": len(r.get("done") or []), "skipped": len(r.get("skipped") or []),
                      "bytes": r.get("freed_bytes") or 0})
+    elif job.kind in ("archive_clean", "text_merge"):
+        data.update({k: r.get(k) or 0 for k in ("removed", "old_size", "new_size", "files", "lines_in",
+                                                  "lines_out", "duplicates")})
+        data["path"] = r.get("path") or p.get("path") or ""
+        saved = r.get("error")
+        if isinstance(saved, dict) and saved.get("message"):
+            data["error"] = str(saved["message"])[:500]
     return data
 
 
@@ -235,9 +242,11 @@ def _add_file(payload: dict[str, Any], name: str, size: int) -> dict[str, Any]:
 
 _KINDS = {
     "en": {"index": "Index", "copy": "Copy", "move": "Move", "transfer": "Copy or move", "extract": "Extract",
-           "duplicates": "Find duplicates", "dedupe": "Remove duplicates"},
+           "duplicates": "Find duplicates", "dedupe": "Remove duplicates",
+           "archive_clean": "Remove files from an archive", "text_merge": "Merge text files"},
     "zh": {"index": "建立索引", "copy": "复制", "move": "移动", "transfer": "复制或移动", "extract": "解压",
-           "duplicates": "查找重复文件", "dedupe": "清理重复文件"},
+           "duplicates": "查找重复文件", "dedupe": "清理重复文件",
+           "archive_clean": "删除压缩包里的文件", "text_merge": "合并文本"},
 }
 _WORDS = {
     "en": {
@@ -250,6 +259,8 @@ _WORDS = {
         "duplicates_sum": "{groups} group of duplicates · {size} could be freed"
                           "|{groups} groups of duplicates · {size} could be freed",
         "dedupe_sum": "{done} done, {skipped} left alone · {size} freed",
+        "archive_clean_sum": "{removed} files removed · {old} → {new}",
+        "text_merge_sum": "{files} files · {lines_in} lines → {lines_out} · {duplicates} repeats removed",
         "took": "Took {time}", "error": "Error: {error}",
         "uploads": "📥 {n} file ({size}) arrived in “{name}” through a share link"
                    "|📥 {n} files ({size}) arrived in “{name}” through a share link",
@@ -266,6 +277,8 @@ _WORDS = {
         "extract_sum": "{files} 个文件 · {size}",
         "duplicates_sum": "{groups} 组重复 · 可腾出 {size}",
         "dedupe_sum": "完成 {done}，未处理 {skipped} · 腾出 {size}",
+        "archive_clean_sum": "删掉 {removed} 个文件 · {old} → {new}",
+        "text_merge_sum": "{files} 个文件 · {lines_in} 行 → {lines_out} 行 · 去掉重复 {duplicates} 行",
         "took": "用时 {time}", "error": "错误：{error}",
         "uploads": "📥 有人通过分享链接往「{name}」传了 {n} 个文件（{size}）",
         "more": "…还有 {n} 个", "note": "链接备注：{note}",
@@ -337,6 +350,8 @@ def render(settings, topic: str, payload: dict[str, Any], lang: str) -> tuple[li
         lines.append(_w(lang, "transfer", payload.get("count", 0), src=payload.get("from", ""), dst=dst))
     elif kind == "extract":
         lines.append(f"{location} / {payload.get('path', '')} → {payload.get('dest') or '/'}")
+    elif kind in ("archive_clean", "text_merge"):
+        lines.append(f"{location} / {payload.get('path', '')}")
     elif kind == "index":
         where = f"{location} / {payload['path']}" if payload.get("path") else _w(lang, "whole", location=location)
         how = [_w(lang, k) for k in ("scheduled", "quick") if payload.get(k)]
@@ -357,6 +372,13 @@ def render(settings, topic: str, payload: dict[str, Any], lang: str) -> tuple[li
         elif kind == "dedupe":
             lines.append(_w(lang, "dedupe_sum", done=payload.get("done", 0), skipped=payload.get("skipped", 0),
                             size=format_size(payload.get("bytes"))))
+        elif kind == "archive_clean":
+            lines.append(_w(lang, "archive_clean_sum", removed=_num(payload.get("removed")),
+                            old=format_size(payload.get("old_size")), new=format_size(payload.get("new_size"))))
+        elif kind == "text_merge":
+            lines.append(_w(lang, "text_merge_sum", files=_num(payload.get("files")),
+                            lines_in=_num(payload.get("lines_in")), lines_out=_num(payload.get("lines_out")),
+                            duplicates=_num(payload.get("duplicates"))))
     moved = payload.get("done") or payload.get("failed") or payload.get("skipped")
     if kind == "transfer" and state != "cancelled" and moved:
         lines.append(_w(lang, "transfer_sum", done=payload.get("done", 0), skipped=payload.get("skipped", 0),

@@ -284,10 +284,72 @@ A user can have 500 favourites (`409 too_many`); the newest 100 recent files are
 The web interface adds a file to the recent list when it is shown for a moment, edited or
 downloaded.
 
+## Choosing files inside archives
+
+Extracting and removing files take the same rules: `extensions` (`["txt", "jpg"]`, a file
+whose name ends with one) and `patterns`, any of which may match, case ignored. A pattern
+without `/` matches the name of a file or folder at any depth (`*.url`, `__MACOSX`,
+`Thumbs.db`); one with `/` matches the whole path from the top (`docs/old/*`,
+`ads/readme.txt`); one ending in `/` matches only folders. `*`, `?` and `[abc]` work as in
+the shell. A folder that matches takes everything below it, also when the archive does
+not list the folder itself. At most 200 rules of 512 characters each.
+
+```bash
+# Extract only the text files and pictures, all side by side in a new folder
+curl -H "$H" -H "Content-Type: application/json" -d '{"path": "in/photos.zip",
+  "extensions": ["txt", "jpg", "png"], "flatten": true}' $DIRHIVE/api/locations/1/extract
+
+# Remove the ads and clutter: a new archive is written and checked, the original goes to the trash
+curl -H "$H" -H "Content-Type: application/json" -d '{"path": "in/photos.zip",
+  "extensions": ["url", "html"], "patterns": ["__MACOSX", "广告/"]}' $DIRHIVE/api/locations/1/archive/clean
+```
+
+Extraction without rules takes everything, as before; with rules that choose no file the
+job fails with `no_match`. `flatten` puts every file straight into the target, numbering
+names that are taken ("readme (2).txt").
+
+`archive/clean` needs at least one rule (`400 no_rules`). zip and tar archives are copied
+entry by entry without what the rules choose (zip names are then stored as UTF-8, tar
+keeps its compression); 7z archives are rewritten by 7-Zip. RAR and split archives cannot
+be changed, so the entries that stay are extracted and packed again as `convert_to` (`7z`,
+the default, or `zip`); links and special files are then left out. The new archive is
+listed before anything is replaced and must hold exactly the files that stay
+(`verify_failed` otherwise, and nothing changes). With `replace` (the default) every
+volume of the original goes to the trash and the new archive takes its name (or
+`name.7z`); with `"replace": false` the new one is saved next to it as "name (2).zip". The
+job fails with `nothing_left` when no file would stay and `encrypted_archive` for
+encrypted archives. Its result has `path`, `removed`, `removed_bytes`, `kept`,
+`old_size`, `new_size`, `converted` and `trashed`. Both need write access.
+
+## Merging text files
+
+```bash
+# Merge two files and a folder's .txt files (with its subfolders), removing repeated lines
+curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["lists/a.txt", "lists/b.txt", "more"],
+  "dest": "lists", "name": "all.txt", "dedupe": true, "ignore_case": true, "trim": true,
+  "drop_empty": true}' $DIRHIVE/api/locations/1/text/merge
+
+# One file: its repeated lines removed, into a new file
+curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["lists/a.txt"], "name": "a.txt"}' \
+  $DIRHIVE/api/locations/1/text/merge          # -> lists/a (2).txt
+```
+
+Files are read in the order given, a folder's files (`extensions`, default `["txt"]`;
+`["*"]` for all; `recursive`, default true) sorted by path. Each is decoded on its own
+(UTF-8, UTF-16 with a byte order mark, otherwise GB18030); files that look binary are
+skipped and listed in the result. The result is a new UTF-8 file in `dest` (default: the
+folder of the first path) with `newline` `lf` (default) or `crlf`; a taken name gets a
+number and nothing is replaced. `dedupe` (default true) keeps the first copy of each line,
+`ignore_case` compares without case, `trim` removes spaces at both ends of each line,
+`drop_empty` removes empty lines, `headers` starts each file's part with
+`==> path <==`. Line order is kept. Large inputs are deduplicated through bucket files in
+the data folder, which needs about twice the input size free. The result has `path`,
+`files`, `lines_in`, `lines_out`, `duplicates`, `empty`, `encodings` and `skipped`.
+
 ## Jobs
 
-Long work (indexing, copies and moves between disks or locations, extraction, duplicate
-searches) runs as jobs. Starting one answers `202` with `{"job": {...}}` (and
+Long work (indexing, copies and moves between disks or locations, extraction, removing
+files from archives, merging text files, duplicate searches) runs as jobs. Starting one answers `202` with `{"job": {...}}` (and
 `"existing": true` when the same work was already queued or running); follow it with
 `GET /api/jobs/{id}` (state `queued`, `running`, `succeeded`, `failed` or `cancelled`,
 plus `progress` and, at the end, `result`), stop it with `POST /api/jobs/{id}/cancel`.
