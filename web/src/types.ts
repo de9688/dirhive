@@ -220,6 +220,8 @@ export interface Job {
     action?: 'trash' | 'link'
     paths?: string[]
     name?: string
+    a?: string[]
+    b?: string[]
   }
   result: Record<string, unknown> | null
   error: string
@@ -345,7 +347,45 @@ export interface MergeResult {
   lines_out?: number
   duplicates?: number
   empty?: number
+  no_column?: number
+  filtered?: number
+  by_length?: number
+  replaced?: number
   skipped?: [string, string][]
+  skipped_count?: number
+  error?: { code: string; message: string }
+}
+
+export interface SplitResult {
+  path?: string
+  files?: number
+  names?: string[]
+  lines?: number
+  bytes?: number
+  error?: { code: string; message: string }
+}
+
+export interface CompareResult {
+  path?: string
+  mode?: 'only_a' | 'both' | 'only_b'
+  lines_a?: number
+  lines_b?: number
+  lines_out?: number
+  duplicates?: number
+  skipped_count?: number
+  error?: { code: string; message: string }
+}
+
+export interface StatsResult {
+  files?: number
+  bytes?: number
+  lines?: number
+  empty?: number
+  distinct?: number
+  repeated?: number
+  longest?: number
+  average?: number
+  top?: [string, number][]
   skipped_count?: number
   error?: { code: string; message: string }
 }

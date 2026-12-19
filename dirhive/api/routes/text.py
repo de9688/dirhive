@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 DirHive contributors
-"""Merging text files and removing repeated lines (a background job, see textmerge.py)."""
+"""Merging, tidying, splitting, comparing and counting text files (background jobs, see
+textmerge.py and texttools.py)."""
 
 from __future__ import annotations
 
@@ -12,7 +13,8 @@ from sqlalchemy.orm import Session
 
 from ...jobs import enqueue
 from ...paths import normalize, split
-from ...textmerge import TEXT_MERGE
+from ...textmerge import TEXT_MERGE, check_steps
+from ...texttools import MAX_PARTS, MAX_TOP, TEXT_COMPARE, TEXT_SPLIT, TEXT_STATS
 from ..deps import Principal, audit, db_session, load_location, principal
 from ..errors import ApiError
 from ..out import job_out
@@ -20,35 +22,151 @@ from .files import _name
 
 router = APIRouter(prefix="/api/locations", tags=["files"])
 
+Text = Field(default="", max_length=1000)
 
-class MergeIn(BaseModel):
+
+class ColumnIn(BaseModel):
+    separator: str = Field(min_length=1, max_length=20)  # ":", "----", "\t", ","
+    fields: str = Field(min_length=1, max_length=200)  # "2", "1,3", "2-4", "3-"
+
+
+class ReplaceIn(BaseModel):
+    find: str = Field(min_length=1, max_length=1000)
+    to: str = Text
+    regex: bool = False
+    ignore_case: bool = False
+
+
+class FilterIn(BaseModel):
+    mode: Literal["keep", "drop"] = "keep"  # keep the lines with any of the words, or drop them
+    words: list[str] = Field(default_factory=list, max_length=200)
+    regex: bool = False
+    ignore_case: bool = True
+
+
+class Sources(BaseModel):
+    recursive: bool = True  # folders: also their subfolders
+    extensions: list[str] = Field(default_factory=lambda: ["txt"], max_length=50)  # files taken from folders
+
+
+class MergeIn(Sources):
     paths: list[str] = Field(min_length=1, max_length=10_000)  # files and folders, in order
     dest: str | None = None  # default: the folder of the first path
     name: str = Field(min_length=1, max_length=255)  # a taken name gets a number
-    recursive: bool = True  # folders: also their subfolders
-    extensions: list[str] = Field(default_factory=lambda: ["txt"], max_length=50)  # files taken from folders
-    dedupe: bool = True  # remove repeated lines, keeping the first
-    ignore_case: bool = False  # "ABC" and "abc" are repeats
     trim: bool = False  # remove spaces at the start and end of lines
+    column: ColumnIn | None = None  # keep only some columns
+    replace: list[ReplaceIn] = Field(default_factory=list, max_length=20)
+    filter: FilterIn | None = None
+    min_length: int | None = Field(default=None, ge=0, le=1_000_000)
+    max_length: int | None = Field(default=None, ge=0, le=1_000_000)
     drop_empty: bool = False  # remove empty lines (also lines of only spaces)
-    headers: bool = False  # start each file's part with "==> path <=="
+    dedupe: bool = True  # remove repeated lines, keeping the first
+    ignore_case: bool = False  # "ABC" and "abc" are repeats (and sort together)
+    sort: Literal["none", "asc", "desc"] = "none"
+    sort_numeric: bool = False  # lines starting with a number sort by it
+    headers: bool = False  # start each file's part with "==> path <==" (not when sorting)
     newline: Literal["lf", "crlf"] = "lf"
+
+
+class SplitIn(BaseModel):
+    path: str
+    by: Literal["lines", "bytes", "parts"] = "lines"
+    count: int = Field(ge=1, le=1 << 50)  # lines or bytes a part, or how many parts
+    dest: str | None = None  # default: the file's folder
+    name: str | None = Field(default=None, max_length=255)  # the new folder; default "stem (split)"
+
+
+class CompareIn(Sources):
+    a: list[str] = Field(min_length=1, max_length=10_000)
+    b: list[str] = Field(min_length=1, max_length=10_000)
+    mode: Literal["only_a", "both", "only_b"] = "only_a"
+    ignore_case: bool = False
+    trim: bool = True
+    dedupe: bool = True
+    dest: str | None = None  # default: the folder of the first file kept from
+    name: str = Field(min_length=1, max_length=255)
+    newline: Literal["lf", "crlf"] = "lf"
+
+
+class StatsIn(Sources):
+    paths: list[str] = Field(min_length=1, max_length=10_000)
+    ignore_case: bool = False
+    trim: bool = False
+    top: int = Field(default=20, ge=1, le=MAX_TOP)
+
+
+def _paths(raw: list[str]) -> list[str]:
+    paths = [normalize(x) for x in raw]
+    if any(not x for x in paths) and len(paths) > 1:
+        raise ApiError(400, "invalid_path", "the location root cannot be taken with other paths")
+    return paths
+
+
+def _start(request: Request, s: Session, p: Principal, location, kind: str, params: dict, action: str,
+           target: str, details: dict):
+    job = enqueue(s, kind, params, location_id=location.id, created_by=p.user.id)
+    audit(request, s, action, p.user, target_type="path", target_id=f"{location.id}:{target}",
+          details={**details, "job_id": job.id})
+    s.commit()
+    return job_out(job)
 
 
 @router.post("/{location_id}/text/merge", status_code=202)
 def start_merge(location_id: int, body: MergeIn, request: Request,
                 p: Principal = Depends(principal), s: Session = Depends(db_session)):
     """Merge text files (and the text files in folders) into a new UTF-8 file, in the
-    background; one file with ``dedupe`` removes its repeated lines into a new file."""
+    background, tidying the lines on the way; one file gives a tidied copy of it."""
     location, _ = load_location(s, p, location_id, "write")
-    paths = [normalize(x) for x in body.paths]
-    if any(not x for x in paths) and len(paths) > 1:
-        raise ApiError(400, "invalid_path", "the location root cannot be merged with other paths")
+    paths = _paths(body.paths)
     dest = normalize(body.dest) if body.dest is not None else split(paths[0])[0]
     params = {"location_id": location.id, "paths": paths, "dest": dest, "name": _name(body.name),
               **body.model_dump(exclude={"paths", "dest", "name"})}
-    job = enqueue(s, TEXT_MERGE, params, location_id=location.id, created_by=p.user.id)
-    audit(request, s, "file.text_merge", p.user, target_type="path", target_id=f"{location.id}:{dest}",
-          details={"count": len(paths), "name": params["name"], "dedupe": body.dedupe, "job_id": job.id})
-    s.commit()
-    return job_out(job)
+    try:
+        check_steps(params)
+    except ValueError as exc:
+        raise ApiError(400, "bad_steps", str(exc)) from exc
+    return _start(request, s, p, location, TEXT_MERGE, params, "file.text_merge", dest,
+                  {"count": len(paths), "name": params["name"], "dedupe": body.dedupe, "sort": body.sort})
+
+
+@router.post("/{location_id}/text/split", status_code=202)
+def start_split(location_id: int, body: SplitIn, request: Request,
+                p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """Cut a text file between lines into a new folder of numbered files."""
+    location, _ = load_location(s, p, location_id, "write")
+    path = normalize(body.path)
+    if not path:
+        raise ApiError(400, "invalid_path", "choose a file")
+    if body.by == "parts" and body.count > MAX_PARTS:
+        raise ApiError(400, "bad_split", f"at most {MAX_PARTS} parts")
+    params = {"location_id": location.id, "path": path, "by": body.by, "count": body.count,
+              "dest": normalize(body.dest) if body.dest is not None else split(path)[0],
+              "name": _name(body.name) if body.name else None}
+    return _start(request, s, p, location, TEXT_SPLIT, params, "file.text_split", path,
+                  {"by": body.by, "count": body.count})
+
+
+@router.post("/{location_id}/text/compare", status_code=202)
+def start_compare(location_id: int, body: CompareIn, request: Request,
+                  p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """The lines of A not in B (``only_a``), in both, or of B not in A, into a new file."""
+    location, _ = load_location(s, p, location_id, "write")
+    a, b = _paths(body.a), _paths(body.b)
+    first = b if body.mode == "only_b" else a
+    dest = normalize(body.dest) if body.dest is not None else split(first[0])[0]
+    params = {"location_id": location.id, "a": a, "b": b, "dest": dest, "name": _name(body.name),
+              **body.model_dump(exclude={"a", "b", "dest", "name"})}
+    return _start(request, s, p, location, TEXT_COMPARE, params, "file.text_compare", dest,
+                  {"a": len(a), "b": len(b), "mode": body.mode, "name": params["name"]})
+
+
+@router.post("/{location_id}/text/stats", status_code=202)
+def start_stats(location_id: int, body: StatsIn, request: Request,
+                p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """Count the lines of text files: how many, how many different, which repeat most
+    (reads whole files in the background, so like the duplicate scan it needs write access)."""
+    location, _ = load_location(s, p, location_id, "write")
+    paths = _paths(body.paths)
+    params = {"location_id": location.id, "paths": paths, **body.model_dump(exclude={"paths"})}
+    return _start(request, s, p, location, TEXT_STATS, params, "file.text_stats", paths[0],
+                  {"count": len(paths)})

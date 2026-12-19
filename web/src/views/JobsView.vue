@@ -9,7 +9,7 @@ import { hasKey, t } from '../i18n'
 import { FINISHED, jobProgress, jobError } from '../jobs'
 import { can, locationById, refreshLocations, session } from '../session'
 import { notifyError } from '../toast'
-import type { CleanResult, ExtractResult, Job, JobEvent, JobState, MergeResult, Page, TransferResult } from '../types'
+import type { CleanResult, CompareResult, ExtractResult, Job, JobEvent, JobState, MergeResult, Page, SplitResult, StatsResult, TransferResult } from '../types'
 
 const STATES: JobState[] = ['queued', 'running', 'succeeded', 'failed', 'cancelled']
 const jobs = ref<Job[]>([])
@@ -102,6 +102,11 @@ function target(job: Job): string {
   if (job.kind === 'text_merge') {
     return t('jobs.mergeTarget', { n: job.params.paths?.length ?? 0, to: `${locName(job.location_id)} / ${job.params.dest ? `${job.params.dest}/` : ''}${job.params.name}` })
   }
+  if (job.kind === 'text_split') return `${locName(job.location_id)} / ${job.params.path}`
+  if (job.kind === 'text_compare') {
+    return t('jobs.compareTarget', { a: job.params.a?.length ?? 0, b: job.params.b?.length ?? 0, to: `${locName(job.location_id)} / ${job.params.dest ? `${job.params.dest}/` : ''}${job.params.name}` })
+  }
+  if (job.kind === 'text_stats') return t('jobs.statsTarget', { n: job.params.paths?.length ?? 0, loc: locName(job.location_id) })
   if (job.kind === 'transfer') {
     const to = `${locName(job.params.target_location_id)} / ${job.params.target ?? ''}`
     return t('jobs.transferTarget', { n: job.params.paths?.length ?? 0, from: locName(job.params.source_location_id), to })
@@ -143,6 +148,22 @@ function summary(job: Job): string {
     const m = job.result as MergeResult | null
     if (!m || job.state !== 'succeeded') return ''
     return t('jobs.mergeSummary', { files: formatCount(m.files ?? 0), lines: formatCount(m.lines_out ?? 0), duplicates: formatCount(m.duplicates ?? 0) })
+  }
+  if (job.kind === 'text_split') {
+    const r = job.result as SplitResult | null
+    if (!r || job.state !== 'succeeded') return ''
+    return t('jobs.splitSummary', { n: formatCount(r.files ?? 0), lines: formatCount(r.lines ?? 0), path: r.path ?? '' })
+  }
+  if (job.kind === 'text_compare') {
+    const r = job.result as CompareResult | null
+    if (!r || job.state !== 'succeeded') return ''
+    return t('jobs.compareSummary', { a: formatCount(r.lines_a ?? 0), b: formatCount(r.lines_b ?? 0), out: formatCount(r.lines_out ?? 0) })
+  }
+  if (job.kind === 'text_stats') {
+    const r = job.result as StatsResult | null
+    if (!r || job.state !== 'succeeded') return ''
+    const top = r.top?.[0] ? ` · ${t('jobs.statsTop', { line: r.top[0][0].slice(0, 40), n: formatCount(r.top[0][1]) })}` : ''
+    return t('jobs.statsSummary', { lines: formatCount(r.lines ?? 0), distinct: formatCount(r.distinct ?? 0), repeated: formatCount(r.repeated ?? 0) }) + top
   }
   if (job.kind === 'duplicates' || job.kind === 'dedupe') {
     const d = job.result as { groups?: number; wasted_bytes?: number; done?: string[]; skipped?: unknown[]; freed_bytes?: number } | null

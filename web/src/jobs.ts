@@ -5,7 +5,7 @@ import { api, ApiError } from './api'
 import { formatCount, formatSize } from './format'
 import { errorText, t } from './i18n'
 import { notify } from './toast'
-import type { CleanResult, ExtractResult, Job, MergeResult, TransferResult } from './types'
+import type { CleanResult, CompareResult, ExtractResult, Job, MergeResult, SplitResult, TransferResult } from './types'
 
 export const FINISHED = new Set(['succeeded', 'failed', 'cancelled'])
 
@@ -98,6 +98,24 @@ function announceMerge(job: Job): void {
   if (r?.skipped_count) notify(t('merge.skipped', { n: r.skipped_count }), 'info', 8000)
 }
 
+function announceSplit(job: Job): void {
+  const r = job.result as SplitResult | null
+  if (job.state === 'failed') {
+    notify(`${t('split.failed')}: ${jobError(job)}`, 'error', 9000)
+    return
+  }
+  notify(t('split.done', { path: r?.path ?? '', n: formatCount(r?.files ?? 0) }), 'success', 8000)
+}
+
+function announceCompare(job: Job): void {
+  const r = job.result as CompareResult | null
+  if (job.state === 'failed') {
+    notify(`${t('compare.failed')}: ${jobError(job)}`, 'error', 9000)
+    return
+  }
+  notify(t('compare.done', { path: r?.path ?? '', lines: formatCount(r?.lines_out ?? 0) }), 'success', 8000)
+}
+
 export async function cancelJob(id: number): Promise<void> {
   await api.post(`/jobs/${id}/cancel`)
 }
@@ -117,6 +135,14 @@ function announce(job: Job): void {
   }
   if (job.kind === 'text_merge') {
     announceMerge(job)
+    return
+  }
+  if (job.kind === 'text_split') {
+    announceSplit(job)
+    return
+  }
+  if (job.kind === 'text_compare') {
+    announceCompare(job)
     return
   }
   const r = job.result as TransferResult | null

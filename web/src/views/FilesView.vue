@@ -16,7 +16,7 @@ import PreviewModal from '../components/PreviewModal.vue'
 import PromptDialog from '../components/PromptDialog.vue'
 import ShareDialog from '../components/ShareDialog.vue'
 import TextEditor from '../components/TextEditor.vue'
-import TextMergeDialog, { type MergeOptions } from '../components/TextMergeDialog.vue'
+import TextToolsDialog, { type TextTool } from '../components/TextToolsDialog.vue'
 import { formatCount, formatDate, formatSize, joinPath } from '../format'
 import { errorText, hasKey, t } from '../i18n'
 import { cancelJob, FINISHED, followJob, jobProgress, onTransferEnd, trackTransfer, transfers } from '../jobs'
@@ -356,6 +356,8 @@ function transferLabel(job: Job): string {
   if (job.kind === 'extract') return `${t('archive.extracting')} ${name} · ${amount}`
   if (job.kind === 'archive_clean') return `${t('clean.running')} ${name}`
   if (job.kind === 'text_merge') return `${t('merge.running')} ${String(job.params.name ?? '')} · ${amount}`
+  if (job.kind === 'text_compare') return `${t('compare.running')} ${String(job.params.name ?? '')} · ${amount}`
+  if (job.kind === 'text_split') return `${t('split.running')} ${name} · ${amount}`
   return `${t(job.params.op === 'move' ? 'files.moving' : 'files.copying')} · ${amount}`
 }
 
@@ -435,13 +437,11 @@ async function startClean(entry: Entry, options: CleanOptions) {
 const mergeable = computed(() => selectedEntries.value.length > 0
   && selectedEntries.value.every((e) => e.kind === 'dir' || (e.kind === 'file' && e.preview === 'text')))
 
-async function startMerge(entries: Entry[], options: MergeOptions) {
-  const job = await api.post<Job>(`/locations/${locationId.value}/text/merge`, {
-    paths: entries.map((e) => e.path), dest: path.value, ...options,
-  })
+async function startText(tool: Exclude<TextTool, 'stats'>, body: Record<string, unknown>) {
+  const job = await api.post<Job>(`/locations/${locationId.value}/text/${tool}`, body)
   trackTransfer(job)
   selected.value = new Set()
-  notify(t('merge.started'), 'info')
+  notify(t(`textTools.started.${tool}`), 'info')
 }
 
 function openTile(event: MouseEvent, entry: Entry, index: number) {
@@ -658,7 +658,7 @@ function goUp() {
     </div>
 
     <div v-for="tr in transfers.items" :key="tr.id" class="notice">
-      <Icon :name="tr.kind === 'extract' || tr.kind === 'archive_clean' ? 'archive' : tr.kind === 'text_merge' ? 'file' : tr.params.op === 'move' ? 'move' : 'copy'" :size="17" />
+      <Icon :name="tr.kind === 'extract' || tr.kind === 'archive_clean' ? 'archive' : tr.kind.startsWith('text_') ? 'file' : tr.params.op === 'move' ? 'move' : 'copy'" :size="17" />
       <div class="grow stack" style="gap: 6px; min-width: 0">
         <div class="ellipsis">
           {{ transferLabel(tr) }}
@@ -679,7 +679,7 @@ function goUp() {
       <span class="grow" />
       <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="extracting = single"><Icon name="archive" :size="15" />{{ t('archive.extract') }}</button>
       <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="cleaning = single"><Icon name="trash" :size="15" />{{ t('clean.button') }}</button>
-      <button v-if="mergeable && canWrite" class="btn btn-sm" @click="merging = selectedEntries"><Icon name="file" :size="15" />{{ t(single && single.kind === 'file' ? 'merge.buttonOne' : 'merge.button') }}</button>
+      <button v-if="mergeable && canWrite" class="btn btn-sm" @click="merging = selectedEntries"><Icon name="file" :size="15" />{{ t('textTools.button') }}</button>
       <button v-if="single && single.preview === 'text' && canWrite" class="btn btn-sm" @click="edit(single)"><Icon name="edit" :size="15" />{{ t('editor.edit') }}</button>
       <button v-if="single && single.kind === 'file'" class="btn btn-sm" @click="download(single)"><Icon name="download" :size="15" />{{ t('files.download') }}</button>
       <button v-else class="btn btn-sm" @click="downloadZip"><Icon name="download" :size="15" />{{ t('files.downloadZip') }}</button>
@@ -834,10 +834,12 @@ function goUp() {
     :action="(options: CleanOptions) => startClean(cleaning!, options)"
     @close="cleaning = null"
   />
-  <TextMergeDialog
+  <TextToolsDialog
     v-if="merging"
+    :location-id="locationId"
     :entries="merging"
-    :action="(options: MergeOptions) => startMerge(merging!, options)"
+    :folder="path"
+    :action="startText"
     @close="merging = null"
   />
   <PreviewModal
