@@ -17,6 +17,7 @@ import PromptDialog from '../components/PromptDialog.vue'
 import ShareDialog from '../components/ShareDialog.vue'
 import TextEditor from '../components/TextEditor.vue'
 import TextToolsDialog, { type TextTool } from '../components/TextToolsDialog.vue'
+import ToolsMenu, { type ToolItem } from '../components/ToolsMenu.vue'
 import PackDialog, { type PackOptions } from '../components/PackDialog.vue'
 import AddToArchiveDialog, { type AddOptions } from '../components/AddToArchiveDialog.vue'
 import ConvertArchiveDialog from '../components/ConvertArchiveDialog.vue'
@@ -509,6 +510,69 @@ function renameInside(target: { entry: Entry; path: string }, name: string): Pro
 /** Archives in this folder the selection could be added to. */
 const archivesHere = computed(() => items.value.filter((e) => e.kind === 'file' && e.archive))
 
+// -- the tools menus -------------------------------------------------------------------------
+
+const TEXT_TABS: Exclude<TextTool, never>[] = ['merge', 'structure', 'split', 'compare', 'join', 'append', 'stats']
+const textStart = ref<TextTool>('merge')
+const plainChoice = computed(() => selectedEntries.value.every((e) => e.kind === 'file' || e.kind === 'dir'))
+
+/** Why a text tool cannot be used with what is chosen ('' when it can). With nothing
+ *  chosen, the tools that take a folder work on the folder shown. */
+function textBlocked(tab: TextTool): string {
+  if (!canWrite.value) return t('tools.needWrite')
+  const n = selected.value.size ? textChoice.value.length : 1
+  if (selected.value.size && !n) return t('tools.needText')
+  if (tab === 'split' && !(single.value?.kind === 'file' && single.value.preview === 'text')) return t('tools.needOneText')
+  if ((tab === 'compare' || tab === 'join' || tab === 'append') && (!selected.value.size || n < 2)) return t('tools.needTwo')
+  if (tab === 'append' && !textChoice.value.some((e) => e.kind === 'file')) return t('tools.needTwo')
+  return ''
+}
+
+function archiveBlocked(key: string): string {
+  if (!canWrite.value) return t('tools.needWrite')
+  if (key === 'pack') return selected.value.size && plainChoice.value ? '' : t('tools.needFiles')
+  if (key === 'addTo') {
+    if (!selected.value.size || !plainChoice.value) return t('tools.needFiles')
+    return archivesHere.value.some((a) => !selected.value.has(a.path)) ? '' : t('tools.needArchiveHere')
+  }
+  return single.value?.archive ? '' : t('tools.needArchive')
+}
+
+const ARCHIVE_TOOLS = ['extract', 'open', 'clean', 'convert', 'pack', 'addTo'] as const
+const archiveItems = computed<ToolItem[]>(() => ARCHIVE_TOOLS.map((key) => ({
+  key: `archive:${key}`, group: t('tools.archives'), label: t(`tools.archive.${key}`), desc: t(`tools.archive.${key}Desc`),
+  disabled: archiveBlocked(key) || undefined,
+})))
+const textItems = computed<ToolItem[]>(() => TEXT_TABS.map((tab) => ({
+  key: `text:${tab}`, group: t('tools.text'), label: t(`textTools.tab.${tab}`), desc: t(`textTools.about.${tab}`),
+  disabled: textBlocked(tab) || undefined,
+})))
+const allTools = computed(() => [...textItems.value, ...archiveItems.value])
+
+function runTool(key: string) {
+  const [kind, name] = key.split(':')
+  if (kind === 'text') {
+    textStart.value = name as TextTool
+    if (selected.value.size) {
+      mergingLeftOut.value = selectedEntries.value.length - textChoice.value.length
+      merging.value = textChoice.value
+    } else {
+      // Nothing chosen: the folder shown.
+      mergingLeftOut.value = 0
+      const here = { path: path.value, name: segments.value.at(-1) ?? location.value?.name ?? '', kind: 'dir', size: 0 }
+      merging.value = [here as Entry]
+    }
+    return
+  }
+  const entry = single.value
+  if (name === 'extract' && entry) { extractPicked.value = []; extracting.value = entry }
+  else if (name === 'open' && entry) archiveOpen.value = entry
+  else if (name === 'clean' && entry) cleaning.value = entry
+  else if (name === 'convert' && entry) converting.value = entry
+  else if (name === 'pack') packing.value = selectedEntries.value
+  else if (name === 'addTo') adding.value = selectedEntries.value
+}
+
 async function startPack(entries: Entry[], options: PackOptions) {
   const job = await api.post<Job>(`/locations/${locationId.value}/archive/create`, {
     paths: entries.map((e) => e.path), dest: path.value, ...options,
@@ -696,9 +760,10 @@ function goUp() {
       <router-link class="btn icon-btn" :title="t('nav.space')" :to="{ name: 'space', params: { id: locationId, path: segments } }">
         <Icon name="pie" :size="17" />
       </router-link>
-      <button class="btn icon-btn" :title="t('files.selectByType')" :aria-label="t('files.selectByType')" :disabled="!items.length" @click="pickingByType = true">
-        <Icon name="check" :size="17" />
+      <button class="btn" :title="t('files.selectByType')" :disabled="!items.length" @click="pickingByType = true">
+        <Icon name="check" :size="17" />{{ t('files.selectByTypeShort') }}
       </button>
+      <ToolsMenu :label="t('tools.button')" icon="menu" :items="allTools" @pick="runTool" />
       <button v-if="canRefresh" class="btn icon-btn" :title="t('files.refresh')" :disabled="!!job" @click="refreshFolder">
         <Icon name="refresh" :size="17" />
       </button>
@@ -762,12 +827,8 @@ function goUp() {
       <button class="btn btn-sm btn-ghost" @click="selected = new Set()">{{ t('files.clearSelection') }}</button>
       <button v-if="allSelected && cursor" class="btn btn-sm btn-ghost" :disabled="loadingAll" @click="selectEverything()">{{ loadingAll ? t('common.loading') : t('files.selectWholeFolder') }}</button>
       <span class="grow" />
-      <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="extractPicked = []; extracting = single"><Icon name="archive" :size="15" />{{ t('archive.extract') }}</button>
-      <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="cleaning = single"><Icon name="trash" :size="15" />{{ t('clean.button') }}</button>
-      <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="converting = single"><Icon name="archive" :size="15" />{{ t('convert.button') }}</button>
-      <button v-if="canWrite && selectedEntries.every((e) => e.kind === 'file' || e.kind === 'dir')" class="btn btn-sm" @click="packing = selectedEntries"><Icon name="archive" :size="15" />{{ t('pack.button') }}</button>
-      <button v-if="canWrite && archivesHere.some((a) => !selected.has(a.path)) && selectedEntries.every((e) => e.kind === 'file' || e.kind === 'dir')" class="btn btn-sm" @click="adding = selectedEntries"><Icon name="plus" :size="15" />{{ t('addArchive.button') }}</button>
-      <button v-if="mergeable && canWrite" class="btn btn-sm" @click="mergingLeftOut = selectedEntries.length - textChoice.length; merging = textChoice"><Icon name="file" :size="15" />{{ t('textTools.button') }}</button>
+      <ToolsMenu v-if="canWrite && archiveItems.some((i) => !i.disabled)" small icon="archive" :label="t('tools.archiveMenu')" :items="archiveItems" @pick="runTool" />
+      <ToolsMenu v-if="canWrite && mergeable" small icon="file" :label="t('textTools.button')" :items="textItems" @pick="runTool" />
       <button v-if="single && single.preview === 'text' && canWrite" class="btn btn-sm" @click="edit(single)"><Icon name="edit" :size="15" />{{ t('editor.edit') }}</button>
       <button v-if="single && single.kind === 'file'" class="btn btn-sm" @click="download(single)"><Icon name="download" :size="15" />{{ t('files.download') }}</button>
       <button v-else class="btn btn-sm" @click="downloadZip"><Icon name="download" :size="15" />{{ t('files.downloadZip') }}</button>
@@ -981,6 +1042,7 @@ function goUp() {
     :entries="merging"
     :folder="path"
     :left-out="mergingLeftOut"
+    :start="textStart"
     :action="startText"
     @close="merging = null"
   />

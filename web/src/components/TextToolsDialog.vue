@@ -22,6 +22,8 @@ const props = defineProps<{
   folder: string
   /** Chosen files that are not text, left out. */
   leftOut?: number
+  /** The tab to open with. */
+  start?: TextTool
   /** Starts a job that writes files; the dialog closes when it is queued. */
   action: (tool: Exclude<TextTool, 'stats' | 'structure'>, body: Record<string, unknown>) => Promise<void>
 }>()
@@ -35,7 +37,7 @@ const tools = computed<TextTool[]>(() => [
   ...(pair.value ? ['compare' as const, 'join' as const] : []),
   ...(pair.value && props.entries.some((e) => e.kind === 'file') ? ['append' as const] : []), 'stats',
 ])
-const tool = ref<TextTool>('merge')
+const tool = ref<TextTool>(props.start && tools.value.includes(props.start) ? props.start : 'merge')
 const busy = ref(false)
 const error = ref('')
 
@@ -175,7 +177,7 @@ async function detect() {
     if (run === detectRun) detecting.value = false
   }
 }
-watch(() => [tool.value, structure.sepChoice], () => { if (tool.value === 'structure') void detect() })
+watch(() => [tool.value, structure.sepChoice], () => { if (tool.value === 'structure') void detect() }, { immediate: true })
 const pct = (share: number) => `${Math.round(share * 1000) / 10}%`
 const sepName = (s: string | null) => (s === null ? '' : s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
 
@@ -412,7 +414,12 @@ async function deletePreset() {
   }
 }
 
-const title = computed(() => (single.value ? t('textTools.titleOne', { name: single.value.name }) : t('textTools.title', { n: formatCount(props.entries.length) })))
+const title = computed(() => {
+  if (single.value) return t('textTools.titleOne', { name: single.value.name })
+  const one = props.entries.length === 1 ? props.entries[0] : null
+  if (one?.kind === 'dir') return t('textTools.titleFolder', { name: one.name || '/' })
+  return t('textTools.title', { n: formatCount(props.entries.length) })
+})
 </script>
 
 <template>
@@ -423,6 +430,7 @@ const title = computed(() => (single.value ? t('textTools.titleOne', { name: sin
           {{ t(`textTools.tab.${k}`) }}
         </button>
       </div>
+      <p class="tt-about">{{ t(`textTools.about.${tool}`) }}</p>
 
       <form id="text-tools-form" class="stack" @submit.prevent="submit">
         <div class="tt-row">

@@ -8,6 +8,11 @@ upgrades the database).
 
 ### Archives and text files
 
+- The tools are easier to find: a **Tools** menu on the file page lists every text and
+  archive tool with a line on what it does, greys out the ones that cannot be used yet and
+  says what to tick first; with nothing ticked, the text tools work on the folder shown. In
+  the selection bar the archive and text tools are grouped into two menus, each text tool
+  tab has a line on what it does, and "Select by type" has a label.
 - Extract or remove the lines of one structure, such as `address|account|password`
   (`structure` in the merge), optionally writing only some of the columns. The separator
   and number of columns are found from the first lines (`POST .../text/detect`), shown
