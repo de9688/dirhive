@@ -131,7 +131,8 @@ function summary(job: Job): string {
   if (job.kind === 'extract') {
     const x = job.result as ExtractResult | null
     if (!x || job.state !== 'succeeded') return ''
-    return t('jobs.extractSummary', { files: formatCount(x.files ?? 0), size: formatSize(x.bytes ?? 0), skipped: x.skipped_count ?? 0 })
+    const text = t('jobs.extractSummary', { files: formatCount(x.files ?? 0), size: formatSize(x.bytes ?? 0), skipped: x.skipped_count ?? 0 })
+    return x.junk_skipped ? `${text} · ${t('jobs.junkSkipped', { n: formatCount(x.junk_skipped) })}` : text
   }
   if (job.kind === 'archive_clean') {
     const c = job.result as CleanResult | null

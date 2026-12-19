@@ -10,7 +10,8 @@ upgrades the database).
 
 - Extract only some files of an archive, chosen by extension or by name and path
   patterns, with a preview of what will be extracted and an option to put every file side
-  by side without the archive's folders.
+  by side without the archive's folders. What macOS adds to archives (`__MACOSX`,
+  `._name` files, `.DS_Store`) is skipped when extracting, unless asked for.
 - Remove files from an archive by the same rules (`POST /api/locations/{id}/archive/clean`).
   A new archive is written and checked before anything changes; the original goes to the
   trash or is kept next to it. zip and tar are rewritten by DirHive, 7z by 7-Zip, and RAR

@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from dirhive import archives
 from dirhive.api import create_app
-from dirhive.archive_rules import Rules
+from dirhive.archive_rules import Rules, is_mac_junk
 from dirhive.jobs import Worker
 
 from conftest import PASSWORD, add_user
@@ -156,7 +156,8 @@ def test_rules_choose_by_extension_name_and_path():
 def test_extract_only_matching(client, db, settings, box, name):
     c, loc = client
     job = _run(c, db, settings, f"/api/locations/{loc}/extract",
-               {"path": name, "extensions": ["txt"], "patterns": ["__MACOSX"], "dest": "", "into_folder": True})
+               {"path": name, "extensions": ["txt"], "patterns": ["__MACOSX"], "dest": "", "into_folder": True,
+                "skip_junk": False})
     assert job["state"] == "succeeded", job
     out = box / job["result"]["target"]
     got = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
@@ -172,7 +173,8 @@ def test_extract_flat(client, db, settings, box, name):
                {"path": name, "extensions": ["txt"], "flatten": True})
     assert job["state"] == "succeeded", job
     out = box / job["result"]["target"]
-    assert sorted(p.name for p in out.iterdir()) == ["._readme.txt", "guide.TXT", "readme (2).txt", "readme.txt"]
+    assert sorted(p.name for p in out.iterdir()) == ["guide.TXT", "readme (2).txt", "readme.txt"]
+    assert job["result"]["junk_skipped"] == 1
     assert all(p.is_file() for p in out.iterdir())
     # Straight into the folder, without a new one: taken names get a number there too.
     job = _run(c, db, settings, f"/api/locations/{loc}/extract",
@@ -187,6 +189,57 @@ def test_extract_no_match_is_an_error(client, db, settings, box):
     assert job["state"] == "failed" and job["result"]["error"]["code"] == "no_match"
     long = c.post(f"/api/locations/{loc}/extract", json={"path": "mixed.zip", "patterns": ["x" * 600]})
     assert long.status_code == 400 and long.json()["error"]["code"] == "bad_rules"
+
+
+MAC = {
+    "photos/a.jpg": b"jpeg",
+    "photos/._a.jpg": b"fork",
+    "photos/.DS_Store": b"settings",
+    "__MACOSX/photos/._a.jpg": b"fork",
+    "notes.txt": b"notes",
+}
+
+
+def test_mac_junk_names():
+    assert [n for n in ["__MACOSX/x/._a.jpg", "__macosx", "a/.DS_Store", "./a/._b", "a/b._c", "a/.hidden",
+                        "macosx/a.txt", "DS_Store"] if is_mac_junk(n)] == ["__MACOSX/x/._a.jpg", "__macosx",
+                                                                       "a/.DS_Store", "./a/._b"]
+
+
+@pytest.mark.parametrize("kind", ["zip", "tar.gz", pytest.param("7z", marks=needs_7z)])
+def test_extract_skips_mac_junk(client, db, settings, box, tmp_path, kind):
+    c, loc = client
+    name = f"mac.{kind}"
+    if kind == "zip":
+        _zip(box / name, MAC)
+        with zipfile.ZipFile(box / name, "a") as z:
+            z.writestr("empty/", b"")  # an empty folder stays
+    elif kind == "tar.gz":
+        _tar(box / name, MAC)
+    else:
+        _7z(box / name, MAC, tmp_path)
+    url = f"/api/locations/{loc}/extract"
+
+    job = _run(c, db, settings, url, {"path": name})  # everything: the clutter is left out
+    assert job["state"] == "succeeded", job
+    out = box / job["result"]["target"]
+    assert sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file()) == ["notes.txt", "photos/a.jpg"]
+    assert not (out / "__MACOSX").exists()
+    assert (out / "empty").is_dir() == (kind == "zip")
+    assert job["result"]["junk_skipped"] == 3 and job["result"]["chosen"] is None
+
+    job = _run(c, db, settings, url, {"path": name, "extensions": ["jpg"], "flatten": True})  # with rules too
+    assert job["state"] == "succeeded", job
+    assert [p.name for p in (box / job["result"]["target"]).iterdir()] == ["a.jpg"]
+    assert job["result"]["chosen"] == 1 and job["result"]["junk_skipped"] == 2
+
+    job = _run(c, db, settings, url, {"path": name, "patterns": ["__MACOSX"]})  # only clutter chosen
+    assert job["state"] == "failed" and job["result"]["error"]["code"] == "no_match"
+
+    job = _run(c, db, settings, url, {"path": name, "skip_junk": False})  # asked for: all of it
+    out = box / job["result"]["target"]
+    assert len([p for p in out.rglob("*") if p.is_file()]) == 5 and job["result"]["junk_skipped"] == 0
+    _no_staging_left(box)
 
 
 # -- removing entries ----------------------------------------------------------------------

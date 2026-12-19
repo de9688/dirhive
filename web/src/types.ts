@@ -318,6 +318,7 @@ export interface ExtractResult {
   skipped_count?: number
   errors?: string[]
   chosen?: number | null
+  junk_skipped?: number
   error?: { code: string; message: string }
 }
 

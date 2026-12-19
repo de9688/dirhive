@@ -38,7 +38,7 @@ from datetime import datetime, UTC
 from sqlalchemy.orm import Session
 
 from . import events, index_ops, limits
-from .archive_rules import Rules
+from .archive_rules import Rules, is_mac_junk
 from .jobs import JobContext, register
 from .models import Location, TrashItem
 from .paths import join, normalize, split
@@ -530,8 +530,16 @@ def _extract(ctx: JobContext, params: dict) -> dict:
     rules = Rules.parse(params.get("extensions"), params.get("patterns"))
     only = rules.select(listing.entries) if rules else None
     chosen = listing.entries if only is None else [e for e in listing.entries if e["path"] in only]
-    if only is not None and not any(e["kind"] == "file" for e in chosen):
+    # What macOS adds to the archives it makes is left out unless asked for.
+    junk = ({e["path"] for e in chosen if is_mac_junk(e["path"])}
+            if params.get("skip_junk", True) else set())
+    junk_files = sum(1 for e in chosen if e["path"] in junk and e["kind"] == "file")
+    if junk:
+        chosen = [e for e in chosen if e["path"] not in junk]
+    if not any(e["kind"] == "file" for e in chosen) and (only is not None or junk_files):
         raise ArchiveError(params["path"], "no file in the archive matches the rules", "no_match")
+    # The paths the Python child extracts (folders too, so empty ones stay); None for all.
+    wanted = None if only is None and not junk else {e["path"] for e in chosen}
     if listing.encrypted or any(e["encrypted"] for e in chosen):
         raise ArchiveError(params["path"], "this archive is encrypted; DirHive does not open encrypted archives",
                            "encrypted_archive")
@@ -578,7 +586,7 @@ def _extract(ctx: JobContext, params: dict) -> dict:
                                          message=f"{item['files']} files")
 
                 argv = _python_child("extract", archive.format, str(opened.fds[0]), str(staging_fd), str(biggest))
-                with _path_list(settings, only) as list_fd:
+                with _path_list(settings, wanted) as list_fd:
                     if list_fd is not None:
                         argv.append(str(list_fd))
                     result = limits.stream(argv, on_output=on_output, check=check,
@@ -599,16 +607,18 @@ def _extract(ctx: JobContext, params: dict) -> dict:
                                if e["kind"] in ("link", "special") and "\n" not in e["path"]})
                 kinds = {e["path"]: e["kind"] for e in listing.entries}
                 left_out = [[p, "symbolic link" if kinds[p] == "link" else "special file"] for p in skip]
+                leave = sorted(set(skip) | {p for p in junk if "\n" not in p})
                 exclude = []
-                if skip:
-                    exclude = ["-scsUTF-8", f"-x@{_write_list(opened.workdir, 'exclude', skip)}"]
+                if leave:
+                    exclude = [f"-x@{_write_list(opened.workdir, 'exclude', leave)}"]
                 include = []
                 if only is not None:
                     # Folders come with the files below them; listing them would bring all of it.
                     wanted = sorted(e["path"] for e in files if "\n" not in e["path"])
-                    include = ["-scsUTF-8", f"-i@{_write_list(opened.workdir, 'include', wanted)}"]
+                    include = [f"-i@{_write_list(opened.workdir, 'include', wanted)}"]
+                lists = ["-scsUTF-8", *exclude, *include] if exclude or include else []  # once only
                 result = limits.stream(
-                    _sevenzip(settings, "x", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-y", *exclude, *include,
+                    _sevenzip(settings, "x", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-y", *lists,
                               f"-o/proc/self/fd/{staging_fd}", "--", archive.first,
                               cpu=timeout, files=biggest + 1024 * 1024),
                     on_output=on_output, check=check, pass_fds=fds, timeout=timeout, cwd=opened.workdir)
@@ -662,6 +672,7 @@ def _extract(ctx: JobContext, params: dict) -> dict:
         "skipped_count": len(left_out) + stats.removed_count + int(child_result.get("skipped_count") or 0),
         "errors": problems,
         "chosen": len(files) if only is not None else None,
+        "junk_skipped": junk_files,
     }
 
 
