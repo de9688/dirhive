@@ -9,6 +9,11 @@ text_split   {"location_id", "path", "by": "lines" | "bytes" | "parts", "count",
     is cut into that many parts of about the same size. The bytes are copied as they are
     (any encoding with ASCII line ends); only UTF-16 files are written out as UTF-8.
 
+    With "by": "rule" each line goes to a file named after what the rule finds in it:
+    "rule": "first_char" (a-z, "0-9" or "other"), "domain" (an e-mail address's domain
+    or a web address's host, lower case) or "column" (column ``field`` of ``separator``).
+    Lines in which the rule finds nothing go to "other". At most MAX_GROUPS files.
+
 text_compare {"location_id", "a": [...], "b": [...], "mode": "only_a" | "both" | "only_b",
               "ignore_case", "trim", "dedupe", "dest", "name", "recursive", "extensions"}
     The lines of A that are not in B (or that are, or the lines of B not in A), in their
@@ -25,6 +30,7 @@ import contextlib
 import heapq
 import io
 import os
+import re
 import shutil
 
 from . import textmerge as tm
@@ -37,6 +43,13 @@ TEXT_COMPARE = "text_compare"
 TEXT_STATS = "text_stats"
 MAX_PARTS = 10_000
 MAX_TOP = 100
+MAX_GROUPS = 1000
+RULES = ("first_char", "domain", "column")
+_OPEN_GROUPS = 128  # files kept open at once while splitting by a rule
+_URL_HOST = re.compile(r"^\s*[a-z][a-z0-9+.-]*://(?:[^@/\s]*@)?([^/:?#\s]+)", re.I)
+# The last label of a domain is letters only, so "a@b.com----pw" gives "b.com".
+_EMAIL_DOMAIN = re.compile(r"@((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63})(?![a-z0-9])", re.I)
+_UNSAFE = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]')
 
 
 # -- splitting -------------------------------------------------------------------------------
@@ -64,6 +77,8 @@ def split_file(ctx: JobContext, params: dict) -> dict:
     info = adapter.stat(path)
     if info.kind != "file":
         raise tm.TextError(path, "only a file can be split", "not_a_file", 400)
+    if params.get("by") == "rule":
+        return _split_by_rule(ctx, location, adapter, info, params)
     by, count = params.get("by", "lines"), int(params.get("count") or 0)
     if by not in ("lines", "bytes", "parts") or count < 1 or (by == "parts" and count > MAX_PARTS):
         raise tm.TextError(path, "say how to split the file", "bad_split", 400)
@@ -149,6 +164,149 @@ def split_file(ctx: JobContext, params: dict) -> dict:
     ctx.progress(done=total, total=total, message="done", force=True)
     return {"path": folder, "files": len(parts), "names": parts[:20], "lines": lines, "bytes": total,
             "encoding": encoding}
+
+
+def rule_key(params: dict):
+    """The function giving the group a line goes to, or None for "other"."""
+    rule = params.get("rule")
+    if rule == "first_char":
+        def key(line: str) -> str | None:
+            text = line.lstrip()
+            if not text:
+                return None
+            c = text[0].lower()
+            if "a" <= c <= "z":
+                return c
+            return "0-9" if "0" <= c <= "9" else None
+        return key
+    if rule == "domain":
+        def key(line: str) -> str | None:
+            m = _URL_HOST.match(line) or _EMAIL_DOMAIN.search(line)
+            return m.group(1).lower().rstrip(".") if m else None
+        return key
+    if rule == "column":
+        separator = params.get("separator") or ""
+        field = int(params.get("field") or 0)
+        if not separator or field < 1:
+            raise tm.TextError(params.get("path", ""), "a column needs a separator and its number", "bad_split", 400)
+
+        def key(line: str) -> str | None:
+            parts = line.split(separator)
+            return parts[field - 1].strip() or None if len(parts) >= field else None
+        return key
+    raise tm.TextError(params.get("path", ""), "say how to split the file", "bad_split", 400)
+
+
+def group_name(key: str | None, ext: str) -> str:
+    """A safe file name for a group: "gmail.com.txt", "a.txt", "other.txt"."""
+    text = _UNSAFE.sub("_", key or "").strip().lstrip(".")[:100].strip()
+    if not text or text.lower() in ("other", "con", "nul", "prn", "aux"):
+        text = "other" if not key else f"_{text}"
+    return text + ext
+
+
+def _split_by_rule(ctx: JobContext, location, adapter, info, params: dict) -> dict:
+    from collections import OrderedDict
+
+    from .tasks import free_name
+
+    path = info.path
+    key_of = rule_key(params)
+    dest = tm.folder_of(adapter, params.get("dest") if params.get("dest") is not None else split(path)[0])
+    tm.dest_space(adapter, dest, info.size)
+    old = ctx.resume.get("staging")
+    if old:
+        adapter.remove_staging(dest, old)
+    stem, ext = os.path.splitext(info.name)
+    if not stem:
+        stem, ext = info.name, ""
+    staging, staging_fd = adapter.create_staging(dest)
+    ctx.checkpoint({"staging": staging})
+    total = info.size
+    done = 0
+    counts: dict[str, int] = {}
+    keys: dict[str, str] = {}  # file name -> what the rule found (the first spelling)
+    open_files: OrderedDict[str, int] = OrderedDict()
+    lines = 0
+
+    def on_bytes(n: int) -> None:
+        nonlocal done
+        done += n
+
+    def write(name: str, data: bytes) -> None:
+        fd = open_files.get(name)
+        if fd is None:
+            if len(open_files) >= _OPEN_GROUPS:
+                os.close(open_files.popitem(last=False)[1])
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                         dir_fd=staging_fd)
+            open_files[name] = fd
+        else:
+            open_files.move_to_end(name)
+        os.write(fd, data)
+
+    handle = adapter.open_read(path)
+    try:
+        try:
+            sample = handle.read(tm._SAMPLE)
+            encoding = tm.detect_encoding(sample)
+            if encoding is None:
+                raise tm.TextError(path, "this does not look like a text file", "binary_file")
+            handle.seek(0)
+            reader = tm.counted(handle, on_bytes)
+            decode = "utf-8" if encoding in ("utf-16", "utf-8-sig") else encoding
+            if encoding == "utf-16":
+                reader = io.BufferedReader(_Utf8(io.TextIOWrapper(reader, encoding="utf-16", newline="")))
+            buffers: dict[str, list[bytes]] = {}
+            buffered = 0
+            for raw in reader:
+                if lines == 0 and raw.startswith(b"\xef\xbb\xbf"):
+                    raw = raw[3:]
+                text = raw.decode(decode, errors="replace").rstrip("\r\n")
+                name = group_name(key_of(text), ext)
+                if name not in counts:
+                    if len(counts) >= MAX_GROUPS:
+                        raise tm.TextError(path, f"this would make more than {MAX_GROUPS} files", "too_many_files", 413)
+                    counts[name] = 0
+                    keys[name] = key_of(text) or ""
+                counts[name] += 1
+                buffers.setdefault(name, []).append(raw)
+                buffered += len(raw)
+                lines += 1
+                if buffered > 4 * 1024 * 1024:
+                    for n, chunk in buffers.items():
+                        write(n, b"".join(chunk))
+                    buffers.clear()
+                    buffered = 0
+                    ctx.check()
+                    ctx.progress(done=done, total=max(total, done), message=f"{len(counts)} files")
+            for n, chunk in buffers.items():
+                write(n, b"".join(chunk))
+        finally:
+            for fd in open_files.values():
+                os.close(fd)
+            open_files.clear()
+        if not lines:
+            raise tm.TextError(path, "the file is empty", "empty_file")
+        os.close(staging_fd)
+        staging_fd = -1
+        folder_name = free_name(adapter, dest, split(normalize(params.get("name") or ""))[1]
+                                or f"{stem} (split)", True)
+        made = adapter.adopt_staging(dest, staging, None, folder_name)
+    except BaseException:
+        if staging_fd >= 0:
+            os.close(staging_fd)
+        with contextlib.suppress(StorageError):
+            adapter.remove_staging(dest, staging)
+        raise
+    finally:
+        handle.close()
+    tm.created(ctx, location, made)
+    ctx.progress(done=total, total=total, message="done", force=True)
+    biggest = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return {"path": made.path, "files": len(counts), "names": [n for n, _ in biggest[:20]],
+            "groups": [[n, c] for n, c in biggest[:20]], "lines": lines, "bytes": total, "encoding": encoding,
+            "rule": params.get("rule")}
 
 
 class _Utf8(io.RawIOBase):

@@ -19,6 +19,7 @@ import TextEditor from '../components/TextEditor.vue'
 import TextToolsDialog, { type TextTool } from '../components/TextToolsDialog.vue'
 import PackDialog, { type PackOptions } from '../components/PackDialog.vue'
 import AddToArchiveDialog, { type AddOptions } from '../components/AddToArchiveDialog.vue'
+import ConvertArchiveDialog from '../components/ConvertArchiveDialog.vue'
 import { formatCount, formatDate, formatSize, joinPath } from '../format'
 import { errorText, hasKey, t } from '../i18n'
 import { cancelJob, FINISHED, followJob, jobProgress, onTransferEnd, trackTransfer, transfers } from '../jobs'
@@ -66,6 +67,7 @@ const cleaning = ref<Entry | null>(null)
 const merging = ref<Entry[] | null>(null)
 const packing = ref<Entry[] | null>(null)
 const adding = ref<Entry[] | null>(null)
+const converting = ref<Entry | null>(null)
 /** Ticked entries of an archive to remove, or one to rename (from the archive browser). */
 const archiveRemove = ref<{ entry: Entry; entries: string[] } | null>(null)
 const archiveRename = ref<{ entry: Entry; path: string; isDir: boolean } | null>(null)
@@ -229,7 +231,7 @@ function toggleAll() {
 function onKey(event: KeyboardEvent) {
   const target = event.target as HTMLElement
   // Typing in a text field is not a command; a ticked checkbox keeps focus, and that is fine.
-  if (dialog.value || editing.value || previewing.value !== null || archiveOpen.value || extracting.value || cleaning.value || merging.value || packing.value || adding.value || archiveRemove.value || archiveRename.value || target.closest('input:not([type=checkbox]), textarea, select, [contenteditable]')) return
+  if (dialog.value || editing.value || previewing.value !== null || archiveOpen.value || extracting.value || cleaning.value || merging.value || packing.value || adding.value || converting.value || archiveRemove.value || archiveRename.value || target.closest('input:not([type=checkbox]), textarea, select, [contenteditable]')) return
   if (event.key === 'Escape') selected.value = new Set()
   else if ((event.key === 'Delete' || event.key === 'Backspace') && selected.value.size && canWrite.value) dialog.value = 'trash'
   else if (event.key === 'F2' && single.value && canWrite.value) openRename()
@@ -365,6 +367,7 @@ function transferLabel(job: Job): string {
   if (job.kind === 'archive_clean') return `${t('clean.running')} ${name}`
   if (job.kind === 'archive_create') return `${t('pack.running')} ${String(job.params.name ?? '')} · ${amount}`
   if (job.kind === 'archive_edit') return `${t('archiveEdit.running')} ${name}`
+  if (job.kind === 'archive_convert') return `${t('convert.running')} ${name}`
   if (job.kind === 'text_merge') return `${t('merge.running')} ${String(job.params.name ?? '')} · ${amount}`
   if (job.kind === 'text_compare') return `${t('compare.running')} ${String(job.params.name ?? '')} · ${amount}`
   if (job.kind === 'text_split') return `${t('split.running')} ${name} · ${amount}`
@@ -454,6 +457,13 @@ async function startEdit(entry: Entry, body: Record<string, unknown>) {
   trackTransfer(job)
   selected.value = new Set()
   notify(t('archiveEdit.started'), 'info')
+}
+
+async function startConvert(body: Record<string, unknown>) {
+  const job = await api.post<Job>(`/locations/${locationId.value}/archive/convert`, body)
+  trackTransfer(job)
+  selected.value = new Set()
+  notify(t('convert.started'), 'info')
 }
 
 async function removeTicked(entry: Entry, entries: string[]) {
@@ -721,6 +731,7 @@ function goUp() {
       <span class="grow" />
       <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="extractPicked = []; extracting = single"><Icon name="archive" :size="15" />{{ t('archive.extract') }}</button>
       <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="cleaning = single"><Icon name="trash" :size="15" />{{ t('clean.button') }}</button>
+      <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="converting = single"><Icon name="archive" :size="15" />{{ t('convert.button') }}</button>
       <button v-if="canWrite && selectedEntries.every((e) => e.kind === 'file' || e.kind === 'dir')" class="btn btn-sm" @click="packing = selectedEntries"><Icon name="archive" :size="15" />{{ t('pack.button') }}</button>
       <button v-if="canWrite && archivesHere.some((a) => !selected.has(a.path)) && selectedEntries.every((e) => e.kind === 'file' || e.kind === 'dir')" class="btn btn-sm" @click="adding = selectedEntries"><Icon name="plus" :size="15" />{{ t('addArchive.button') }}</button>
       <button v-if="mergeable && canWrite" class="btn btn-sm" @click="merging = selectedEntries"><Icon name="file" :size="15" />{{ t('textTools.button') }}</button>
@@ -863,6 +874,7 @@ function goUp() {
     @close="archiveOpen = null"
     @extract="(picked: string[]) => { extractPicked = picked; extracting = archiveOpen; archiveOpen = null }"
     @clean="cleaning = archiveOpen; archiveOpen = null"
+    @convert="converting = archiveOpen; archiveOpen = null"
     @remove="(entries: string[]) => { archiveRemove = { entry: archiveOpen!, entries }; archiveOpen = null }"
     @rename="(path: string, isDir: boolean) => { archiveRename = { entry: archiveOpen!, path, isDir }; archiveOpen = null }"
   />
@@ -884,6 +896,13 @@ function goUp() {
     :select-stem="!archiveRename.isDir"
     :action="(name: string) => renameInside(archiveRename!, name)"
     @close="archiveRename = null"
+  />
+  <ConvertArchiveDialog
+    v-if="converting"
+    :location-id="locationId"
+    :entry="converting"
+    :action="startConvert"
+    @close="converting = null"
   />
   <AddToArchiveDialog
     v-if="adding"

@@ -62,16 +62,22 @@ class MergeIn(Sources):
     drop_empty: bool = False  # remove empty lines (also lines of only spaces)
     dedupe: bool = True  # remove repeated lines, keeping the first
     ignore_case: bool = False  # "ABC" and "abc" are repeats (and sort together)
-    sort: Literal["none", "asc", "desc"] = "none"
+    case: Literal["none", "upper", "lower"] = "none"
+    sort: Literal["none", "asc", "desc", "shuffle"] = "none"
     sort_numeric: bool = False  # lines starting with a number sort by it
+    prefix: str = Text  # put before every line written
+    suffix: str = Text  # put after every line written
     headers: bool = False  # start each file's part with "==> path <==" (not when sorting)
     newline: Literal["lf", "crlf"] = "lf"
 
 
 class SplitIn(BaseModel):
     path: str
-    by: Literal["lines", "bytes", "parts"] = "lines"
-    count: int = Field(ge=1, le=1 << 50)  # lines or bytes a part, or how many parts
+    by: Literal["lines", "bytes", "parts", "rule"] = "lines"
+    count: int = Field(default=1, ge=1, le=1 << 50)  # lines or bytes a part, or how many parts
+    rule: Literal["first_char", "domain", "column"] | None = None  # with "by": "rule"
+    separator: str | None = Field(default=None, min_length=1, max_length=20)  # rule "column"
+    field: int | None = Field(default=None, ge=1, le=1000)  # rule "column": which column, from 1
     dest: str | None = None  # default: the file's folder
     name: str | None = Field(default=None, max_length=255)  # the new folder; default "stem (split)"
 
@@ -139,11 +145,15 @@ def start_split(location_id: int, body: SplitIn, request: Request,
         raise ApiError(400, "invalid_path", "choose a file")
     if body.by == "parts" and body.count > MAX_PARTS:
         raise ApiError(400, "bad_split", f"at most {MAX_PARTS} parts")
+    if body.by == "rule" and (body.rule is None or (body.rule == "column" and not (body.separator and body.field))):
+        raise ApiError(400, "bad_split", "say which rule (and for a column its separator and number)")
     params = {"location_id": location.id, "path": path, "by": body.by, "count": body.count,
               "dest": normalize(body.dest) if body.dest is not None else split(path)[0],
               "name": _name(body.name) if body.name else None}
+    if body.by == "rule":
+        params.update(rule=body.rule, separator=body.separator, field=body.field)
     return _start(request, s, p, location, TEXT_SPLIT, params, "file.text_split", path,
-                  {"by": body.by, "count": body.count})
+                  {"by": body.by, "count": body.count, **({"rule": body.rule} if body.rule else {})})
 
 
 @router.post("/{location_id}/text/compare", status_code=202)

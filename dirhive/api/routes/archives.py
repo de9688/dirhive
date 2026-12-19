@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from ...archive_rules import MAX_RULE_LENGTH, MAX_RULES, Rules
 from ... import jobsecrets
+from ...archive_convert import ARCHIVE_CONVERT, MAX_VOLUME_MB, NEW_PARAM
 from ...archive_edit import ARCHIVE_EDIT, MAX_RENAMES
 from ...archive_pack import ARCHIVE_CREATE
 from ...archives import (CLEAN, EXTRACT, MAX_PASSWORD, NESTED_MAX_DEPTH, PREVIEW_MAX, archive_format, check_password,
@@ -84,6 +85,42 @@ def _too_many_failures(p: Principal) -> bool:
         return len([t for t in _failures.get(_who(p), []) if now - t < 600]) >= _MAX_FAILURES
 
 
+@router.post("/{location_id}/archive/convert", status_code=202)
+def start_convert(location_id: int, body: ConvertIn, request: Request,
+                  p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """Pack an archive again, in the background: as 7z or zip, with its password kept, taken
+    away or changed, split into volumes, or with only the files that can still be read."""
+    settings = request.app.state.settings
+    location, rel = _archive(s, p, location_id, body.path, "write")
+    if not sevenzip_path(settings):
+        raise ApiError(400, "no_sevenzip", "this server has no 7-Zip to pack archives again")
+    if body.volume_mb and body.format != "7z":
+        raise ApiError(400, "bad_volumes", "only 7z archives can be split into volumes")
+    source = _password(body.password) or _remembered(p, location.id, rel)
+    if body.new_password == "new":
+        new = _password(body.new_password_value)
+        if new is None:
+            raise ApiError(400, "bad_password", "give the new password")
+    else:
+        new = source if body.new_password == "keep" else None
+    if new and body.format == "zip" and not new.isascii():
+        raise ApiError(400, "bad_password", "a zip password can only use ASCII letters, digits and symbols; "
+                       "choose 7z for others")
+    params = {"location_id": location.id, "path": rel, "format": body.format, "level": body.level,
+              "volume_mb": body.volume_mb, "rescue": body.rescue, "replace": body.replace}
+    if source is not None:
+        params[jobsecrets.PARAM] = jobsecrets.put(settings, source)
+    if new is not None:
+        params[NEW_PARAM] = jobsecrets.put(settings, new)
+    job = enqueue(s, ARCHIVE_CONVERT, params, location_id=location.id, created_by=p.user.id)
+    audit(request, s, "file.archive_convert", p.user, target_type="path", target_id=f"{location.id}:{rel}",
+          details={"format": body.format, "volume_mb": body.volume_mb, "rescue": body.rescue,
+                   "replace": body.replace, "password": source is not None, "new_password": body.new_password,
+                   "job_id": job.id})
+    s.commit()
+    return job_out(job)
+
+
 def _password(value: str | None) -> str | None:
     try:
         return valid_password(value)
@@ -140,6 +177,18 @@ class EditIn(BaseModel):
     on_conflict: Literal["replace", "skip"] = "replace"  # an added file whose name the archive has
     replace: bool = True
     convert_to: Literal["7z", "zip"] = "7z"
+
+
+class ConvertIn(BaseModel):
+    path: str
+    format: Literal["7z", "zip"] = "7z"
+    level: int = Field(default=5, ge=0, le=9)
+    password: str | None = Field(default=None, max_length=MAX_PASSWORD)  # the archive's own (or the one unlocked)
+    new_password: Literal["keep", "none", "new"] = "keep"  # what the new archive gets
+    new_password_value: str | None = Field(default=None, max_length=MAX_PASSWORD)  # with "new"
+    volume_mb: int = Field(default=0, ge=0, le=MAX_VOLUME_MB)  # 7z only: volumes of this many MB
+    rescue: bool = False  # leave out the files that cannot be read whole instead of failing
+    replace: bool = True
 
 
 class PackIn(BaseModel):

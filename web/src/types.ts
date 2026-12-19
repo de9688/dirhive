@@ -365,6 +365,20 @@ export interface MergeResult {
   error?: { code: string; message: string }
 }
 
+export interface ConvertResult {
+  path?: string
+  format?: string
+  volumes?: number
+  files?: number
+  encrypted?: boolean
+  rescued?: boolean
+  damaged?: [string, string][]
+  damaged_count?: number
+  old_size?: number
+  new_size?: number
+  error?: { code: string; message: string }
+}
+
 export interface EditResult {
   path?: string
   format?: string

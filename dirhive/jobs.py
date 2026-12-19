@@ -75,7 +75,9 @@ def unregister(kind: str) -> None:
 
 
 def registered_handlers() -> dict[str, Handler]:
-    from . import archive_edit, archive_pack, archives, duplicates, tasks, textmerge, texttools  # noqa: F401  (registers the built-in handlers)
+    # The modules below register the built-in handlers.
+    from . import (archive_convert, archive_edit, archive_pack, archives, duplicates, tasks,  # noqa: F401
+                   textmerge, texttools)
 
     return dict(_HANDLERS)
 
@@ -143,6 +145,7 @@ def retry(session: Session, job: Job, created_by: int | None) -> Job:
         raise ValueError("only failed or cancelled jobs can be retried")
     params = dict(job.params or {})
     params.pop("secret", None)  # removed when the job ended; it is asked for again
+    params.pop("new_secret", None)
     new = enqueue(session, job.kind, params, location_id=job.location_id,
                   created_by=created_by, concurrency_key=job.concurrency_key,
                   priority=job.priority, max_attempts=job.max_attempts)
@@ -640,9 +643,10 @@ class Worker:
             with self.sessions() as s:
                 job = s.get(Job, ctx.job_id)
                 state = job.state if job is not None else "unknown"
-            if state in (SUCCEEDED, FAILED, CANCELLED) and ctx.params.get("secret"):
+            if state in (SUCCEEDED, FAILED, CANCELLED) and (ctx.params.get("secret") or ctx.params.get("new_secret")):
                 from . import jobsecrets
-                jobsecrets.drop(self.settings, ctx.params["secret"])
+                jobsecrets.drop(self.settings, ctx.params.get("secret"))
+                jobsecrets.drop(self.settings, ctx.params.get("new_secret"))
             if state in (SUCCEEDED, FAILED, CANCELLED):
                 announce_finished(self.sessions, ctx.job_id, ctx.kind, state, ctx.location_id)
         except Exception:

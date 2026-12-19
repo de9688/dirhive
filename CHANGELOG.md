@@ -45,6 +45,13 @@ upgrades the database).
 - Rename files and folders inside an archive and add files and folders to it
   (`POST /api/locations/{id}/archive/edit`); remove the ticked entries of the archive
   browser (`entries` for `archive/clean`). Encrypted archives cannot be changed.
+- Pack an archive again (`POST /api/locations/{id}/archive/convert`): as 7z or zip, with
+  its password kept, changed or taken away, split into 7z volumes, or rescuing the files
+  of a damaged archive that can still be read (the damaged ones are left out and listed).
+- When merging text: make lines upper or lower case, add a prefix and a suffix to each
+  line, and shuffle the lines (large inputs through bucket files on disk).
+- Split a text file by a rule: one file per first letter, per e-mail or web domain, or
+  per value of a column (`"by": "rule"` for `text/split`).
 
 ## [0.1.0] - 2026-12-19
 

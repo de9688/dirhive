@@ -42,12 +42,16 @@ web interface and a REST API, for several users with access per folder.
   skipped or replaced (into the trash); move the archive to the trash once it is
   extracted. Pack files and folders into a new zip or 7z archive on the server, with a
   password if wanted. Rename files and folders inside an archive, remove the ticked ones,
-  and add files and folders to it.
+  and add files and folders to it. Pack an archive again as 7z or zip, with its password
+  kept, changed or taken away, in volumes, or with only the files of a damaged archive
+  that can still be read.
 - **Text files**: merge files and folders of text files into one new UTF-8 file, removing
   repeated lines (also ignoring case), spaces at the ends of lines and empty lines; on
   the way, keep only some columns (`user:pass` → `user`), find and replace (also with
   regular expressions), keep or drop lines with given words, drop lines too short or too
-  long, and sort (also by number). Split a file by lines, size or number of parts;
+  long, make lines upper or lower case, add text before and after each line, and sort
+  (also by number) or shuffle. Split a file by lines, size or number of parts, or by a
+  rule (first letter, e-mail or web domain, value of a column);
   compare two sets of files (lines only in A, in both, only in B); count lines, repeats
   and the most repeated lines. GB18030 and UTF-16 files are read correctly, and memory
   stays bounded for files of any size.
