@@ -646,6 +646,9 @@ class LocalStorage(StorageAdapter):
             raise _translate(exc, join(folder, staging)) from exc
         return pfd, sfd
 
+    def open_folder(self, path: str) -> int:
+        return self._open_dir(self._parts(path), listable=True)
+
     def create_staging(self, folder: str) -> tuple[str, int]:
         name = new_temp_name()
         pfd = self._open_dir(self._parts(folder))

@@ -36,7 +36,10 @@ web interface and a REST API, for several users with access per folder.
   preview of what will come out), keeping the archive's folders or putting everything side
   by side. Remove files from an archive the same way, for example ads, web links and
   `__MACOSX`: a new archive is written and checked, and the original goes to the trash
-  (RAR and split archives are packed again as 7z or zip).
+  (RAR and split archives are packed again as 7z or zip). Tick files and folders in the
+  archive browser to extract only those; choose whether taken names are numbered,
+  skipped or replaced (into the trash); move the archive to the trash once it is
+  extracted. Pack files and folders into a new zip or 7z archive on the server.
 - **Text files**: merge files and folders of text files into one new UTF-8 file, removing
   repeated lines (also ignoring case), spaces at the ends of lines and empty lines; on
   the way, keep only some columns (`user:pass` → `user`), find and replace (also with

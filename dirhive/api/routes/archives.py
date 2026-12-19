@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 DirHive contributors
-"""Looking inside archives and extracting them."""
+"""Looking inside archives, extracting them, removing files from them and packing new ones."""
 
 from __future__ import annotations
 
@@ -12,7 +12,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ...archive_rules import MAX_RULE_LENGTH, MAX_RULES, Rules
-from ...archives import CLEAN, EXTRACT, PREVIEW_MAX, archive_format, list_archive, read_entry
+from ...archive_pack import ARCHIVE_CREATE
+from ...archives import CLEAN, EXTRACT, PREVIEW_MAX, archive_format, list_archive, read_entry, sevenzip_path
 from ...jobs import enqueue
 from ...paths import normalize, split
 from ...preview import IMAGE, TEXT_DEFAULT, decode_text
@@ -20,6 +21,7 @@ from ...storage import adapter_for
 from ..deps import Principal, audit, db_session, load_location, principal
 from ..errors import ApiError
 from ..out import job_out
+from .files import _name
 
 router = APIRouter(prefix="/api/locations", tags=["archives"])
 
@@ -45,6 +47,17 @@ class ExtractIn(RulesIn):
     into_folder: bool = True  # into a new folder named after the archive
     flatten: bool = False  # every file straight into the target, without the archive's folders
     skip_junk: bool = True  # leave out __MACOSX, ._name files and .DS_Store
+    entries: list[str] = Field(default_factory=list, max_length=10_000)  # ticked entries (and what is below them)
+    on_conflict: Literal["rename", "skip", "replace"] = "rename"  # replace: what was there goes to the trash
+    trash_source: bool = False  # afterwards, the archive (every volume) goes to the trash
+
+
+class PackIn(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=10_000)  # files and folders of one folder
+    dest: str | None = None  # default: that folder
+    name: str = Field(min_length=1, max_length=255)  # ".zip" or ".7z" is added when missing
+    format: Literal["zip", "7z"] = "zip"
+    level: int = Field(default=5, ge=0, le=9)  # 0 stores without compressing
 
 
 class CleanIn(RulesIn):
@@ -112,12 +125,17 @@ def start_extract(location_id: int, body: ExtractIn, request: Request,
     location, rel = _archive(s, p, location_id, body.path, "write")
     rules = body.rules()
     dest = normalize(body.dest) if body.dest is not None else split(rel)[0]
+    if any(len(x) > 4096 for x in body.entries):
+        raise ApiError(400, "invalid_path", "an entry path is too long")
     params = {"location_id": location.id, "path": rel, "dest": dest, "into_folder": body.into_folder,
-              "flatten": body.flatten, "skip_junk": body.skip_junk, **(rules.out() if rules else {})}
+              "flatten": body.flatten, "skip_junk": body.skip_junk, "on_conflict": body.on_conflict,
+              "trash_source": body.trash_source, **({"entries": body.entries} if body.entries else {}),
+              **(rules.out() if rules else {})}
     job = enqueue(s, EXTRACT, params, location_id=location.id, created_by=p.user.id)
     audit(request, s, "file.extract", p.user, target_type="path", target_id=f"{location.id}:{rel}",
           details={"dest": dest, "into_folder": body.into_folder, "flatten": body.flatten,
-                   "skip_junk": body.skip_junk,
+                   "skip_junk": body.skip_junk, "on_conflict": body.on_conflict, "trash_source": body.trash_source,
+                   "entries": len(body.entries),
                    **(rules.out() if rules else {}), "job_id": job.id})
     s.commit()
     return job_out(job)
@@ -138,5 +156,26 @@ def start_clean(location_id: int, body: CleanIn, request: Request,
                   location_id=location.id, created_by=p.user.id)
     audit(request, s, "file.archive_clean", p.user, target_type="path", target_id=f"{location.id}:{rel}",
           details={"replace": body.replace, "convert_to": body.convert_to, **rules.out(), "job_id": job.id})
+    s.commit()
+    return job_out(job)
+
+
+@router.post("/{location_id}/archive/create", status_code=202)
+def start_pack(location_id: int, body: PackIn, request: Request,
+               p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """Pack files and folders of one folder into a new zip or 7z archive, in the background.
+    The archive is checked before it gets its name; a taken name gets a number."""
+    location, _ = load_location(s, p, location_id, "write")
+    paths = [normalize(x) for x in body.paths]
+    if any(not x for x in paths) or len({split(x)[0] for x in paths}) != 1:
+        raise ApiError(400, "invalid_path", "choose files and folders in one folder")
+    if body.format == "7z" and not sevenzip_path(request.app.state.settings):
+        raise ApiError(400, "no_sevenzip", "this server has no 7-Zip to write 7z archives")
+    dest = normalize(body.dest) if body.dest is not None else split(paths[0])[0]
+    params = {"location_id": location.id, "paths": paths, "dest": dest, "name": _name(body.name),
+              "format": body.format, "level": body.level}
+    job = enqueue(s, ARCHIVE_CREATE, params, location_id=location.id, created_by=p.user.id)
+    audit(request, s, "file.archive_create", p.user, target_type="path", target_id=f"{location.id}:{dest}",
+          details={"count": len(paths), "name": params["name"], "format": body.format, "job_id": job.id})
     s.commit()
     return job_out(job)

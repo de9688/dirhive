@@ -38,12 +38,12 @@ from datetime import datetime, UTC
 from sqlalchemy.orm import Session
 
 from . import events, index_ops, limits
-from .archive_rules import Rules, is_mac_junk
+from .archive_rules import Rules, is_mac_junk, pick
 from .jobs import JobContext, register
 from .models import Location, TrashItem
 from .paths import join, normalize, split
 from .storage import adapter_for
-from .storage.base import StorageAdapter, StorageError
+from .storage.base import EntryInfo, NotFound, StorageAdapter, StorageError
 from .types import utcnow
 
 log = logging.getLogger("dirhive.archives")
@@ -524,11 +524,14 @@ def _extract(ctx: JobContext, params: dict) -> dict:
         raise StorageError(dest, "the destination is not a folder", code="not_a_directory", status=400)
     old = ctx.resume.get("staging")
     if old:  # an earlier attempt stopped half-way
-        adapter.remove_staging(dest, old)
+        adapter.remove_staging(ctx.resume.get("staging_in", dest), old)
 
     listing = list_archive(settings, location.id, adapter, normalize(params["path"]))
     rules = Rules.parse(params.get("extensions"), params.get("patterns"))
     only = rules.select(listing.entries) if rules else None
+    if params.get("entries"):  # ticked in the archive browser
+        ticked = pick(listing.entries, params["entries"])
+        only = ticked if only is None else only & ticked
     chosen = listing.entries if only is None else [e for e in listing.entries if e["path"] in only]
     # What macOS adds to the archives it makes is left out unless asked for.
     junk = ({e["path"] for e in chosen if is_mac_junk(e["path"])}
@@ -554,8 +557,18 @@ def _extract(ctx: JobContext, params: dict) -> dict:
         raise ArchiveError(dest, "there is not enough free space for the extracted files", "not_enough_space", 507)
 
     archive = resolve(adapter, normalize(params["path"]), sevenzip_path(settings))
+    policy = params.get("on_conflict") or "rename"
+    if policy not in CONFLICT_POLICIES:
+        raise ArchiveError(params["path"], "say what to do with names that are taken", "bad_conflict", 400)
+    merged_into = None
+    if into_folder and policy != "rename":
+        # A folder of that name is there already: the files go into it, by the same policy.
+        existing = _stat_or_none(adapter, join(dest, _stem(archive.first)))
+        if existing is not None and existing.kind == "dir":
+            dest = merged_into = existing.path
+            into_folder = False
     staging, staging_fd = adapter.create_staging(dest)
-    ctx.checkpoint({"staging": staging})
+    ctx.checkpoint({"staging": staging, "staging_in": dest})
     done_bytes = 0
     child_result: dict = {}
     left_out: list[list[str]] = []  # links and special files 7-Zip was told to skip
@@ -638,13 +651,37 @@ def _extract(ctx: JobContext, params: dict) -> dict:
             adapter.flatten_staging(dest, staging)
             stats = adapter.clean_staging(dest, staging)
         made = []
+        renamed = 0
+        kept_existing: list[str] = []  # names that were taken, left alone ("skip")
+        replaced: list[tuple[str, str, EntryInfo]] = []  # (path, trash path, what it was)
         if into_folder:
             name = free_name(adapter, dest, _stem(archive.first), True)
+            renamed += name != _stem(archive.first)
             made.append(adapter.adopt_staging(dest, staging, None, name))
         else:
             for item, is_dir in stats.top:
-                name = free_name(adapter, dest, item, is_dir)
-                made.append(adapter.adopt_staging(dest, staging, item, name))
+                want = join(dest, item)
+                there = _stat_or_none(adapter, want)
+                name = item
+                if there is not None:
+                    if policy == "skip":
+                        kept_existing.append(want)
+                        continue
+                    if policy == "replace":
+                        replaced.append((want, adapter.move_to_trash(want), there))
+                    else:
+                        name = free_name(adapter, dest, item, is_dir)
+                        renamed += 1
+                try:
+                    made.append(adapter.adopt_staging(dest, staging, item, name))
+                except StorageError:
+                    if replaced and replaced[-1][0] == want:
+                        _, trash_path, _ = replaced.pop()
+                        try:
+                            adapter.restore_from_trash(trash_path, want)
+                        except StorageError:
+                            log.exception("could not put %s back from the trash", want)
+                    raise
             adapter.remove_staging(dest, staging)
     except BaseException:
         if staging_fd >= 0:
@@ -654,6 +691,21 @@ def _extract(ctx: JobContext, params: dict) -> dict:
         except StorageError:
             log.exception("could not remove the staging folder %s in %s", staging, dest)
         raise
+
+    # The archive itself, when asked: every volume to the trash, now that its files are out.
+    source_trashed: list[tuple[str, str, EntryInfo]] = []
+    if params.get("trash_source") and made:
+        folder = split(normalize(params["path"]))[0]
+        for volume in archive.volumes:
+            rel = join(folder, volume)
+            there = _stat_or_none(adapter, rel)
+            if there is None or there.kind != "file":
+                continue  # already replaced by an extracted file of the same name
+            try:
+                source_trashed.append((rel, adapter.move_to_trash(rel), there))
+            except StorageError:
+                log.exception("could not move %s to the trash after extracting it", rel)
+    record_trashed(ctx, location, replaced + source_trashed)
 
     for info in made:
         def write(s: Session, info=info) -> None:
@@ -666,6 +718,13 @@ def _extract(ctx: JobContext, params: dict) -> dict:
     skipped = left_out + [list(x) for x in stats.removed] + (child_result.get("skipped") or [])
     return {
         "target": made[0].path if into_folder else dest,
+        "merged_into": merged_into,
+        "renamed": renamed,
+        "kept_existing": kept_existing[:50],
+        "kept_existing_count": len(kept_existing),
+        "replaced": [rel for rel, _, _ in replaced][:50],
+        "replaced_count": len(replaced),
+        "trashed": [rel for rel, _, _ in source_trashed],
         "created": [i.path for i in made][:50],
         "files": stats.files, "dirs": stats.dirs, "bytes": stats.bytes,
         "skipped": skipped[:50],
@@ -694,6 +753,31 @@ CLEAN = "archive_clean"
 CONVERT_FORMATS = ("7z", "zip")
 _NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 _DIR_FD = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+CONFLICT_POLICIES = ("rename", "skip", "replace")
+
+
+def _stat_or_none(adapter, path: str) -> EntryInfo | None:
+    try:
+        return adapter.stat(path)
+    except NotFound:
+        return None
+
+
+def record_trashed(ctx: JobContext, location: Location, items: list[tuple[str, str, EntryInfo]]) -> None:
+    """Index, trash list and events for entries a job moved to the trash."""
+    from .tasks import _index_write
+
+    for rel, trash_path, info in items:
+        def gone(s: Session, rel=rel, trash_path=trash_path, info=info) -> None:
+            size, files, _ = index_ops.record_removed(s, location.id, rel)
+            kind = "dir" if info.kind == "dir" else "file"
+            s.add(TrashItem(location_id=location.id, original_path=rel, trash_path=trash_path, kind=kind,
+                            size=size or (info.size if kind == "file" else 0), files=files or 1,
+                            deleted_by=ctx.created_by, deleted_at=utcnow()))
+        _index_write(ctx, gone)
+        events.emit("file.removed", location_id=location.id, path=rel, user_id=ctx.created_by, trashed=True)
 
 
 def tar_compression(name: str) -> str:
@@ -948,15 +1032,8 @@ def _clean(ctx: JobContext, params: dict) -> dict:
             log.exception("could not remove the staging folder %s in %s", staging, folder)
         raise
 
-    volume_sizes = {join(folder, v.name): v.size for v in volumes}
-    for rel, trash_path in trashed:
-        def gone(s: Session, rel=rel, trash_path=trash_path) -> None:
-            size, files, _ = index_ops.record_removed(s, location.id, rel)
-            s.add(TrashItem(location_id=location.id, original_path=rel, trash_path=trash_path, kind="file",
-                            size=size or volume_sizes.get(rel, 0), files=files or 1, deleted_by=ctx.created_by,
-                            deleted_at=utcnow()))
-        _index_write(ctx, gone)
-        events.emit("file.removed", location_id=location.id, path=rel, user_id=ctx.created_by, trashed=True)
+    by_path = {join(folder, v.name): v for v in volumes}
+    record_trashed(ctx, location, [(rel, trash_path, by_path[rel]) for rel, trash_path in trashed])
     _index_write(ctx, lambda s: index_ops.record_created(s, location.id, info))
     events.emit("file.created", location_id=location.id, path=info.path, kind="file", user_id=ctx.created_by)
     removed_files = [e for e in removed if e["kind"] == "file"]

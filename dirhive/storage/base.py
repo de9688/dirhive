@@ -251,6 +251,11 @@ class StorageAdapter(ABC):
     @abstractmethod
     def remove_staging(self, folder: str, staging: str) -> None: ...
 
+    def open_folder(self, path: str) -> int:
+        """An fd of the folder ``path`` (not following links), for a child process to read
+        from; the caller closes it."""
+        raise StorageError(path, "this storage cannot hand out folders", code="unsupported_storage")
+
     def flatten_staging(self, folder: str, staging: str) -> int:
         """Move all files in the staging folder's subfolders up into it (numbering taken
         names) and remove the subfolders; returns how many were moved."""

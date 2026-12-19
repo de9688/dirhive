@@ -9,7 +9,7 @@ import { hasKey, t } from '../i18n'
 import { FINISHED, jobProgress, jobError } from '../jobs'
 import { can, locationById, refreshLocations, session } from '../session'
 import { notifyError } from '../toast'
-import type { CleanResult, CompareResult, ExtractResult, Job, JobEvent, JobState, MergeResult, Page, SplitResult, StatsResult, TransferResult } from '../types'
+import type { CleanResult, CompareResult, ExtractResult, Job, JobEvent, JobState, MergeResult, PackResult, Page, SplitResult, StatsResult, TransferResult } from '../types'
 
 const STATES: JobState[] = ['queued', 'running', 'succeeded', 'failed', 'cancelled']
 const jobs = ref<Job[]>([])
@@ -103,6 +103,9 @@ function target(job: Job): string {
     return t('jobs.mergeTarget', { n: job.params.paths?.length ?? 0, to: `${locName(job.location_id)} / ${job.params.dest ? `${job.params.dest}/` : ''}${job.params.name}` })
   }
   if (job.kind === 'text_split') return `${locName(job.location_id)} / ${job.params.path}`
+  if (job.kind === 'archive_create') {
+    return t('jobs.packTarget', { n: job.params.paths?.length ?? 0, to: `${locName(job.location_id)} / ${job.params.dest ? `${job.params.dest}/` : ''}${job.params.name}` })
+  }
   if (job.kind === 'text_compare') {
     return t('jobs.compareTarget', { a: job.params.a?.length ?? 0, b: job.params.b?.length ?? 0, to: `${locName(job.location_id)} / ${job.params.dest ? `${job.params.dest}/` : ''}${job.params.name}` })
   }
@@ -148,6 +151,11 @@ function summary(job: Job): string {
     const m = job.result as MergeResult | null
     if (!m || job.state !== 'succeeded') return ''
     return t('jobs.mergeSummary', { files: formatCount(m.files ?? 0), lines: formatCount(m.lines_out ?? 0), duplicates: formatCount(m.duplicates ?? 0) })
+  }
+  if (job.kind === 'archive_create') {
+    const r = job.result as PackResult | null
+    if (!r || job.state !== 'succeeded') return ''
+    return t('jobs.packSummary', { n: formatCount(r.files ?? 0), from: formatSize(r.bytes_in ?? 0), size: formatSize(r.size ?? 0) })
   }
   if (job.kind === 'text_split') {
     const r = job.result as SplitResult | null

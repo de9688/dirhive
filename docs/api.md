@@ -310,6 +310,28 @@ names that are taken ("readme (2).txt"). What macOS adds to the archives it make
 (the `__MACOSX` folder, `._name` files and `.DS_Store`) is left out, with rules or without;
 `"skip_junk": false` extracts it too. The result counts it in `junk_skipped`.
 
+`entries` extracts only the entries ticked in the archive browser: paths as the listing
+shows them (without `./`), each a file or a folder with everything below it. With rules
+too, only what both choose is extracted.
+
+```bash
+# Two folders and a file from the archive, into this folder; taken names are replaced
+# (what was there goes to the trash), and the archive goes to the trash afterwards
+curl -H "$H" -H "Content-Type: application/json" -d '{"path": "in/photos.zip",
+  "entries": ["2024", "2025/may", "readme.txt"], "into_folder": false,
+  "on_conflict": "replace", "trash_source": true}' $DIRHIVE/api/locations/1/extract
+```
+
+`on_conflict` says what happens to a top-level item (a file or folder that lands in the
+target folder) whose name is taken: `rename` (the default) gives the new one a number,
+`skip` leaves what is there and drops the new one, `replace` moves what is there to the
+trash first. A folder is replaced whole, not merged. With `into_folder` and `skip` or
+`replace`, an existing folder named after the archive is extracted into (`merged_into` in
+the result) instead of making "name (2)". The result counts `renamed`, lists
+`kept_existing` and `replaced`. `trash_source` moves the archive, every volume of it, to
+the trash once its files are out (`trashed` in the result); a failed extraction leaves it
+where it is.
+
 `archive/clean` needs at least one rule (`400 no_rules`). zip and tar archives are copied
 entry by entry without what the rules choose (zip names are then stored as UTF-8, tar
 keeps its compression); 7z archives are rewritten by 7-Zip. RAR and split archives cannot
@@ -322,6 +344,24 @@ volume of the original goes to the trash and the new archive takes its name (or
 job fails with `nothing_left` when no file would stay and `encrypted_archive` for
 encrypted archives. Its result has `path`, `removed`, `removed_bytes`, `kept`,
 `old_size`, `new_size`, `converted` and `trashed`. Both need write access.
+
+## Packing files into an archive
+
+```bash
+# A folder and a file into "photos.7z" (or zip, the default) in the same folder
+curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["in/photos", "in/list.txt"],
+  "name": "photos", "format": "7z", "level": 5}' $DIRHIVE/api/locations/1/archive/create
+```
+
+`paths` must all be in one folder (`400 invalid_path` otherwise); folders are packed with
+everything below them, under their own name. `name` gets `.zip` or `.7z` when it does not
+end with it, and a number when it is taken, in `dest` (default: that folder). `level` is 0
+(store only) to 9 (smallest), default 5. zip is written by DirHive (names in UTF-8, ZIP64
+for large files); 7z needs 7-Zip (`400 no_sevenzip` without it). Symbolic links and
+special files are left out and listed in `skipped`. The archive is written into a hidden
+folder, listed back and checked against what was packed before it gets its name
+(`verify_failed` otherwise). The result has `path`, `files`, `dirs`, `bytes_in`, `size`
+and `skipped`. Needs write access.
 
 ## Merging text files
 
@@ -412,8 +452,8 @@ default 20). Like the duplicate search it reads whole files, so it needs write a
 ## Jobs
 
 Long work (indexing, copies and moves between disks or locations, extraction, removing
-files from archives, merging, splitting, comparing and counting text files, duplicate
-searches) runs as jobs. Starting one answers `202` with `{"job": {...}}` (and
+files from archives, packing, merging, splitting, comparing and counting text files,
+duplicate searches) runs as jobs. Starting one answers `202` with `{"job": {...}}` (and
 `"existing": true` when the same work was already queued or running); follow it with
 `GET /api/jobs/{id}` (state `queued`, `running`, `succeeded`, `failed` or `cancelled`,
 plus `progress` and, at the end, `result`), stop it with `POST /api/jobs/{id}/cancel`.

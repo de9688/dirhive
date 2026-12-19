@@ -75,7 +75,7 @@ def unregister(kind: str) -> None:
 
 
 def registered_handlers() -> dict[str, Handler]:
-    from . import archives, duplicates, tasks, textmerge, texttools  # noqa: F401  (registers the built-in handlers)
+    from . import archive_pack, archives, duplicates, tasks, textmerge, texttools  # noqa: F401  (registers the built-in handlers)
 
     return dict(_HANDLERS)
 
