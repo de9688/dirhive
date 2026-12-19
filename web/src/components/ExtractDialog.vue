@@ -2,20 +2,21 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../api'
-import { isEmpty, parseRules, selectEntries, words, type RuleSet } from '../archiveRules'
+import { isEmpty, isMacJunk, parseRules, selectEntries, words, type RuleSet } from '../archiveRules'
 import { formatCount, formatSize } from '../format'
 import { errorText, t } from '../i18n'
 import type { ArchiveListing, Entry } from '../types'
 import Modal from './Modal.vue'
 import RulesInput from './RulesInput.vue'
 
-export interface ExtractOptions { intoFolder: boolean; flatten: boolean; rules: RuleSet | null }
+export interface ExtractOptions { intoFolder: boolean; flatten: boolean; skipJunk: boolean; rules: RuleSet | null }
 
 const props = defineProps<{ locationId: number; entry: Entry; action: (options: ExtractOptions) => Promise<void> }>()
 const emit = defineEmits<{ close: [] }>()
 const intoFolder = ref(true)
 const some = ref(false)
 const flatten = ref(false)
+const skipJunk = ref(true)
 const extText = ref('')
 const patText = ref('')
 const listing = ref<ArchiveListing | null>(null)
@@ -42,10 +43,18 @@ const stem = computed(() => {
 })
 
 const rules = computed(() => parseRules(words(extText.value), words(patText.value, true)))
-const chosen = computed(() => {
+/** The files the rules choose, macOS clutter included. */
+const picked = computed(() => {
   if (!listing.value || isEmpty(rules.value)) return []
-  const picked = selectEntries(listing.value.entries, rules.value)
-  return listing.value.entries.filter((e) => e.kind === 'file' && picked.has(e.path))
+  const hit = selectEntries(listing.value.entries, rules.value)
+  return listing.value.entries.filter((e) => e.kind === 'file' && hit.has(e.path))
+})
+const chosen = computed(() => (skipJunk.value ? picked.value.filter((e) => !isMacJunk(e.path)) : picked.value))
+/** How many macOS clutter files the archive (or, with rules, the choice) has. */
+const junkCount = computed(() => {
+  if (!listing.value) return 0
+  const files = some.value ? picked.value : listing.value.entries.filter((e) => e.kind === 'file')
+  return files.filter((e) => isMacJunk(e.path)).length
 })
 const chosenSize = computed(() => chosen.value.reduce((n, e) => n + e.size, 0))
 const canStart = computed(() => !busy.value && (!some.value || chosen.value.length > 0 || (!listing.value && !isEmpty(rules.value))))
@@ -62,7 +71,7 @@ async function submit() {
   busy.value = true
   error.value = ''
   try {
-    await props.action({ intoFolder: intoFolder.value, flatten: flatten.value, rules: some.value ? rules.value : null })
+    await props.action({ intoFolder: intoFolder.value, flatten: flatten.value, skipJunk: skipJunk.value, rules: some.value ? rules.value : null })
     emit('close')
   } catch (e) {
     error.value = errorText(e)
@@ -95,6 +104,10 @@ async function submit() {
         <label><input v-model="intoFolder" type="radio" :value="false" />{{ t('archive.here') }}</label>
       </fieldset>
       <label class="option-row"><input v-model="flatten" type="checkbox" />{{ t('archive.flatten') }}</label>
+      <label class="option-row">
+        <input v-model="skipJunk" type="checkbox" />{{ t('archive.skipJunk') }}
+        <span v-if="junkCount" class="muted">{{ t('archive.junkFound', { n: formatCount(junkCount) }) }}</span>
+      </label>
       <p class="hint-text">{{ t('archive.extractHint') }}</p>
       <div v-if="error" class="error-text" role="alert">{{ error }}</div>
     </form>

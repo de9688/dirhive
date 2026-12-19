@@ -27,6 +27,13 @@ export function parseRules(extensions: string[], patterns: string[]): RuleSet {
   return { extensions: exts, patterns: pats }
 }
 
+/** What macOS adds to the archives it makes: __MACOSX, ._name files and .DS_Store. */
+export function isMacJunk(name: string): boolean {
+  const parts = cleanPath(name).toLowerCase().split('/')
+  const last = parts[parts.length - 1]
+  return parts.includes('__macosx') || last === '.ds_store' || last.startsWith('._')
+}
+
 export function isEmpty(rules: RuleSet): boolean {
   return !rules.extensions.length && !rules.patterns.length
 }

@@ -31,6 +31,14 @@ def clean_path(name: str) -> str:
     return "/".join(p for p in name.replace("\\", "/").split("/") if p and p != ".")
 
 
+def is_mac_junk(name: str) -> bool:
+    """What macOS adds to the archives it makes: the ``__MACOSX`` folder, the ``._name``
+    files holding the rest of a file (its resource fork and attributes) and ``.DS_Store``
+    folder settings. None of it is any use elsewhere."""
+    parts = clean_path(name).casefold().split("/")
+    return "__macosx" in parts or parts[-1] == ".ds_store" or parts[-1].startswith("._")
+
+
 def _extension(raw: str) -> str:
     return raw.strip().lstrip("*").lstrip(".").casefold()
 

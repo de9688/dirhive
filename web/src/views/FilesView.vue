@@ -413,7 +413,8 @@ function show(entry: Entry) {
 
 async function startExtract(entry: Entry, options: ExtractOptions) {
   const job = await api.post<Job>(`/locations/${locationId.value}/extract`, {
-    path: entry.path, into_folder: options.intoFolder, flatten: options.flatten, ...(options.rules ?? {}),
+    path: entry.path, into_folder: options.intoFolder, flatten: options.flatten, skip_junk: options.skipJunk,
+    ...(options.rules ?? {}),
   })
   trackTransfer(job)
   archiveOpen.value = null

@@ -306,7 +306,9 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"path": "in/photos.zip",
 
 Extraction without rules takes everything, as before; with rules that choose no file the
 job fails with `no_match`. `flatten` puts every file straight into the target, numbering
-names that are taken ("readme (2).txt").
+names that are taken ("readme (2).txt"). What macOS adds to the archives it makes
+(the `__MACOSX` folder, `._name` files and `.DS_Store`) is left out, with rules or without;
+`"skip_junk": false` extracts it too. The result counts it in `junk_skipped`.
 
 `archive/clean` needs at least one rule (`400 no_rules`). zip and tar archives are copied
 entry by entry without what the rules choose (zip names are then stored as UTF-8, tar

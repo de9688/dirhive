@@ -44,6 +44,7 @@ class ExtractIn(RulesIn):
     dest: str | None = None  # default: the archive's folder
     into_folder: bool = True  # into a new folder named after the archive
     flatten: bool = False  # every file straight into the target, without the archive's folders
+    skip_junk: bool = True  # leave out __MACOSX, ._name files and .DS_Store
 
 
 class CleanIn(RulesIn):
@@ -112,10 +113,11 @@ def start_extract(location_id: int, body: ExtractIn, request: Request,
     rules = body.rules()
     dest = normalize(body.dest) if body.dest is not None else split(rel)[0]
     params = {"location_id": location.id, "path": rel, "dest": dest, "into_folder": body.into_folder,
-              "flatten": body.flatten, **(rules.out() if rules else {})}
+              "flatten": body.flatten, "skip_junk": body.skip_junk, **(rules.out() if rules else {})}
     job = enqueue(s, EXTRACT, params, location_id=location.id, created_by=p.user.id)
     audit(request, s, "file.extract", p.user, target_type="path", target_id=f"{location.id}:{rel}",
           details={"dest": dest, "into_folder": body.into_folder, "flatten": body.flatten,
+                   "skip_junk": body.skip_junk,
                    **(rules.out() if rules else {}), "job_id": job.id})
     s.commit()
     return job_out(job)
