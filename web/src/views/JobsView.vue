@@ -9,7 +9,7 @@ import { hasKey, t } from '../i18n'
 import { FINISHED, jobProgress, jobError } from '../jobs'
 import { can, locationById, refreshLocations, session } from '../session'
 import { notifyError } from '../toast'
-import type { CleanResult, CompareResult, ConvertResult, ExtractResult, Job, JobEvent, JobState, MergeResult, EditResult, PackResult, Page, SplitResult, StatsResult, TransferResult } from '../types'
+import type { AppendResult, CleanResult, CompareResult, ConvertResult, ExtractResult, Job, JobEvent, JoinResult, JobState, MergeResult, EditResult, PackResult, Page, SplitResult, StatsResult, TransferResult } from '../types'
 
 const STATES: JobState[] = ['queued', 'running', 'succeeded', 'failed', 'cancelled']
 const jobs = ref<Job[]>([])
@@ -112,6 +112,10 @@ function target(job: Job): string {
   if (job.kind === 'text_compare') {
     return t('jobs.compareTarget', { a: job.params.a?.length ?? 0, b: job.params.b?.length ?? 0, to: `${locName(job.location_id)} / ${job.params.dest ? `${job.params.dest}/` : ''}${job.params.name}` })
   }
+  if (job.kind === 'text_join') {
+    return t('jobs.compareTarget', { a: job.params.a?.length ?? 0, b: job.params.b?.length ?? 0, to: `${locName(job.location_id)} / ${job.params.dest ? `${job.params.dest}/` : ''}${job.params.name}` })
+  }
+  if (job.kind === 'text_append') return t('jobs.appendTarget', { n: job.params.paths?.length ?? 0, to: `${locName(job.location_id)} / ${job.params.target}` })
   if (job.kind === 'text_stats') return t('jobs.statsTarget', { n: job.params.paths?.length ?? 0, loc: locName(job.location_id) })
   if (job.kind === 'transfer') {
     const to = `${locName(job.params.target_location_id)} / ${job.params.target ?? ''}`
@@ -179,6 +183,16 @@ function summary(job: Job): string {
     const r = job.result as CompareResult | null
     if (!r || job.state !== 'succeeded') return ''
     return t('jobs.compareSummary', { a: formatCount(r.lines_a ?? 0), b: formatCount(r.lines_b ?? 0), out: formatCount(r.lines_out ?? 0) })
+  }
+  if (job.kind === 'text_join') {
+    const r = job.result as JoinResult | null
+    if (!r || job.state !== 'succeeded') return ''
+    return t('jobs.joinSummary', { a: formatCount(r.lines_a ?? 0), matched: formatCount(r.matched ?? 0), out: formatCount(r.lines_out ?? 0) })
+  }
+  if (job.kind === 'text_append') {
+    const r = job.result as AppendResult | null
+    if (!r || job.state !== 'succeeded') return ''
+    return t('jobs.appendSummary', { n: formatCount(r.lines_in ?? 0), added: formatCount(r.added ?? 0) })
   }
   if (job.kind === 'text_stats') {
     const r = job.result as StatsResult | null

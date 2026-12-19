@@ -441,6 +441,31 @@ export interface StatsResult {
   longest?: number
   average?: number
   top?: [string, number][]
+  group?: 'line' | 'column' | 'domain'
+  no_value?: number
+  saved?: string | null
+  skipped_count?: number
+  error?: { code: string; message: string }
+}
+
+export interface JoinResult {
+  path?: string
+  lines_a?: number
+  lines_b?: number
+  lines_out?: number
+  matched?: number
+  unmatched?: number
+  skipped_count?: number
+  error?: { code: string; message: string }
+}
+
+export interface AppendResult {
+  path?: string
+  files?: number
+  lines_in?: number
+  added?: number
+  already?: number
+  duplicates?: number
   skipped_count?: number
   error?: { code: string; message: string }
 }

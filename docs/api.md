@@ -545,6 +545,14 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"a": ["all.txt"], "b": ["u
 # Count lines and find the ones repeated most
 curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["lists"], "top": 20}' \
   $DIRHIVE/api/locations/1/text/stats
+
+# Add the phone numbers in phones.txt to users.txt, matched by the e-mail in column 1
+curl -H "$H" -H "Content-Type: application/json" -d '{"a": ["users.txt"], "b": ["phones.txt"],
+  "key": {"separator": ":", "fields": "1"}, "name": "users-phones.txt"}' $DIRHIVE/api/locations/1/text/join
+
+# Add the lines of new.txt that all.txt has not got to the end of all.txt
+curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["new.txt"], "target": "all.txt"}' \
+  $DIRHIVE/api/locations/1/text/append
 ```
 
 `text/split` writes "stem-001.ext", "stem-002.ext", ... into a new folder (`name`, by
@@ -568,12 +576,35 @@ the lines of A that are not in B (`only_a`), that are in both (`both`), or the l
 not in A (`only_b`), in their order, into the new file `name` (in `dest`, by default the
 folder of the first file of the side kept). `trim` (default true) and `ignore_case` apply
 to the comparison; `dedupe` (default true) writes each line once. The result has `path`,
-`lines_a`, `lines_b`, `lines_out` and `duplicates`.
+`lines_a`, `lines_b`, `lines_out` and `duplicates`. With `key` (`{"separator", "fields"}`,
+as for a merge's `column`) lines are matched by those columns only and written whole, such
+as the lines of A whose e-mail is in B; a line without the columns is never in the other
+side.
+
+`text/join` writes every line of A with the first B line of the same key added after it:
+`key` gives A's key columns (and B's, unless `key_b` gives other ones); `take` is `rest`
+(B's other columns, the default) or `line` (the whole B line), joined with A's key
+separator. `unmatched` is `keep` (A's lines without a match stay as they are, the default)
+or `drop`. `trim` (default true) and `ignore_case` apply to the keys. The result has `path`,
+`lines_a`, `lines_b`, `lines_out`, `matched` and `unmatched`.
+
+`text/append` adds the lines of `paths` (files and folders; `target` itself is left out)
+that the master file `target` has not got to its end, each once: by the whole line, or by
+`key`. The master is changed in place, not copied to the trash; a UTF-8 master is copied
+byte for byte, one in another encoding is written out as UTF-8, and its line ends (LF or
+CRLF) are kept. A master that changed meanwhile fails the job with `changed`; with nothing
+new the file is not touched. The result has `added`, `already` (lines the master had),
+`duplicates` (repeated among the new lines), `lines_in` and `rewritten`.
 
 `text/stats` writes nothing. Its result has `lines`, `empty`, `distinct`, `repeated`
 (lines that repeat an earlier one), `longest` and `average` (in characters), and `top`:
 the most repeated lines, `[line, count]`, longest first by count (`top`, 1 to 100,
 default 20). Like the duplicate search it reads whole files, so it needs write access.
+`group` counts something else instead of whole lines: `column` (the values of the columns
+in `column`, `{"separator", "fields"}`) or `domain` (an e-mail address's domain or a web
+address's host); then `top` holds the most common values, `no_value` the lines without
+one. `save` (a file name) also writes every value and its count, `value<TAB>count`, most
+common first, next to the first chosen file (`saved` in the result).
 
 ## Jobs
 

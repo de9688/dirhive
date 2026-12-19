@@ -5,7 +5,7 @@ import { api, ApiError } from './api'
 import { formatCount, formatSize } from './format'
 import { errorText, t } from './i18n'
 import { notify } from './toast'
-import type { CleanResult, CompareResult, ConvertResult, EditResult, ExtractResult, Job, MergeResult, PackResult, SplitResult, TransferResult } from './types'
+import type { AppendResult, CleanResult, CompareResult, ConvertResult, EditResult, ExtractResult, Job, JoinResult, MergeResult, PackResult, SplitResult, TransferResult } from './types'
 
 export const FINISHED = new Set(['succeeded', 'failed', 'cancelled'])
 
@@ -156,6 +156,24 @@ function announceCompare(job: Job): void {
   notify(t('compare.done', { path: r?.path ?? '', lines: formatCount(r?.lines_out ?? 0) }), 'success', 8000)
 }
 
+function announceJoin(job: Job): void {
+  const r = job.result as JoinResult | null
+  if (job.state === 'failed') {
+    notify(`${t('join.failed')}: ${jobError(job)}`, 'error', 9000)
+    return
+  }
+  notify(t('join.done', { path: r?.path ?? '', lines: formatCount(r?.lines_out ?? 0), matched: formatCount(r?.matched ?? 0) }), 'success', 8000)
+}
+
+function announceAppend(job: Job): void {
+  const r = job.result as AppendResult | null
+  if (job.state === 'failed') {
+    notify(`${t('append.failed')}: ${jobError(job)}`, 'error', 9000)
+    return
+  }
+  notify(t(r?.added ? 'append.done' : 'append.nothing', { path: r?.path ?? '', n: formatCount(r?.added ?? 0), already: formatCount(r?.already ?? 0) }), 'success', 8000)
+}
+
 export async function cancelJob(id: number): Promise<void> {
   await api.post(`/jobs/${id}/cancel`)
 }
@@ -195,6 +213,14 @@ function announce(job: Job): void {
   }
   if (job.kind === 'text_compare') {
     announceCompare(job)
+    return
+  }
+  if (job.kind === 'text_join') {
+    announceJoin(job)
+    return
+  }
+  if (job.kind === 'text_append') {
+    announceAppend(job)
     return
   }
   const r = job.result as TransferResult | null

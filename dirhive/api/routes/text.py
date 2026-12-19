@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from ...jobs import enqueue
 from ...paths import normalize, split
 from ...textmerge import TEXT_MERGE, check_steps
-from ...texttools import MAX_PARTS, MAX_TOP, TEXT_COMPARE, TEXT_SPLIT, TEXT_STATS
+from ...texttools import MAX_PARTS, MAX_TOP, TEXT_APPEND, TEXT_COMPARE, TEXT_JOIN, TEXT_SPLIT, TEXT_STATS, check_key
 from ..deps import Principal, audit, db_session, load_location, principal
 from ..errors import ApiError
 from ..out import job_out
@@ -91,6 +91,7 @@ class CompareIn(Sources):
     a: list[str] = Field(min_length=1, max_length=10_000)
     b: list[str] = Field(min_length=1, max_length=10_000)
     mode: Literal["only_a", "both", "only_b"] = "only_a"
+    key: ColumnIn | None = None  # match lines by these columns (the line is kept whole)
     ignore_case: bool = False
     trim: bool = True
     dedupe: bool = True
@@ -99,11 +100,43 @@ class CompareIn(Sources):
     newline: Literal["lf", "crlf"] = "lf"
 
 
+class JoinIn(Sources):
+    a: list[str] = Field(min_length=1, max_length=10_000)  # every line of these is written
+    b: list[str] = Field(min_length=1, max_length=10_000)  # looked up by the key
+    key: ColumnIn  # A's key columns (and B's, unless key_b)
+    key_b: ColumnIn | None = None
+    take: Literal["rest", "line"] = "rest"  # B's other columns, or its whole line
+    unmatched: Literal["keep", "drop"] = "keep"  # A's lines without a match
+    ignore_case: bool = False
+    trim: bool = True
+    dest: str | None = None  # default: the folder of the first A path
+    name: str = Field(min_length=1, max_length=255)
+    newline: Literal["lf", "crlf"] = "lf"
+
+
+class AppendIn(Sources):
+    paths: list[str] = Field(min_length=1, max_length=10_000)  # where the new lines come from
+    target: str = Field(min_length=1)  # the master file, changed in place
+    key: ColumnIn | None = None  # new by these columns only
+    ignore_case: bool = False
+    trim: bool = True
+
+
 class StatsIn(Sources):
     paths: list[str] = Field(min_length=1, max_length=10_000)
     ignore_case: bool = False
     trim: bool = False
     top: int = Field(default=20, ge=1, le=MAX_TOP)
+    group: Literal["line", "column", "domain"] = "line"  # what is counted
+    column: ColumnIn | None = None  # group "column"
+    save: str | None = Field(default=None, max_length=255)  # also write every value and its count
+
+
+def _key_checked(spec: ColumnIn | None, required: bool = False) -> None:
+    try:
+        check_key(spec.model_dump() if spec else None, required=required)
+    except ValueError as exc:
+        raise ApiError(400, "bad_steps", str(exc)) from exc
 
 
 def _paths(raw: list[str]) -> list[str]:
@@ -168,13 +201,46 @@ def start_compare(location_id: int, body: CompareIn, request: Request,
                   p: Principal = Depends(principal), s: Session = Depends(db_session)):
     """The lines of A not in B (``only_a``), in both, or of B not in A, into a new file."""
     location, _ = load_location(s, p, location_id, "write")
+    _key_checked(body.key)
     a, b = _paths(body.a), _paths(body.b)
     first = b if body.mode == "only_b" else a
     dest = normalize(body.dest) if body.dest is not None else split(first[0])[0]
     params = {"location_id": location.id, "a": a, "b": b, "dest": dest, "name": _name(body.name),
               **body.model_dump(exclude={"a", "b", "dest", "name"})}
     return _start(request, s, p, location, TEXT_COMPARE, params, "file.text_compare", dest,
-                  {"a": len(a), "b": len(b), "mode": body.mode, "name": params["name"]})
+                  {"a": len(a), "b": len(b), "mode": body.mode, "name": params["name"],
+                   **({"key": body.key.fields} if body.key else {})})
+
+
+@router.post("/{location_id}/text/join", status_code=202)
+def start_join(location_id: int, body: JoinIn, request: Request,
+               p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """Every line of A with the matching B line's columns added, into a new file."""
+    location, _ = load_location(s, p, location_id, "write")
+    _key_checked(body.key, True)
+    _key_checked(body.key_b)
+    a, b = _paths(body.a), _paths(body.b)
+    dest = normalize(body.dest) if body.dest is not None else split(a[0])[0]
+    params = {"location_id": location.id, "a": a, "b": b, "dest": dest, "name": _name(body.name),
+              **body.model_dump(exclude={"a", "b", "dest", "name"})}
+    return _start(request, s, p, location, TEXT_JOIN, params, "file.text_join", dest,
+                  {"a": len(a), "b": len(b), "key": body.key.fields, "name": params["name"]})
+
+
+@router.post("/{location_id}/text/append", status_code=202)
+def start_append(location_id: int, body: AppendIn, request: Request,
+                 p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """Add the lines the master file has not got to its end (the file is changed in place)."""
+    location, _ = load_location(s, p, location_id, "write")
+    _key_checked(body.key)
+    target = normalize(body.target)
+    if not target:
+        raise ApiError(400, "invalid_path", "say which file the lines go into")
+    paths = _paths(body.paths)
+    params = {"location_id": location.id, "paths": paths, "target": target,
+              **body.model_dump(exclude={"paths", "target"})}
+    return _start(request, s, p, location, TEXT_APPEND, params, "file.text_append", target,
+                  {"count": len(paths), **({"key": body.key.fields} if body.key else {})})
 
 
 @router.post("/{location_id}/text/stats", status_code=202)
@@ -183,7 +249,10 @@ def start_stats(location_id: int, body: StatsIn, request: Request,
     """Count the lines of text files: how many, how many different, which repeat most
     (reads whole files in the background, so like the duplicate scan it needs write access)."""
     location, _ = load_location(s, p, location_id, "write")
+    if body.group == "column":
+        _key_checked(body.column, True)
     paths = _paths(body.paths)
-    params = {"location_id": location.id, "paths": paths, **body.model_dump(exclude={"paths"})}
+    params = {"location_id": location.id, "paths": paths, **body.model_dump(exclude={"paths", "save"}),
+              "save": _name(body.save) if body.save else None}
     return _start(request, s, p, location, TEXT_STATS, params, "file.text_stats", paths[0],
                   {"count": len(paths)})
