@@ -85,6 +85,7 @@ function toggleLanguage() {
         >
           <Icon name="pie" />{{ t('nav.space') }}
         </router-link>
+        <router-link :to="{ name: 'tools' }" class="nav-item" active-class="active"><Icon name="menu" />{{ t('nav.tools') }}</router-link>
         <router-link :to="{ name: 'recent' }" class="nav-item" :class="{ active: route.name === 'recent' || route.name === 'favorites' }">
           <Icon name="clock" />{{ t('nav.recent') }}
         </router-link>

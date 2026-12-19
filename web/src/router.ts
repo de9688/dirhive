@@ -22,6 +22,7 @@ export const router = createRouter({
     { path: '/duplicates/:id(\\d+)', name: 'duplicates', component: () => import('./views/DuplicatesView.vue') },
     { path: '/search/:id(\\d+)', name: 'search', component: () => import('./views/SearchView.vue') },
     { path: '/space/:id(\\d+)/:path(.*)*', name: 'space', component: () => import('./views/SpaceView.vue') },
+    { path: '/tools', name: 'tools', component: () => import('./views/ToolsView.vue') },
     { path: '/jobs', name: 'jobs', component: () => import('./views/JobsView.vue') },
     { path: '/recent', name: 'recent', component: () => import('./views/BookmarksView.vue') },
     { path: '/favorites', name: 'favorites', component: () => import('./views/BookmarksView.vue') },

@@ -8,6 +8,9 @@ upgrades the database).
 
 ### Archives and text files
 
+- A **Toolbox** page in the left menu lists every text and archive tool with what it does
+  and what it works on; picking one opens the file page with a banner saying what to tick,
+  and starts the tool from there.
 - The tools are easier to find: a **Tools** menu on the file page lists every text and
   archive tool with a line on what it does, greys out the ones that cannot be used yet and
   says what to tick first; with nothing ticked, the text tools work on the folder shown. In
