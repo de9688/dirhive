@@ -348,10 +348,72 @@ number and nothing is replaced. `dedupe` (default true) keeps the first copy of 
 the data folder, which needs about twice the input size free. The result has `path`,
 `files`, `lines_in`, `lines_out`, `duplicates`, `empty`, `encodings` and `skipped`.
 
+Each line can also go through these steps, in this order (any that are left out are not
+done; a request that cannot be used answers `400 bad_steps`):
+
+```bash
+curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"], "name": "users.txt",
+  "trim": true,
+  "column": {"separator": ":", "fields": "1"},
+  "replace": [{"find": "@old.example", "to": "@new.example"},
+              {"find": "\\s+", "to": " ", "regex": true}],
+  "filter": {"mode": "drop", "words": ["test", "^#"], "regex": true, "ignore_case": true},
+  "min_length": 3, "max_length": 64, "drop_empty": true,
+  "dedupe": true, "sort": "asc", "sort_numeric": false}' $DIRHIVE/api/locations/1/text/merge
+```
+
+- `column`: split each line at `separator` and keep the `fields` given, counted from 1
+  (`"2"`, `"1,3"`, `"2-4"`, `"3-"`), joined by the same separator. A line with none of
+  them is dropped (`no_column` in the result).
+- `replace`: up to 20 replacements, done one after the other; plain text unless `regex`
+  (Python syntax; `\1` in `to` refers to a group). `replaced` counts the changed lines.
+- `filter`: `keep` only the lines containing one of `words`, or `drop` them (`filtered`).
+- `min_length`, `max_length`: in characters, after the steps above (`by_length`).
+- `sort`: `asc` or `desc`, after the repeats are removed; `sort_numeric` puts lines that
+  start with a number first, by its value; `ignore_case` also applies. There are no
+  `headers` when sorting. Large inputs are sorted in runs on disk and merged.
+
+## Splitting, comparing and counting text files
+
+```bash
+# Cut a file into parts of 100 000 lines (or "by": "bytes", or "parts": how many files)
+curl -H "$H" -H "Content-Type: application/json" -d '{"path": "big.txt", "by": "lines",
+  "count": 100000}' $DIRHIVE/api/locations/1/text/split      # -> folder "big (split)"
+
+# The lines of A that are not in B
+curl -H "$H" -H "Content-Type: application/json" -d '{"a": ["all.txt"], "b": ["used.txt"],
+  "mode": "only_a", "name": "unused.txt"}' $DIRHIVE/api/locations/1/text/compare
+
+# Count lines and find the ones repeated most
+curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["lists"], "top": 20}' \
+  $DIRHIVE/api/locations/1/text/stats
+```
+
+`text/split` writes "stem-001.ext", "stem-002.ext", ... into a new folder (`name`, by
+default "stem (split)", numbered if taken) next to the file or in `dest`. Lines are never
+cut: with `bytes` a part ends after the line that reaches the size; with `parts` the file
+is cut into at most that many parts of about the same size. The bytes are copied as they
+are, so the parts keep the file's encoding; UTF-16 files are written as UTF-8. The result
+has `path` (the folder), `files`, `names` (the first 20), `lines` and `encoding`; an empty
+file fails with `empty_file`, a binary one with `binary_file`.
+
+`text/compare` reads the files and folders in `a` and in `b` like a merge does and writes
+the lines of A that are not in B (`only_a`), that are in both (`both`), or the lines of B
+not in A (`only_b`), in their order, into the new file `name` (in `dest`, by default the
+folder of the first file of the side kept). `trim` (default true) and `ignore_case` apply
+to the comparison; `dedupe` (default true) writes each line once. The result has `path`,
+`lines_a`, `lines_b`, `lines_out` and `duplicates`.
+
+`text/stats` writes nothing. Its result has `lines`, `empty`, `distinct`, `repeated`
+(lines that repeat an earlier one), `longest` and `average` (in characters), and `top`:
+the most repeated lines, `[line, count]`, longest first by count (`top`, 1 to 100,
+default 20). Like the duplicate search it reads whole files, so it needs write access.
+
 ## Jobs
 
 Long work (indexing, copies and moves between disks or locations, extraction, removing
-files from archives, merging text files, duplicate searches) runs as jobs. Starting one answers `202` with `{"job": {...}}` (and
+files from archives, merging, splitting, comparing and counting text files, duplicate
+searches) runs as jobs. Starting one answers `202` with `{"job": {...}}` (and
 `"existing": true` when the same work was already queued or running); follow it with
 `GET /api/jobs/{id}` (state `queued`, `running`, `succeeded`, `failed` or `cancelled`,
 plus `progress` and, at the end, `result`), stop it with `POST /api/jobs/{id}/cancel`.

@@ -1,0 +1,389 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Text tools for the chosen files and folders: merge and tidy lines into a new file,
+     split one file, compare two sets of lines, count lines. -->
+<script setup lang="ts">
+import { computed, onBeforeUnmount, reactive, ref } from 'vue'
+import { api } from '../api'
+import { words } from '../archiveRules'
+import { formatCount, formatSize } from '../format'
+import { errorText, t } from '../i18n'
+import { FINISHED, followJob, jobError, jobProgress } from '../jobs'
+import type { Entry, Job, StatsResult } from '../types'
+import Modal from './Modal.vue'
+
+export type TextTool = 'merge' | 'split' | 'compare' | 'stats'
+
+const props = defineProps<{
+  locationId: number
+  entries: Entry[]
+  folder: string
+  /** Starts a job that writes files; the dialog closes when it is queued. */
+  action: (tool: Exclude<TextTool, 'stats'>, body: Record<string, unknown>) => Promise<void>
+}>()
+const emit = defineEmits<{ close: [] }>()
+
+const single = computed(() => (props.entries.length === 1 && props.entries[0].kind === 'file' ? props.entries[0] : null))
+const folders = computed(() => props.entries.some((e) => e.kind === 'dir'))
+const tools = computed<TextTool[]>(() => [
+  'merge', ...(single.value ? ['split' as const] : []), ...(props.entries.length >= 2 ? ['compare' as const] : []), 'stats',
+])
+const tool = ref<TextTool>('merge')
+const busy = ref(false)
+const error = ref('')
+
+function stem(name: string): string {
+  const dot = name.lastIndexOf('.')
+  return dot > 0 ? name.slice(0, dot) : name
+}
+const badName = (n: string) => !n.trim() || n.includes('/') || n.trim() === '.' || n.trim() === '..'
+
+// -- merge and tidy --------------------------------------------------------------------------
+
+interface Saved {
+  recursive?: boolean; extensions?: string[]; dedupe?: boolean; ignore_case?: boolean; trim?: boolean
+  drop_empty?: boolean; headers?: boolean; newline?: 'lf' | 'crlf'; sort?: 'none' | 'asc' | 'desc'; sort_numeric?: boolean
+  separator?: string
+}
+const saved = JSON.parse(localStorage.getItem('dirhive.merge') ?? '{}') as Saved
+const merge = reactive({
+  name: single.value ? t('merge.dedupedName', { name: stem(single.value.name) }) : t('merge.mergedName'),
+  recursive: saved.recursive ?? true,
+  extText: (saved.extensions ?? ['txt']).join(' '),
+  dedupe: saved.dedupe ?? true,
+  ignoreCase: saved.ignore_case ?? false,
+  trim: saved.trim ?? false,
+  dropEmpty: saved.drop_empty ?? false,
+  headers: saved.headers ?? false,
+  newline: saved.newline ?? 'lf',
+  sort: saved.sort ?? 'none',
+  sortNumeric: saved.sort_numeric ?? false,
+  column: false,
+  separator: saved.separator ?? ':',
+  customSeparator: '',
+  fields: '1',
+  filterMode: 'off' as 'off' | 'keep' | 'drop',
+  filterText: '',
+  filterRegex: false,
+  filterIgnoreCase: true,
+  minLength: '' as string | number,
+  maxLength: '' as string | number,
+  replace: [] as { find: string; to: string; regex: boolean }[],
+})
+const SEPARATORS = [':', '----', '\t', ',', ';', '|', ' ']
+const separatorLabel = (s: string) => (s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
+const separator = computed(() => (merge.separator === 'custom' ? merge.customSeparator : merge.separator))
+const lengthOf = (v: string | number) => (v === '' || v === null ? null : Number(v))
+
+function mergeBody(): Record<string, unknown> {
+  const exts = words(merge.extText)
+  const body: Record<string, unknown> = {
+    paths: props.entries.map((e) => e.path), dest: props.folder, name: merge.name.trim(),
+    recursive: merge.recursive, extensions: exts.length ? exts : ['txt'], dedupe: merge.dedupe,
+    ignore_case: merge.ignoreCase, trim: merge.trim, drop_empty: merge.dropEmpty, headers: merge.headers,
+    newline: merge.newline, sort: merge.sort, sort_numeric: merge.sortNumeric,
+    min_length: lengthOf(merge.minLength), max_length: lengthOf(merge.maxLength),
+    replace: merge.replace.filter((r) => r.find).map((r) => ({ ...r, ignore_case: false })),
+  }
+  if (merge.column && separator.value) body.column = { separator: separator.value, fields: merge.fields.trim() || '1' }
+  const filterWords = merge.filterText.split('\n').map((w) => w.trim()).filter(Boolean)
+  if (merge.filterMode !== 'off' && filterWords.length) {
+    body.filter = { mode: merge.filterMode, words: filterWords, regex: merge.filterRegex, ignore_case: merge.filterIgnoreCase }
+  }
+  return body
+}
+
+function remember(): void {
+  const keep: Saved = {
+    recursive: merge.recursive, extensions: words(merge.extText), dedupe: merge.dedupe, ignore_case: merge.ignoreCase,
+    trim: merge.trim, drop_empty: merge.dropEmpty, headers: merge.headers, newline: merge.newline,
+    sort: merge.sort, sort_numeric: merge.sortNumeric, separator: merge.separator === 'custom' ? ':' : merge.separator,
+  }
+  localStorage.setItem('dirhive.merge', JSON.stringify(keep))
+}
+
+const steps = computed(() => [
+  merge.sort !== 'none', merge.column, merge.replace.some((r) => r.find), merge.filterMode !== 'off',
+  merge.minLength !== '' || merge.maxLength !== '',
+].filter(Boolean).length)
+
+// -- split -----------------------------------------------------------------------------------
+
+const split = reactive({
+  by: 'lines' as 'lines' | 'bytes' | 'parts',
+  count: 100000 as number | string,
+  name: single.value ? t('split.folderName', { name: stem(single.value.name) }) : '',
+})
+const splitCount = computed(() => {
+  const n = Number(split.count)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return split.by === 'bytes' ? Math.round(n * 1024 * 1024) : Math.floor(n)
+})
+const splitEstimate = computed(() => {
+  const size = single.value?.size ?? 0
+  if (!splitCount.value || !size) return ''
+  if (split.by === 'parts') return t('split.aboutSize', { size: formatSize(Math.ceil(size / splitCount.value)) })
+  if (split.by === 'bytes') return t('split.aboutFiles', { n: formatCount(Math.ceil(size / splitCount.value)) })
+  return ''
+})
+
+// -- compare ---------------------------------------------------------------------------------
+
+const sides = reactive<Record<string, 'a' | 'b'>>(Object.fromEntries(props.entries.map((e, i) => [e.path, i === 0 ? 'a' : 'b'])))
+const compare = reactive({
+  mode: 'only_a' as 'only_a' | 'both' | 'only_b',
+  ignoreCase: false,
+  trim: true,
+  dedupe: true,
+  name: t('compare.defaultName'),
+})
+const sideA = computed(() => props.entries.filter((e) => sides[e.path] === 'a'))
+const sideB = computed(() => props.entries.filter((e) => sides[e.path] === 'b'))
+
+// -- stats -----------------------------------------------------------------------------------
+
+const stats = reactive({ ignoreCase: false, trim: false, top: 20 })
+const statsJob = ref<Job | null>(null)
+let stopFollowing: (() => void) | null = null
+onBeforeUnmount(() => stopFollowing?.())
+const statsResult = computed(() => (statsJob.value?.state === 'succeeded' ? statsJob.value.result as StatsResult : null))
+
+// -- starting --------------------------------------------------------------------------------
+
+const canStart = computed(() => {
+  if (busy.value) return false
+  if (tool.value === 'merge') return !badName(merge.name) && (!merge.column || !!separator.value)
+  if (tool.value === 'split') return !!splitCount.value && !badName(split.name)
+  if (tool.value === 'compare') return sideA.value.length > 0 && sideB.value.length > 0 && !badName(compare.name)
+  return !statsJob.value || FINISHED.has(statsJob.value.state)
+})
+
+async function submit() {
+  busy.value = true
+  error.value = ''
+  try {
+    if (tool.value === 'merge') {
+      remember()
+      await props.action('merge', mergeBody())
+    } else if (tool.value === 'split') {
+      await props.action('split', { path: single.value!.path, by: split.by, count: splitCount.value, name: split.name.trim() })
+    } else if (tool.value === 'compare') {
+      const exts = words(merge.extText)
+      await props.action('compare', {
+        a: sideA.value.map((e) => e.path), b: sideB.value.map((e) => e.path), mode: compare.mode,
+        ignore_case: compare.ignoreCase, trim: compare.trim, dedupe: compare.dedupe, name: compare.name.trim(),
+        dest: props.folder, recursive: merge.recursive, extensions: exts.length ? exts : ['txt'],
+      })
+    } else {
+      const exts = words(merge.extText)
+      const job = await api.post<Job>(`/locations/${props.locationId}/text/stats`, {
+        paths: props.entries.map((e) => e.path), ignore_case: stats.ignoreCase, trim: stats.trim, top: stats.top,
+        recursive: merge.recursive, extensions: exts.length ? exts : ['txt'],
+      })
+      statsJob.value = job
+      stopFollowing?.()
+      stopFollowing = followJob(job.id, (update) => { statsJob.value = update }, 1000)
+      return
+    }
+    emit('close')
+  } catch (e) {
+    error.value = errorText(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+const title = computed(() => (single.value ? t('textTools.titleOne', { name: single.value.name }) : t('textTools.title', { n: formatCount(props.entries.length) })))
+</script>
+
+<template>
+  <Modal :title="title" wide @close="emit('close')">
+    <div class="stack">
+      <div class="segmented" role="tablist">
+        <button v-for="k in tools" :key="k" type="button" class="btn btn-sm" :class="{ active: tool === k }" role="tab" :aria-selected="tool === k" @click="tool = k; error = ''">
+          {{ t(`textTools.tab.${k}`) }}
+        </button>
+      </div>
+
+      <form id="text-tools-form" class="stack" @submit.prevent="submit">
+        <!-- files taken from folders, for every tool -->
+        <template v-if="folders && tool !== 'split'">
+          <div class="field">
+            <label for="tt-ext">{{ t('merge.extensions') }}</label>
+            <input id="tt-ext" v-model="merge.extText" class="input" placeholder="txt" autocomplete="off" spellcheck="false" />
+            <span class="hint">{{ t('merge.extensionsHint') }}</span>
+          </div>
+          <label class="option-row"><input v-model="merge.recursive" type="checkbox" />{{ t('merge.recursive') }}</label>
+        </template>
+
+        <template v-if="tool === 'merge'">
+          <div class="field">
+            <label for="tt-name">{{ t('merge.name') }}</label>
+            <input id="tt-name" v-model="merge.name" class="input" autocomplete="off" spellcheck="false" />
+          </div>
+          <label class="option-row"><input v-model="merge.dedupe" type="checkbox" />{{ t('merge.dedupe') }}</label>
+          <label class="option-row"><input v-model="merge.ignoreCase" type="checkbox" />{{ t('merge.ignoreCase') }}</label>
+          <label class="option-row"><input v-model="merge.trim" type="checkbox" />{{ t('merge.trim') }}</label>
+          <label class="option-row"><input v-model="merge.dropEmpty" type="checkbox" />{{ t('merge.dropEmpty') }}</label>
+          <label v-if="!single && merge.sort === 'none'" class="option-row"><input v-model="merge.headers" type="checkbox" />{{ t('merge.headers') }}</label>
+
+          <details class="tt-more" :open="steps > 0">
+            <summary>{{ t('textTools.more') }}<span v-if="steps" class="muted"> · {{ t('textTools.stepsOn', { n: steps }) }}</span></summary>
+            <div class="stack">
+              <div class="tt-row">
+                <label class="label" for="tt-sort">{{ t('textTools.sort') }}</label>
+                <select id="tt-sort" v-model="merge.sort" class="select" style="width: auto">
+                  <option value="none">{{ t('textTools.sortNone') }}</option>
+                  <option value="asc">{{ t('textTools.sortAsc') }}</option>
+                  <option value="desc">{{ t('textTools.sortDesc') }}</option>
+                </select>
+                <label v-if="merge.sort !== 'none'" class="option-row"><input v-model="merge.sortNumeric" type="checkbox" />{{ t('textTools.sortNumeric') }}</label>
+              </div>
+
+              <div class="tt-row">
+                <label class="option-row"><input v-model="merge.column" type="checkbox" />{{ t('textTools.column') }}</label>
+                <template v-if="merge.column">
+                  <select v-model="merge.separator" class="select" style="width: auto" :aria-label="t('textTools.separator')">
+                    <option v-for="s in SEPARATORS" :key="s" :value="s">{{ separatorLabel(s) }}</option>
+                    <option value="custom">{{ t('textTools.custom') }}</option>
+                  </select>
+                  <input v-if="merge.separator === 'custom'" v-model="merge.customSeparator" class="input tt-short" maxlength="20" :aria-label="t('textTools.separator')" />
+                  <input v-model="merge.fields" class="input tt-short" placeholder="1" :aria-label="t('textTools.fields')" />
+                </template>
+              </div>
+              <span v-if="merge.column" class="hint-text">{{ t('textTools.columnHint') }}</span>
+
+              <div class="stack" style="gap: 6px">
+                <span class="label">{{ t('textTools.replace') }}</span>
+                <div v-for="(r, i) in merge.replace" :key="i" class="tt-row">
+                  <input v-model="r.find" class="input" :placeholder="t('textTools.find')" />
+                  <input v-model="r.to" class="input" :placeholder="t('textTools.to')" />
+                  <label class="option-row"><input v-model="r.regex" type="checkbox" />{{ t('textTools.regex') }}</label>
+                  <button type="button" class="btn btn-sm btn-ghost" :aria-label="t('textTools.removeRow')" @click="merge.replace.splice(i, 1)">×</button>
+                </div>
+                <button v-if="merge.replace.length < 20" type="button" class="btn btn-sm" style="align-self: flex-start" @click="merge.replace.push({ find: '', to: '', regex: false })">
+                  {{ t('textTools.addReplace') }}
+                </button>
+              </div>
+
+              <div class="stack" style="gap: 6px">
+                <div class="tt-row">
+                  <label class="label" for="tt-filter">{{ t('textTools.filter') }}</label>
+                  <select id="tt-filter" v-model="merge.filterMode" class="select" style="width: auto">
+                    <option value="off">{{ t('textTools.filterOff') }}</option>
+                    <option value="keep">{{ t('textTools.filterKeep') }}</option>
+                    <option value="drop">{{ t('textTools.filterDrop') }}</option>
+                  </select>
+                </div>
+                <template v-if="merge.filterMode !== 'off'">
+                  <textarea v-model="merge.filterText" class="input" rows="3" :placeholder="t('textTools.filterWords')" spellcheck="false" />
+                  <div class="tt-row">
+                    <label class="option-row"><input v-model="merge.filterIgnoreCase" type="checkbox" />{{ t('textTools.ignoreCase') }}</label>
+                    <label class="option-row"><input v-model="merge.filterRegex" type="checkbox" />{{ t('textTools.regex') }}</label>
+                  </div>
+                </template>
+              </div>
+
+              <div class="tt-row">
+                <span class="label">{{ t('textTools.length') }}</span>
+                <input v-model="merge.minLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.min')" />
+                <span class="muted">–</span>
+                <input v-model="merge.maxLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.max')" />
+                <span class="muted">{{ t('textTools.chars') }}</span>
+              </div>
+
+              <div class="tt-row">
+                <label class="label" for="tt-newline">{{ t('merge.newline') }}</label>
+                <select id="tt-newline" v-model="merge.newline" class="select" style="width: auto">
+                  <option value="lf">{{ t('merge.lf') }}</option>
+                  <option value="crlf">{{ t('merge.crlf') }}</option>
+                </select>
+              </div>
+              <p class="hint-text">{{ t('textTools.order') }}</p>
+            </div>
+          </details>
+          <p class="hint-text">{{ t('merge.hint') }}</p>
+        </template>
+
+        <template v-else-if="tool === 'split'">
+          <div class="tt-row">
+            <select v-model="split.by" class="select" style="width: auto" :aria-label="t('split.by')">
+              <option value="lines">{{ t('split.byLines') }}</option>
+              <option value="bytes">{{ t('split.byBytes') }}</option>
+              <option value="parts">{{ t('split.byParts') }}</option>
+            </select>
+            <input v-model="split.count" type="number" min="1" :step="split.by === 'bytes' ? 'any' : 1" class="input tt-mid" :aria-label="t('split.count')" />
+            <span class="muted">{{ t(`split.unit.${split.by}`) }}</span>
+            <span v-if="splitEstimate" class="muted">· {{ splitEstimate }}</span>
+          </div>
+          <div class="field">
+            <label for="tt-split-name">{{ t('split.folder') }}</label>
+            <input id="tt-split-name" v-model="split.name" class="input" autocomplete="off" spellcheck="false" />
+          </div>
+          <p class="hint-text">{{ t('split.hint') }}</p>
+        </template>
+
+        <template v-else-if="tool === 'compare'">
+          <div class="stack" style="gap: 4px">
+            <span class="label">{{ t('compare.sides') }}</span>
+            <div v-for="e in entries" :key="e.path" class="tt-row">
+              <div class="segmented">
+                <label :class="{ active: sides[e.path] === 'a' }"><input v-model="sides[e.path]" type="radio" value="a" />A</label>
+                <label :class="{ active: sides[e.path] === 'b' }"><input v-model="sides[e.path]" type="radio" value="b" />B</label>
+              </div>
+              <span class="ellipsis">{{ e.name }}</span>
+            </div>
+          </div>
+          <fieldset class="choice">
+            <legend class="label">{{ t('compare.keep') }}</legend>
+            <label><input v-model="compare.mode" type="radio" value="only_a" />{{ t('compare.onlyA') }}</label>
+            <label><input v-model="compare.mode" type="radio" value="both" />{{ t('compare.both') }}</label>
+            <label><input v-model="compare.mode" type="radio" value="only_b" />{{ t('compare.onlyB') }}</label>
+          </fieldset>
+          <label class="option-row"><input v-model="compare.trim" type="checkbox" />{{ t('compare.trim') }}</label>
+          <label class="option-row"><input v-model="compare.ignoreCase" type="checkbox" />{{ t('merge.ignoreCase') }}</label>
+          <label class="option-row"><input v-model="compare.dedupe" type="checkbox" />{{ t('compare.dedupe') }}</label>
+          <div class="field">
+            <label for="tt-cmp-name">{{ t('merge.name') }}</label>
+            <input id="tt-cmp-name" v-model="compare.name" class="input" autocomplete="off" spellcheck="false" />
+          </div>
+        </template>
+
+        <template v-else>
+          <label class="option-row"><input v-model="stats.trim" type="checkbox" />{{ t('merge.trim') }}</label>
+          <label class="option-row"><input v-model="stats.ignoreCase" type="checkbox" />{{ t('merge.ignoreCase') }}</label>
+          <div class="tt-row">
+            <label class="label" for="tt-top">{{ t('stats.top') }}</label>
+            <input id="tt-top" v-model.number="stats.top" type="number" min="1" max="100" class="input tt-short" />
+          </div>
+          <div v-if="statsJob && !FINISHED.has(statsJob.state)" class="stack" style="gap: 6px">
+            <span class="muted">{{ t('stats.counting') }} {{ statsJob.progress.message }}</span>
+            <div class="progress" :class="{ indeterminate: jobProgress(statsJob) === null }"><div :style="{ width: `${jobProgress(statsJob) ?? 0}%` }" /></div>
+          </div>
+          <div v-else-if="statsJob && statsJob.state === 'failed'" class="error-text" role="alert">{{ jobError(statsJob) }}</div>
+          <template v-if="statsResult">
+            <div class="tt-stats">
+              <div><strong>{{ formatCount(statsResult.lines ?? 0) }}</strong><span>{{ t('stats.lines') }}</span></div>
+              <div><strong>{{ formatCount(statsResult.distinct ?? 0) }}</strong><span>{{ t('stats.distinct') }}</span></div>
+              <div><strong>{{ formatCount(statsResult.repeated ?? 0) }}</strong><span>{{ t('stats.repeated') }}</span></div>
+              <div><strong>{{ formatCount(statsResult.empty ?? 0) }}</strong><span>{{ t('stats.empty') }}</span></div>
+              <div><strong>{{ formatCount(statsResult.longest ?? 0) }}</strong><span>{{ t('stats.longest') }}</span></div>
+              <div><strong>{{ statsResult.average ?? 0 }}</strong><span>{{ t('stats.average') }}</span></div>
+            </div>
+            <div v-if="statsResult.top?.length" class="rule-preview">
+              <div v-for="([line, n], i) in statsResult.top" :key="i"><span class="grow ellipsis">{{ line || t('stats.emptyLine') }}</span><span class="muted">× {{ formatCount(n) }}</span></div>
+            </div>
+            <p v-else class="hint-text">{{ t('stats.noRepeats') }}</p>
+            <p v-if="statsResult.skipped_count" class="hint-text">{{ t('merge.skipped', { n: statsResult.skipped_count }) }}</p>
+          </template>
+        </template>
+        <div v-if="error" class="error-text" role="alert">{{ error }}</div>
+      </form>
+    </div>
+    <template #footer>
+      <button class="btn" type="button" @click="emit('close')">{{ t(tool === 'stats' && statsResult ? 'common.close' : 'common.cancel') }}</button>
+      <button class="btn btn-primary" type="submit" form="text-tools-form" :disabled="!canStart">
+        {{ t(tool === 'stats' ? (statsResult ? 'stats.again' : 'stats.start') : 'merge.start') }}
+      </button>
+    </template>
+  </Modal>
+</template>

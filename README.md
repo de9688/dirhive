@@ -38,9 +38,13 @@ web interface and a REST API, for several users with access per folder.
   `__MACOSX`: a new archive is written and checked, and the original goes to the trash
   (RAR and split archives are packed again as 7z or zip).
 - **Text files**: merge files and folders of text files into one new UTF-8 file, removing
-  repeated lines (also ignoring case), spaces at the ends of lines and empty lines; one
-  file can have its repeats removed into a new file. GB18030 and UTF-16 files are read
-  correctly, line order is kept, and memory stays bounded for files of any size.
+  repeated lines (also ignoring case), spaces at the ends of lines and empty lines; on
+  the way, keep only some columns (`user:pass` → `user`), find and replace (also with
+  regular expressions), keep or drop lines with given words, drop lines too short or too
+  long, and sort (also by number). Split a file by lines, size or number of parts;
+  compare two sets of files (lines only in A, in both, only in B); count lines, repeats
+  and the most repeated lines. GB18030 and UTF-16 files are read correctly, and memory
+  stays bounded for files of any size.
 - **Duplicate files**: a background search per location finds files with the same
   contents. Only files that share a size are read, first their start and end, and in full
   only when those match; hard links to one file count as one copy, and hashes are kept, so

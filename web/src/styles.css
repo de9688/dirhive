@@ -461,3 +461,17 @@ svg[class*='type-'] { color: var(--type); }
 .rule-summary { font-size: 14px; }
 .rule-summary.bad { color: var(--danger); }
 .option-row { display: flex; align-items: center; gap: 8px; font-size: 14px; cursor: pointer; }
+
+/* -- text tools ---------------------------------------------------------------- */
+.tt-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tt-row .input { width: auto; flex: 1 1 140px; }
+.tt-row .input.tt-short { flex: 0 0 auto; width: 96px; }
+.tt-row .input.tt-mid { flex: 0 0 auto; width: 150px; }
+.tt-more { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; }
+.tt-more > summary { cursor: pointer; font-size: 14px; font-weight: 500; }
+.tt-more[open] > summary { margin-bottom: 10px; }
+.tt-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.tt-stats > div { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); }
+.tt-stats strong { font-size: 18px; }
+.tt-stats span { font-size: 12.5px; color: var(--muted); }
+@media (max-width: 560px) { .tt-stats { grid-template-columns: repeat(2, 1fr); } }

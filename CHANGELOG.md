@@ -20,6 +20,14 @@ upgrades the database).
   lines and spaces at the ends of lines (`POST /api/locations/{id}/text/merge`); also
   for removing the repeats of a single file. Large inputs go through bucket files on
   disk, so memory stays bounded.
+- While merging, lines can also be cut down to some columns, changed by find and replace,
+  kept or dropped by words or regular expressions and by length, and sorted (A to Z or
+  back, numbers by value; large inputs through sorted runs on disk).
+- Split a text file by lines, size or number of parts into a new folder
+  (`POST /api/locations/{id}/text/split`); compare two sets of text files
+  (`POST /api/locations/{id}/text/compare`); count lines, distinct lines and the most
+  repeated ones (`POST /api/locations/{id}/text/stats`). In the web interface these are
+  the tabs of one "Text tools" dialog.
 
 ## [0.1.0] - 2026-12-19
 
