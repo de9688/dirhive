@@ -321,6 +321,13 @@ export interface ExtractResult {
   errors?: string[]
   chosen?: number | null
   junk_skipped?: number
+  merged_into?: string | null
+  renamed?: number
+  kept_existing?: string[]
+  kept_existing_count?: number
+  replaced?: string[]
+  replaced_count?: number
+  trashed?: string[]
   error?: { code: string; message: string }
 }
 
@@ -351,6 +358,18 @@ export interface MergeResult {
   filtered?: number
   by_length?: number
   replaced?: number
+  skipped?: [string, string][]
+  skipped_count?: number
+  error?: { code: string; message: string }
+}
+
+export interface PackResult {
+  path?: string
+  format?: 'zip' | '7z'
+  files?: number
+  dirs?: number
+  bytes_in?: number
+  size?: number
   skipped?: [string, string][]
   skipped_count?: number
   error?: { code: string; message: string }

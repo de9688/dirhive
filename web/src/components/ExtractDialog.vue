@@ -9,14 +9,21 @@ import type { ArchiveListing, Entry } from '../types'
 import Modal from './Modal.vue'
 import RulesInput from './RulesInput.vue'
 
-export interface ExtractOptions { intoFolder: boolean; flatten: boolean; skipJunk: boolean; rules: RuleSet | null }
+export type Conflict = 'rename' | 'skip' | 'replace'
+export interface ExtractOptions {
+  intoFolder: boolean; flatten: boolean; skipJunk: boolean; rules: RuleSet | null
+  entries: string[]; onConflict: Conflict; trashSource: boolean
+}
 
-const props = defineProps<{ locationId: number; entry: Entry; action: (options: ExtractOptions) => Promise<void> }>()
+const props = defineProps<{ locationId: number; entry: Entry; picked?: string[]; action: (options: ExtractOptions) => Promise<void> }>()
 const emit = defineEmits<{ close: [] }>()
 const intoFolder = ref(true)
 const some = ref(false)
 const flatten = ref(false)
 const skipJunk = ref(true)
+const onConflict = ref<Conflict>((localStorage.getItem('dirhive.extract.conflict') as Conflict | null) ?? 'rename')
+const trashSource = ref(false)
+const ticked = computed(() => props.picked ?? [])
 const extText = ref('')
 const patText = ref('')
 const listing = ref<ArchiveListing | null>(null)
@@ -71,7 +78,11 @@ async function submit() {
   busy.value = true
   error.value = ''
   try {
-    await props.action({ intoFolder: intoFolder.value, flatten: flatten.value, skipJunk: skipJunk.value, rules: some.value ? rules.value : null })
+    localStorage.setItem('dirhive.extract.conflict', onConflict.value)
+    await props.action({
+      intoFolder: intoFolder.value, flatten: flatten.value, skipJunk: skipJunk.value, rules: some.value && !ticked.value.length ? rules.value : null,
+      entries: ticked.value, onConflict: onConflict.value, trashSource: trashSource.value,
+    })
     emit('close')
   } catch (e) {
     error.value = errorText(e)
@@ -84,12 +95,13 @@ async function submit() {
 <template>
   <Modal :title="t('archive.extractTitle', { name: entry.name })" :wide="some" @close="emit('close')">
     <form id="extract-form" class="stack" @submit.prevent="submit">
-      <fieldset class="choice" style="margin-top: 0">
+      <div v-if="ticked.length" class="rule-summary">{{ t('archive.extractingTicked', { n: formatCount(ticked.length) }) }}</div>
+      <fieldset v-else class="choice" style="margin-top: 0">
         <legend class="label">{{ t('archive.what') }}</legend>
         <label><input v-model="some" type="radio" :value="false" />{{ t('archive.everything') }}</label>
         <label><input v-model="some" type="radio" :value="true" />{{ t('archive.onlySome') }}</label>
       </fieldset>
-      <template v-if="some">
+      <template v-if="some && !ticked.length">
         <RulesInput v-model:extensions="extText" v-model:patterns="patText" :entries="listing?.entries ?? []" :presets="presets" />
         <div v-if="listing && !isEmpty(rules)" class="rule-summary" :class="{ bad: !chosen.length }">
           {{ chosen.length ? t('archive.willExtract', { n: formatCount(chosen.length), size: formatSize(chosenSize) }) : t('archive.noneMatch') }}
@@ -103,11 +115,21 @@ async function submit() {
         <label><input v-model="intoFolder" type="radio" :value="true" />{{ t('archive.intoFolder', { name: stem }) }}</label>
         <label><input v-model="intoFolder" type="radio" :value="false" />{{ t('archive.here') }}</label>
       </fieldset>
+      <div class="field">
+        <label for="extract-conflict">{{ t('archive.conflict') }}</label>
+        <select id="extract-conflict" v-model="onConflict" class="select">
+          <option value="rename">{{ t('archive.conflictRename') }}</option>
+          <option value="skip">{{ t('archive.conflictSkip') }}</option>
+          <option value="replace">{{ t('archive.conflictReplace') }}</option>
+        </select>
+        <span v-if="intoFolder && onConflict !== 'rename'" class="hint">{{ t('archive.conflictMerge', { name: stem }) }}</span>
+      </div>
       <label class="option-row"><input v-model="flatten" type="checkbox" />{{ t('archive.flatten') }}</label>
       <label class="option-row">
         <input v-model="skipJunk" type="checkbox" />{{ t('archive.skipJunk') }}
         <span v-if="junkCount" class="muted">{{ t('archive.junkFound', { n: formatCount(junkCount) }) }}</span>
       </label>
+      <label class="option-row"><input v-model="trashSource" type="checkbox" />{{ t('archive.trashSource') }}</label>
       <p class="hint-text">{{ t('archive.extractHint') }}</p>
       <div v-if="error" class="error-text" role="alert">{{ error }}</div>
     </form>

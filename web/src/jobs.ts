@@ -5,7 +5,7 @@ import { api, ApiError } from './api'
 import { formatCount, formatSize } from './format'
 import { errorText, t } from './i18n'
 import { notify } from './toast'
-import type { CleanResult, CompareResult, ExtractResult, Job, MergeResult, SplitResult, TransferResult } from './types'
+import type { CleanResult, CompareResult, ExtractResult, Job, MergeResult, PackResult, SplitResult, TransferResult } from './types'
 
 export const FINISHED = new Set(['succeeded', 'failed', 'cancelled'])
 
@@ -76,6 +76,9 @@ function announceExtract(job: Job): void {
   }
   notify(t('archive.extracted', { n: r?.files ?? 0, target: r?.target || '/' }), 'success')
   if (r?.skipped_count) notify(t('archive.skipped', { n: r.skipped_count }), 'info', 8000)
+  if (r?.kept_existing_count) notify(t('archive.keptExisting', { n: r.kept_existing_count }), 'info', 8000)
+  if (r?.replaced_count) notify(t('archive.replacedToTrash', { n: r.replaced_count }), 'info', 8000)
+  if (r?.trashed?.length) notify(t('archive.sourceTrashed', { n: r.trashed.length }), 'info', 8000)
 }
 
 function announceClean(job: Job): void {
@@ -96,6 +99,16 @@ function announceMerge(job: Job): void {
   }
   notify(t('merge.done', { path: r?.path ?? '', lines: formatCount(r?.lines_out ?? 0), duplicates: formatCount(r?.duplicates ?? 0) }), 'success', 8000)
   if (r?.skipped_count) notify(t('merge.skipped', { n: r.skipped_count }), 'info', 8000)
+}
+
+function announcePack(job: Job): void {
+  const r = job.result as PackResult | null
+  if (job.state === 'failed') {
+    notify(`${t('pack.failed')}: ${jobError(job)}`, 'error', 9000)
+    return
+  }
+  notify(t('pack.done', { path: r?.path ?? '', n: formatCount(r?.files ?? 0), size: formatSize(r?.size ?? 0) }), 'success', 8000)
+  if (r?.skipped_count) notify(t('pack.skipped', { n: r.skipped_count }), 'info', 8000)
 }
 
 function announceSplit(job: Job): void {
@@ -139,6 +152,10 @@ function announce(job: Job): void {
   }
   if (job.kind === 'text_split') {
     announceSplit(job)
+    return
+  }
+  if (job.kind === 'archive_create') {
+    announcePack(job)
     return
   }
   if (job.kind === 'text_compare') {

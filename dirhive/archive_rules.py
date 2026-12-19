@@ -39,6 +39,21 @@ def is_mac_junk(name: str) -> bool:
     return "__macosx" in parts or parts[-1] == ".ds_store" or parts[-1].startswith("._")
 
 
+def pick(entries: list[dict], picked: list[str]) -> set[str]:
+    """The ``path`` of every entry that is one of ``picked`` (cleaned paths, as the archive
+    browser shows them) or below one of them."""
+    wanted = {clean_path(p) for p in picked if clean_path(p)}
+    chosen = set()
+    for e in entries:
+        path = clean_path(e["path"])
+        if not path:
+            continue
+        parts = path.split("/")
+        if any("/".join(parts[:i]) in wanted for i in range(1, len(parts) + 1)):
+            chosen.add(e["path"])
+    return chosen
+
+
 def _extension(raw: str) -> str:
     return raw.strip().lstrip("*").lstrip(".").casefold()
 

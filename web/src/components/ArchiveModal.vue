@@ -9,7 +9,7 @@ import type { ArchiveListing, Entry } from '../types'
 import Icon from './Icon.vue'
 
 const props = defineProps<{ locationId: number; entry: Entry; canExtract: boolean }>()
-const emit = defineEmits<{ close: []; extract: []; clean: [] }>()
+const emit = defineEmits<{ close: []; extract: [entries: string[]]; clean: [] }>()
 
 interface TextResult { text: string; encoding: string; truncated: boolean; binary: boolean; size: number }
 interface Row { name: string; path: string; kind: 'dir' | 'file' | 'link' | 'special'; size: number; mtime: string | null; encrypted: boolean; items: number }
@@ -24,6 +24,8 @@ const dir = ref('')
 const viewing = ref<Row | null>(null)
 const text = ref<TextResult | null>(null)
 const viewError = ref('')
+/** Ticked rows, by their cleaned path; a folder takes what is below it. */
+const ticked = ref(new Set<string>())
 
 function clean(path: string): string {
   return path.replace(/\\/g, '/').split('/').filter((p) => p && p !== '.').join('/')
@@ -57,6 +59,46 @@ const rows = computed<Row[]>(() => {
 })
 
 const crumbs = computed(() => (dir.value ? dir.value.split('/') : []))
+
+/** Ticked itself, or below a ticked folder. */
+function isTicked(path: string): boolean {
+  const parts = path.split('/')
+  for (let i = 1; i <= parts.length; i++) if (ticked.value.has(parts.slice(0, i).join('/'))) return true
+  return false
+}
+
+function toggleTick(row: Row) {
+  const next = new Set(ticked.value)
+  if (next.has(row.path)) next.delete(row.path)
+  else {
+    // A folder takes over what was ticked below it.
+    for (const p of next) if (p.startsWith(`${row.path}/`)) next.delete(p)
+    next.add(row.path)
+  }
+  ticked.value = next
+}
+
+const allTicked = computed(() => rows.value.length > 0 && rows.value.every((r) => isTicked(r.path)))
+function toggleAll() {
+  const next = new Set(ticked.value)
+  if (allTicked.value) rows.value.forEach((r) => next.delete(r.path))
+  else rows.value.forEach((r) => next.add(r.path))
+  ticked.value = next
+}
+
+/** How many files the ticked rows hold, and their size. */
+const tickedFiles = computed(() => {
+  if (!listing.value || !ticked.value.size) return { n: 0, size: 0 }
+  let n = 0
+  let size = 0
+  for (const e of listing.value.entries) {
+    if (e.kind === 'file' && isTicked(clean(e.path))) {
+      n += 1
+      size += e.size
+    }
+  }
+  return { n, size }
+})
 
 function ext(name: string): string {
   const dot = name.lastIndexOf('.')
@@ -160,9 +202,12 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
             </div>
             <div class="table-wrap archive-table">
               <table class="table">
-                <thead><tr><th>{{ t('common.name') }}</th><th class="num">{{ t('common.size') }}</th><th class="hide-narrow">{{ t('common.modified') }}</th></tr></thead>
+                <thead><tr><th v-if="canExtract" class="check-col"><input type="checkbox" :checked="allTicked" :aria-label="t('files.selectAll')" @change="toggleAll" /></th><th>{{ t('common.name') }}</th><th class="num">{{ t('common.size') }}</th><th class="hide-narrow">{{ t('common.modified') }}</th></tr></thead>
                 <tbody>
-                  <tr v-for="row in rows" :key="row.path" :class="{ clickable: row.kind === 'dir' || !!kindOf(row) }" @click="open(row)">
+                  <tr v-for="row in rows" :key="row.path" :class="{ clickable: row.kind === 'dir' || !!kindOf(row), selected: isTicked(row.path) }" @click="open(row)">
+                    <td v-if="canExtract" class="check-col" @click.stop>
+                      <input type="checkbox" :checked="isTicked(row.path)" :disabled="isTicked(row.path) && !ticked.has(row.path)" :aria-label="row.name" @change="toggleTick(row)" />
+                    </td>
                     <td>
                       <div class="name-cell">
                         <Icon :name="row.kind === 'dir' ? 'folder' : row.kind === 'file' ? (kindOf(row) === 'image' ? 'image' : 'file') : 'link'" :class="row.kind === 'dir' ? 'icon-folder' : 'icon-file'" />
@@ -174,7 +219,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
                     <td class="num">{{ row.kind === 'dir' ? t('common.items', { n: formatCount(row.items) }) : formatSize(row.size) }}</td>
                     <td class="hide-narrow muted nowrap">{{ row.mtime ? formatDate(row.mtime) : '' }}</td>
                   </tr>
-                  <tr v-if="!rows.length"><td colspan="3" class="muted">{{ t('archive.empty') }}</td></tr>
+                  <tr v-if="!rows.length"><td :colspan="canExtract ? 4 : 3" class="muted">{{ t('archive.empty') }}</td></tr>
                 </tbody>
               </table>
             </div>
@@ -184,11 +229,15 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
       <div class="dialog-foot">
         <a class="btn" :href="downloadUrl(locationId, entry.path)"><Icon name="download" />{{ t('files.download') }}</a>
         <span class="grow" />
-        <button v-if="canExtract" class="btn" :disabled="!listing || blocked" :title="blocked ? t('archive.encrypted') : ''" @click="emit('clean')">
+        <template v-if="canExtract && ticked.size">
+          <span class="muted">{{ t('archive.ticked', { n: formatCount(tickedFiles.n), size: formatSize(tickedFiles.size) }) }}</span>
+          <button class="btn btn-ghost btn-sm" @click="ticked = new Set()">{{ t('files.clearSelection') }}</button>
+        </template>
+        <button v-if="canExtract && !ticked.size" class="btn" :disabled="!listing || blocked" :title="blocked ? t('archive.encrypted') : ''" @click="emit('clean')">
           <Icon name="trash" />{{ t('clean.button') }}
         </button>
-        <button v-if="canExtract" class="btn btn-primary" :disabled="!listing || blocked" :title="blocked ? t('archive.encrypted') : ''" @click="emit('extract')">
-          <Icon name="archive" />{{ t('archive.extract') }}
+        <button v-if="canExtract" class="btn btn-primary" :disabled="!listing || blocked" :title="blocked ? t('archive.encrypted') : ''" @click="emit('extract', [...ticked])">
+          <Icon name="archive" />{{ ticked.size ? t('archive.extractTicked') : t('archive.extract') }}
         </button>
       </div>
     </div>

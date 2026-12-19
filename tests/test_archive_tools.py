@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+"""Extracting ticked entries, names that are taken, the archive to the trash; packing."""
+
+import os
+import subprocess
+import zipfile
+
+import pytest
+from fastapi.testclient import TestClient
+
+from dirhive.api import create_app
+from dirhive.archive_rules import pick
+from dirhive.jobs import Worker
+
+from conftest import PASSWORD, add_user
+from test_archive_edit import FILES, HAVE_7Z, _7z, _names_7z, _no_staging_left, _zip
+
+needs_7z = pytest.mark.skipif(not HAVE_7Z, reason="7-Zip is not installed")
+
+
+@pytest.fixture
+def box(tmp_path):
+    root = tmp_path / "box"
+    root.mkdir()
+    _zip(root / "mixed.zip", FILES)
+    if HAVE_7Z:
+        _7z(root / "mixed.7z", FILES, tmp_path)
+        _7z(root / "split.7z", FILES | {"big.bin": bytes(range(256)) * 2000}, tmp_path, "-v100k", "-mx=0")
+    src = root / "src"
+    (src / "docs" / "empty").mkdir(parents=True)
+    (src / "docs" / "a.txt").write_text("alpha")
+    (src / "docs" / "sub").mkdir()
+    (src / "docs" / "sub" / "b.bin").write_bytes(os.urandom(3000))
+    (src / "docs" / ".hidden").write_text("dot")
+    (src / "note.txt").write_text("note")
+    os.symlink("/etc/passwd", src / "docs" / "link")
+    os.mkfifo(src / "docs" / "pipe")
+    return root
+
+
+@pytest.fixture
+def client(db, settings, box):
+    app = create_app(settings, db)
+    add_user(db, "admin", admin=True)
+    with TestClient(app) as c:
+        r = c.post("/api/auth/login", json={"username": "admin", "password": PASSWORD})
+        c.headers["X-CSRF-Token"] = r.json()["csrf_token"]
+        loc = c.post("/api/locations", json={"name": "box", "root": str(box)}).json()["id"]
+        c.post(f"/api/locations/{loc}/index")
+        Worker(db, settings).run_until_idle()
+        yield c, loc
+
+
+def _run(c, db, settings, url, body):
+    r = c.post(url, json=body)
+    assert r.status_code == 202, r.text
+    Worker(db, settings).run_until_idle()
+    return c.get(f"/api/jobs/{r.json()['id']}").json()
+
+
+def _files(folder):
+    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file())
+
+
+def _trash(c, loc):
+    return sorted(i["original_path"] for i in c.get(f"/api/locations/{loc}/trash").json()["items"])
+
+
+# -- ticked entries ----------------------------------------------------------------------
+
+
+def test_pick():
+    entries = [{"path": p, "kind": "file"} for p in FILES] + [{"path": "./x/y.txt", "kind": "file"}]
+    assert sorted(pick(entries, ["docs", "readme.txt", "x/"])) == [
+        "./x/y.txt", "docs/guide.TXT", "docs/img/cover.jpg", "readme.txt"]
+    assert pick(entries, ["doc"]) == set()  # whole names only
+    assert pick(entries, ["", "/"]) == set()
+
+
+@pytest.mark.parametrize("name", ["mixed.zip", pytest.param("mixed.7z", marks=needs_7z)])
+def test_extract_ticked_entries(client, db, settings, box, name):
+    c, loc = client
+    job = _run(c, db, settings, f"/api/locations/{loc}/extract", {"path": name, "entries": ["docs", "readme.txt"]})
+    assert job["state"] == "succeeded", job
+    assert _files(box / job["result"]["target"]) == ["docs/guide.TXT", "docs/img/cover.jpg", "readme.txt"]
+    # With rules too: what both choose.
+    job = _run(c, db, settings, f"/api/locations/{loc}/extract",
+               {"path": name, "entries": ["docs"], "extensions": ["jpg"]})
+    assert _files(box / job["result"]["target"]) == ["docs/img/cover.jpg"]
+    job = _run(c, db, settings, f"/api/locations/{loc}/extract", {"path": name, "entries": ["nothing"]})
+    assert job["state"] == "failed" and job["result"]["error"]["code"] == "no_match"
+
+
+# -- names that are taken ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("policy", ["rename", "skip", "replace"])
+def test_extract_here_with_taken_names(client, db, settings, box, policy):
+    c, loc = client
+    (box / "readme.txt").write_text("old")
+    (box / "docs").mkdir()
+    (box / "docs" / "mine.txt").write_text("mine")
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    job = _run(c, db, settings, f"/api/locations/{loc}/extract",
+               {"path": "mixed.zip", "entries": ["readme.txt", "docs"], "into_folder": False, "on_conflict": policy})
+    assert job["state"] == "succeeded", job
+    r = job["result"]
+    if policy == "rename":
+        assert (box / "readme.txt").read_text() == "old" and (box / "readme (2).txt").read_text() == "top readme"
+        assert (box / "docs (2)" / "guide.TXT").exists() and r["renamed"] == 2
+    elif policy == "skip":
+        assert (box / "readme.txt").read_text() == "old" and not (box / "readme (2).txt").exists()
+        assert sorted(r["kept_existing"]) == ["docs", "readme.txt"] and r["kept_existing_count"] == 2
+        assert sorted(p.name for p in (box / "docs").iterdir()) == ["mine.txt"]
+    else:
+        assert (box / "readme.txt").read_text() == "top readme"
+        assert sorted(p.name for p in (box / "docs").iterdir()) == ["guide.TXT", "img"]
+        assert sorted(r["replaced"]) == ["docs", "readme.txt"]
+        assert _trash(c, loc) == ["docs", "readme.txt"]
+    _no_staging_left(box)
+
+
+def test_extract_into_a_folder_that_is_there(client, db, settings, box):
+    c, loc = client
+    (box / "mixed").mkdir()
+    (box / "mixed" / "readme.txt").write_text("old")
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    url = f"/api/locations/{loc}/extract"
+    job = _run(c, db, settings, url, {"path": "mixed.zip", "entries": ["readme.txt", "data.bin"]})
+    assert job["result"]["target"] == "mixed (2)" and job["result"]["merged_into"] is None  # rename: a new folder
+    job = _run(c, db, settings, url,
+               {"path": "mixed.zip", "entries": ["readme.txt", "data.bin"], "on_conflict": "skip"})
+    assert job["result"]["merged_into"] == "mixed"
+    assert (box / "mixed" / "readme.txt").read_text() == "old" and (box / "mixed" / "data.bin").exists()
+    job = _run(c, db, settings, url, {"path": "mixed.zip", "entries": ["readme.txt"], "on_conflict": "replace"})
+    assert (box / "mixed" / "readme.txt").read_text() == "top readme" and _trash(c, loc) == ["mixed/readme.txt"]
+    r = c.post(url, json={"path": "mixed.zip", "on_conflict": "overwrite"})
+    assert r.status_code == 422
+
+
+# -- the archive to the trash afterwards -------------------------------------------------
+
+
+def test_extract_then_trash_the_archive(client, db, settings, box):
+    c, loc = client
+    job = _run(c, db, settings, f"/api/locations/{loc}/extract", {"path": "mixed.zip", "trash_source": True})
+    assert job["state"] == "succeeded", job
+    assert job["result"]["trashed"] == ["mixed.zip"] and not (box / "mixed.zip").exists()
+    assert _trash(c, loc) == ["mixed.zip"]
+    assert (box / "mixed" / "readme.txt").exists()
+    # A failed extraction leaves the archive alone.
+    _zip(box / "other.zip", {"a.txt": b"a"})
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    job = _run(c, db, settings, f"/api/locations/{loc}/extract",
+               {"path": "other.zip", "extensions": ["jpg"], "trash_source": True})
+    assert job["state"] == "failed" and (box / "other.zip").exists()
+
+
+@needs_7z
+def test_extract_split_then_trash_every_volume(client, db, settings, box):
+    c, loc = client
+    volumes = sorted(p.name for p in box.glob("split.7z.*"))
+    assert len(volumes) > 1
+    job = _run(c, db, settings, f"/api/locations/{loc}/extract", {"path": "split.7z.001", "trash_source": True})
+    assert job["state"] == "succeeded", job
+    assert job["result"]["trashed"] == volumes and not list(box.glob("split.7z.*"))
+    assert _trash(c, loc) == volumes
+
+
+# -- packing -----------------------------------------------------------------------------
+
+
+def _pack(c, db, settings, loc, **body):
+    return _run(c, db, settings, f"/api/locations/{loc}/archive/create", body)
+
+
+@pytest.mark.parametrize("fmt", ["zip", pytest.param("7z", marks=needs_7z)])
+def test_pack(client, db, settings, box, fmt):
+    c, loc = client
+    job = _pack(c, db, settings, loc, paths=["src/docs", "src/note.txt"], name="pack", format=fmt)
+    assert job["state"] == "succeeded", job
+    r = job["result"]
+    assert r["path"] == f"src/pack.{fmt}" and r["files"] == 4 and r["dirs"] == 3
+    assert sorted(p for p, _ in r["skipped"]) == ["src/docs/link", "src/docs/pipe"]
+    path = box / "src" / f"pack.{fmt}"
+    expected = ["docs/.hidden", "docs/a.txt", "docs/sub/b.bin", "note.txt"]
+    if fmt == "zip":
+        with zipfile.ZipFile(path) as z:
+            names = z.namelist()
+            assert sorted(n for n in names if not n.endswith("/")) == expected
+            assert "docs/empty/" in names
+            assert z.read("docs/sub/b.bin") == (box / "src" / "docs" / "sub" / "b.bin").read_bytes()
+    else:
+        assert _names_7z(path) == expected
+        out = box / "out7"
+        subprocess.run(["7z", "x", "-bd", f"-o{out}", str(path)], check=True, capture_output=True)
+        assert (out / "docs" / "sub" / "b.bin").read_bytes() == (box / "src" / "docs" / "sub" / "b.bin").read_bytes()
+        assert (out / "docs" / "empty").is_dir()
+    entry = c.get(f"/api/locations/{loc}/entry", params={"path": r["path"]})
+    assert entry.status_code == 200 and entry.json()["size"] == r["size"]
+    # Again: the name is taken, so it gets a number; level 0 stores.
+    job = _pack(c, db, settings, loc, paths=["src/note.txt"], name=f"pack.{fmt}", format=fmt, level=0)
+    assert job["result"]["path"] == f"src/pack (2).{fmt}"
+    _no_staging_left(box)
+
+
+def test_pack_refusals(client, db, settings, box):
+    c, loc = client
+    url = f"/api/locations/{loc}/archive/create"
+    r = c.post(url, json={"paths": ["src/note.txt", "mixed.zip"], "name": "x.zip"})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_path"
+    r = c.post(url, json={"paths": [""], "name": "x.zip"})
+    assert r.status_code == 400
+    r = c.post(url, json={"paths": ["src/note.txt"], "name": "a/b.zip"})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_name"
+    job = _pack(c, db, settings, loc, paths=["src/nothing"], name="x.zip")
+    assert job["state"] == "failed"

@@ -28,6 +28,14 @@ upgrades the database).
   (`POST /api/locations/{id}/text/compare`); count lines, distinct lines and the most
   repeated ones (`POST /api/locations/{id}/text/stats`). In the web interface these are
   the tabs of one "Text tools" dialog.
+- Tick files and folders in the archive browser and extract only those (`entries`).
+- When extracting, names that are taken can be numbered (as before), skipped, or replaced,
+  what was there going to the trash (`on_conflict`); with skip or replace an existing
+  folder named after the archive is extracted into. The archive, every volume of it, can
+  go to the trash once it is extracted (`trash_source`).
+- Pack files and folders into a new zip or 7z archive on the server
+  (`POST /api/locations/{id}/archive/create`), checked before it gets its name; links
+  and special files are left out.
 
 ## [0.1.0] - 2026-12-19
 
