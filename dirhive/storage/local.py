@@ -762,6 +762,59 @@ class LocalStorage(StorageAdapter):
         finally:
             os.close(pfd)
 
+    def flatten_staging(self, folder: str, staging: str) -> int:
+        """Move every file below the staging folder's subfolders up into it, numbering names
+        that are taken ("a (2).txt"), and remove the then empty subfolders. Call it after
+        clean_staging, when only folders and regular files are left. Returns files moved."""
+        pfd, sfd = self._staging_fd(folder, staging)
+        moved = 0
+        try:
+            with os.scandir(sfd) as it:
+                top = sorted((e.name, e.is_dir(follow_symlinks=False)) for e in it)
+            taken = {name for name, _ in top}
+            for name, is_dir in top:
+                if not is_dir:
+                    continue
+                stack = [(os.open(name, _LIST, dir_fd=sfd))]
+                while stack:
+                    fd = stack.pop()
+                    try:
+                        with os.scandir(fd) as it:
+                            children = sorted(it, key=lambda e: e.name)
+                        subdirs = []
+                        for child in children:
+                            if child.is_dir(follow_symlinks=False):
+                                subdirs.append(os.open(child.name, _LIST, dir_fd=fd))
+                                continue
+                            target = _numbered_name(child.name, taken)
+                            _rename_noreplace(fd, child.name, sfd, target)
+                            taken.add(target)
+                            moved += 1
+                        stack.extend(reversed(subdirs))
+                    finally:
+                        os.close(fd)
+                shutil.rmtree(name, dir_fd=sfd)
+                taken.discard(name)
+        except OSError as exc:
+            raise _translate(exc, folder) from exc
+        finally:
+            os.close(sfd)
+            os.close(pfd)
+        return moved
+
+
+def _numbered_name(name: str, taken: set[str]) -> str:
+    if name not in taken:
+        return name
+    stem, ext = os.path.splitext(name)
+    if not stem:
+        stem, ext = name, ""
+    for n in range(2, 1_000_000):
+        candidate = f"{stem} ({n}){ext}"
+        if candidate not in taken and len(candidate.encode("utf-8", "surrogateescape")) <= 255:
+            return candidate
+    raise OSError(17, "no free name")
+
 
 def _clean_tree(root_fd: int, prefix: str, stats: StagingStats, *, top: bool = False) -> list[tuple[str, bool]]:
     """Walk a staging folder by fd: keep folders and regular files, remove everything else."""

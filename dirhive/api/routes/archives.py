@@ -5,11 +5,14 @@
 from __future__ import annotations
 
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from ...archives import EXTRACT, PREVIEW_MAX, archive_format, list_archive, read_entry
+from ...archive_rules import MAX_RULE_LENGTH, MAX_RULES, Rules
+from ...archives import CLEAN, EXTRACT, PREVIEW_MAX, archive_format, list_archive, read_entry
 from ...jobs import enqueue
 from ...paths import normalize, split
 from ...preview import IMAGE, TEXT_DEFAULT, decode_text
@@ -21,10 +24,32 @@ from ..out import job_out
 router = APIRouter(prefix="/api/locations", tags=["archives"])
 
 
-class ExtractIn(BaseModel):
+class RulesIn(BaseModel):
+    # Which entries: files ending with one of the extensions, or entries matching a pattern
+    # (see archive_rules.py). Both empty: every entry (extract) / refused (clean).
+    extensions: list[str] = Field(default_factory=list, max_length=MAX_RULES)
+    patterns: list[str] = Field(default_factory=list, max_length=MAX_RULES)
+
+    def rules(self) -> Rules:
+        if any(len(x) > MAX_RULE_LENGTH for x in (*self.extensions, *self.patterns)):
+            raise ApiError(400, "bad_rules", f"a rule is longer than {MAX_RULE_LENGTH} characters")
+        try:
+            return Rules.parse(self.extensions, self.patterns)
+        except ValueError:
+            raise ApiError(400, "bad_rules", "there are too many rules") from None
+
+
+class ExtractIn(RulesIn):
     path: str
     dest: str | None = None  # default: the archive's folder
     into_folder: bool = True  # into a new folder named after the archive
+    flatten: bool = False  # every file straight into the target, without the archive's folders
+
+
+class CleanIn(RulesIn):
+    path: str
+    replace: bool = True  # the original goes to the trash; otherwise the new one gets a new name
+    convert_to: Literal["7z", "zip"] = "7z"  # for RAR and split archives, which cannot be changed
 
 
 def _archive(s: Session, p: Principal, location_id: int, path: str, need: str = "read"):
@@ -84,11 +109,32 @@ def start_extract(location_id: int, body: ExtractIn, request: Request,
     """Extract an archive in the background into a new folder named after it (or straight
     into ``dest``, renaming what is taken). Encrypted archives are refused."""
     location, rel = _archive(s, p, location_id, body.path, "write")
+    rules = body.rules()
     dest = normalize(body.dest) if body.dest is not None else split(rel)[0]
-    job = enqueue(s, EXTRACT, {"location_id": location.id, "path": rel, "dest": dest,
-                               "into_folder": body.into_folder},
-                  location_id=location.id, created_by=p.user.id)
+    params = {"location_id": location.id, "path": rel, "dest": dest, "into_folder": body.into_folder,
+              "flatten": body.flatten, **(rules.out() if rules else {})}
+    job = enqueue(s, EXTRACT, params, location_id=location.id, created_by=p.user.id)
     audit(request, s, "file.extract", p.user, target_type="path", target_id=f"{location.id}:{rel}",
-          details={"dest": dest, "into_folder": body.into_folder, "job_id": job.id})
+          details={"dest": dest, "into_folder": body.into_folder, "flatten": body.flatten,
+                   **(rules.out() if rules else {}), "job_id": job.id})
+    s.commit()
+    return job_out(job)
+
+
+@router.post("/{location_id}/archive/clean", status_code=202)
+def start_clean(location_id: int, body: CleanIn, request: Request,
+                p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """Remove the entries the rules choose from an archive, in the background. A new
+    archive is written and checked first; with ``replace`` the original then goes to the
+    trash and the new one takes its name. RAR and split archives become 7z (or zip)."""
+    location, rel = _archive(s, p, location_id, body.path, "write")
+    rules = body.rules()
+    if not rules:
+        raise ApiError(400, "no_rules", "say which files to remove from the archive")
+    job = enqueue(s, CLEAN, {"location_id": location.id, "path": rel, "replace": body.replace,
+                             "convert_to": body.convert_to, **rules.out()},
+                  location_id=location.id, created_by=p.user.id)
+    audit(request, s, "file.archive_clean", p.user, target_type="path", target_id=f"{location.id}:{rel}",
+          details={"replace": body.replace, "convert_to": body.convert_to, **rules.out(), "job_id": job.id})
     s.commit()
     return job_out(job)

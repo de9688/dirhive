@@ -219,6 +219,7 @@ export interface Job {
     others?: string[]
     action?: 'trash' | 'link'
     paths?: string[]
+    name?: string
   }
   result: Record<string, unknown> | null
   error: string
@@ -316,6 +317,35 @@ export interface ExtractResult {
   skipped?: [string, string][]
   skipped_count?: number
   errors?: string[]
+  chosen?: number | null
+  error?: { code: string; message: string }
+}
+
+export interface CleanResult {
+  path?: string
+  format?: string
+  converted?: boolean
+  replaced?: boolean
+  removed?: number
+  removed_bytes?: number
+  kept?: number
+  old_size?: number
+  new_size?: number
+  trashed?: string[]
+  error?: { code: string; message: string }
+}
+
+export interface MergeResult {
+  path?: string
+  files?: number
+  bytes_in?: number
+  bytes_out?: number
+  lines_in?: number
+  lines_out?: number
+  duplicates?: number
+  empty?: number
+  skipped?: [string, string][]
+  skipped_count?: number
   error?: { code: string; message: string }
 }
 

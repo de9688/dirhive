@@ -4,6 +4,22 @@ All notable changes are listed here. Versions follow [semantic versioning](https
 until 1.0, minor versions may change the API and the database schema (`dirhive migrate`
 upgrades the database).
 
+## [Unreleased]
+
+### Archives and text files
+
+- Extract only some files of an archive, chosen by extension or by name and path
+  patterns, with a preview of what will be extracted and an option to put every file side
+  by side without the archive's folders.
+- Remove files from an archive by the same rules (`POST /api/locations/{id}/archive/clean`).
+  A new archive is written and checked before anything changes; the original goes to the
+  trash or is kept next to it. zip and tar are rewritten by DirHive, 7z by 7-Zip, and RAR
+  and split archives are packed again as 7z or zip.
+- Merge text files and folders into a new UTF-8 file, removing repeated lines, empty
+  lines and spaces at the ends of lines (`POST /api/locations/{id}/text/merge`); also
+  for removing the repeats of a single file. Large inputs go through bucket files on
+  disk, so memory stays bounded.
+
 ## [0.1.0] - 2026-12-19
 
 The first release.

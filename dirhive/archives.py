@@ -26,6 +26,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -37,11 +38,13 @@ from datetime import datetime, UTC
 from sqlalchemy.orm import Session
 
 from . import events, index_ops, limits
+from .archive_rules import Rules
 from .jobs import JobContext, register
-from .models import Location
+from .models import Location, TrashItem
 from .paths import join, normalize, split
 from .storage import adapter_for
 from .storage.base import StorageAdapter, StorageError
+from .types import utcnow
 
 log = logging.getLogger("dirhive.archives")
 
@@ -456,6 +459,31 @@ def read_entry(settings, location_id: int, adapter: StorageAdapter, path: str, e
 # -- extraction ---------------------------------------------------------------------------
 
 
+def _write_list(workdir: str, name: str, paths: list[str]) -> str:
+    """A list file for 7-Zip (one path a line), in the private folder it runs in."""
+    path = os.path.join(workdir, f".dirhive-{name}")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(paths) + "\n")
+    return path
+
+
+@contextlib.contextmanager
+def _path_list(settings, paths):
+    """An open, unnamed file holding ``paths`` as JSON, for a child process; None for None."""
+    if paths is None:
+        yield None
+        return
+    folder = settings.data_dir / "tmp"
+    folder.mkdir(parents=True, exist_ok=True)
+    fd = os.open(folder, os.O_TMPFILE | os.O_RDWR, 0o600)
+    try:
+        os.write(fd, json.dumps(sorted(paths), ensure_ascii=False).encode("utf-8"))
+        os.lseek(fd, 0, os.SEEK_SET)
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def _stem(name: str) -> str:
     lower = name.lower()
     for pattern in (_SPLIT, _RAR_PART, _RAR_OLD, _ZIP_SPAN):
@@ -499,13 +527,18 @@ def _extract(ctx: JobContext, params: dict) -> dict:
         adapter.remove_staging(dest, old)
 
     listing = list_archive(settings, location.id, adapter, normalize(params["path"]))
-    if listing.encrypted or any(e["encrypted"] for e in listing.entries):
+    rules = Rules.parse(params.get("extensions"), params.get("patterns"))
+    only = rules.select(listing.entries) if rules else None
+    chosen = listing.entries if only is None else [e for e in listing.entries if e["path"] in only]
+    if only is not None and not any(e["kind"] == "file" for e in chosen):
+        raise ArchiveError(params["path"], "no file in the archive matches the rules", "no_match")
+    if listing.encrypted or any(e["encrypted"] for e in chosen):
         raise ArchiveError(params["path"], "this archive is encrypted; DirHive does not open encrypted archives",
                            "encrypted_archive")
     if listing.truncated:
         raise ArchiveError(params["path"], f"this archive has more than {MAX_ENTRIES} entries",
                            "too_many_entries", 413)
-    files = [e for e in listing.entries if e["kind"] == "file"]
+    files = [e for e in chosen if e["kind"] == "file"]
     total = sum(e["size"] for e in files)
     biggest = max((e["size"] for e in files), default=0)
     free = adapter.free_space(dest)
@@ -544,9 +577,13 @@ def _extract(ctx: JobContext, params: dict) -> dict:
                             ctx.progress(done=done_bytes, total=max(total, done_bytes),
                                          message=f"{item['files']} files")
 
-                result = limits.stream(
-                    _python_child("extract", archive.format, str(opened.fds[0]), str(staging_fd), str(biggest)),
-                    on_output=on_output, check=check, pass_fds=fds, timeout=timeout)
+                argv = _python_child("extract", archive.format, str(opened.fds[0]), str(staging_fd), str(biggest))
+                with _path_list(settings, only) as list_fd:
+                    if list_fd is not None:
+                        argv.append(str(list_fd))
+                    result = limits.stream(argv, on_output=on_output, check=check,
+                                           pass_fds=(*fds, *([list_fd] if list_fd is not None else [])),
+                                           timeout=timeout)
             else:
                 percent = re.compile(rb"(\d{1,3})%")
 
@@ -564,12 +601,14 @@ def _extract(ctx: JobContext, params: dict) -> dict:
                 left_out = [[p, "symbolic link" if kinds[p] == "link" else "special file"] for p in skip]
                 exclude = []
                 if skip:
-                    listfile = os.path.join(opened.workdir, ".dirhive-exclude")
-                    with open(listfile, "w", encoding="utf-8") as f:
-                        f.write("\n".join(skip) + "\n")
-                    exclude = ["-scsUTF-8", f"-x@{listfile}"]
+                    exclude = ["-scsUTF-8", f"-x@{_write_list(opened.workdir, 'exclude', skip)}"]
+                include = []
+                if only is not None:
+                    # Folders come with the files below them; listing them would bring all of it.
+                    wanted = sorted(e["path"] for e in files if "\n" not in e["path"])
+                    include = ["-scsUTF-8", f"-i@{_write_list(opened.workdir, 'include', wanted)}"]
                 result = limits.stream(
-                    _sevenzip(settings, "x", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-y", *exclude,
+                    _sevenzip(settings, "x", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-y", *exclude, *include,
                               f"-o/proc/self/fd/{staging_fd}", "--", archive.first,
                               cpu=timeout, files=biggest + 1024 * 1024),
                     on_output=on_output, check=check, pass_fds=fds, timeout=timeout, cwd=opened.workdir)
@@ -585,6 +624,9 @@ def _extract(ctx: JobContext, params: dict) -> dict:
         if not stats.top:
             raise ArchiveError(params["path"], "nothing could be extracted from the archive"
                                + (": " + problems[0] if problems else ""), "archive_unreadable")
+        if params.get("flatten"):
+            adapter.flatten_staging(dest, staging)
+            stats = adapter.clean_staging(dest, staging)
         made = []
         if into_folder:
             name = free_name(adapter, dest, _stem(archive.first), True)
@@ -619,4 +661,299 @@ def _extract(ctx: JobContext, params: dict) -> dict:
         "skipped": skipped[:50],
         "skipped_count": len(left_out) + stats.removed_count + int(child_result.get("skipped_count") or 0),
         "errors": problems,
+        "chosen": len(files) if only is not None else None,
+    }
+
+
+# -- removing entries ---------------------------------------------------------------------
+#
+# params: {"location_id", "path", "extensions": [...], "patterns": [...], "replace": bool,
+#          "convert_to": "7z" | "zip"}
+#
+# The chosen entries are left out of a new archive written into a staging folder next to
+# the old one; the original is never written to. zip and tar are copied entry by entry by
+# the Python child (zip entries are recompressed with their own method); a 7z archive is
+# rewritten by 7-Zip into the new file (its -u-!new form leaves the original alone). RAR
+# and archives split into volumes cannot be changed by 7-Zip: the entries that stay are
+# extracted and packed again, as 7z (or zip). The new archive is listed and must hold
+# exactly the entries that should stay before anything is replaced; then, with "replace",
+# the original (every volume) goes to the trash and the new one takes its name.
+
+CLEAN = "archive_clean"
+CONVERT_FORMATS = ("7z", "zip")
+_NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+_DIR_FD = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def tar_compression(name: str) -> str:
+    lower = name.lower()
+    if lower.endswith((".tar.gz", ".tgz")):
+        return "gz"
+    if lower.endswith((".tar.bz2", ".tbz2", ".tbz")):
+        return "bz2"
+    if lower.endswith((".tar.xz", ".txz")):
+        return "xz"
+    return ""
+
+
+def _files_of(entries: list[dict]) -> list[str]:
+    from .archive_rules import clean_path
+    return sorted(clean_path(e["path"]) for e in entries if e["kind"] == "file")
+
+
+def _list_new(settings, fmt: str, staging_fd: int, name: str) -> list[dict]:
+    """The entries of the archive ``name`` just written into the staging folder."""
+    path = f"/proc/self/fd/{staging_fd}/{name}"
+    if fmt in ("zip", "tar"):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=staging_fd)
+        try:
+            result = limits.run(_python_child("list", fmt, str(fd), str(MAX_ENTRIES + 1)), pass_fds=(fd,),
+                                timeout=600, max_output=128 * 1024 * 1024)
+        finally:
+            os.close(fd)
+        if result.returncode != 0:
+            raise ArchiveError(name, "the new archive could not be read back", "verify_failed")
+        return [item for item in map(json.loads, result.output.decode("utf-8", errors="replace").splitlines())
+                if not item.get("end")]
+    result = limits.run(_sevenzip(settings, "l", "-slt", "-sccUTF-8", "-bd", "--", path), pass_fds=(staging_fd,),
+                        timeout=600, max_output=128 * 1024 * 1024)
+    if result.returncode != 0:
+        raise ArchiveError(name, "the new archive could not be read back", "verify_failed")
+    return _parse_slt(result.output.decode("utf-8", errors="replace"), wall_clock=fmt == "zip")
+
+
+def _free_archive_name(adapter: StorageAdapter, folder: str, name: str) -> str:
+    """``name`` if it is free, else "name (2).tar.gz" and so on (not "name.tar (2).gz")."""
+    from .tasks import free_name
+
+    stem = _stem(name)
+    if stem == name or len(stem) == len(name):
+        return free_name(adapter, folder, name, False)
+    ext = name[len(stem):]
+    for n in range(1, 10000):
+        candidate = name if n == 1 else f"{stem} ({n}){ext}"
+        try:
+            adapter.stat(join(folder, candidate))
+        except StorageError as exc:
+            if exc.code == "not_found":
+                return candidate
+            raise
+    raise StorageError(join(folder, name), "no free name was found", code="already_exists", status=409)
+
+
+@register(CLEAN)
+def clean(ctx: JobContext, params: dict) -> dict:
+    try:
+        return _clean(ctx, params)
+    except StorageError as exc:
+        ctx.checkpoint({"error": {"code": exc.code, "message": exc.message}})
+        raise
+
+
+def _clean(ctx: JobContext, params: dict) -> dict:
+    from .tasks import _index_write
+
+    settings = ctx.settings
+    with ctx.sessions() as s:
+        location = s.get(Location, int(params["location_id"]))
+        if location is None:
+            raise LookupError("the location no longer exists")
+        if not location.enabled:
+            raise RuntimeError(f"location {location.name} is turned off")
+        adapter = adapter_for(location)
+    path = normalize(params["path"])
+    rules = Rules.parse(params.get("extensions"), params.get("patterns"))
+    if not rules:
+        raise ArchiveError(path, "say which files to remove from the archive", "no_rules", 400)
+    replace = bool(params.get("replace", True))
+    convert_to = params.get("convert_to") or "7z"
+    if convert_to not in CONVERT_FORMATS:
+        raise ArchiveError(path, "an archive can only be converted to 7z or zip", "bad_format", 400)
+
+    listing = list_archive(settings, location.id, adapter, path)
+    if listing.encrypted or any(e["encrypted"] for e in listing.entries):
+        raise ArchiveError(path, "this archive is encrypted; DirHive does not open encrypted archives",
+                           "encrypted_archive")
+    if listing.truncated:
+        raise ArchiveError(path, f"this archive has more than {MAX_ENTRIES} entries", "too_many_entries", 413)
+    drop = rules.select(listing.entries)
+    removed = [e for e in listing.entries if e["path"] in drop]
+    if not removed:
+        raise ArchiveError(path, "no entry in the archive matches the rules", "no_match")
+    kept = [e for e in listing.entries if e["path"] not in drop]
+    if not any(e["kind"] == "file" for e in kept):
+        raise ArchiveError(path, "nothing would be left in the archive; move it to the trash instead",
+                           "nothing_left")
+    if any("\n" in p for p in drop):
+        raise ArchiveError(path, "an entry to remove has a line break in its name", "unsafe_name")
+
+    archive = resolve(adapter, path, sevenzip_path(settings))
+    folder = archive.folder
+    # 7-Zip cannot change RAR or split archives (even one with a single ".001" volume).
+    convert = archive.engine == "7z" and (archive.format == "rar" or len(archive.volumes) > 1
+                                          or _SPLIT.match(archive.first) is not None)
+    fmt = convert_to if convert else archive.format
+    volumes = [adapter.stat(join(folder, v)) for v in archive.volumes]
+    old_size = sum(v.size for v in volumes)
+    kept_bytes = sum(e["size"] for e in kept if e["kind"] == "file")
+    needed = old_size + (kept_bytes if convert else 0) + 64 * 1024 * 1024
+    free = adapter.free_space(folder)
+    if free is not None and needed > free:
+        raise ArchiveError(folder, "there is not enough free space to write the new archive", "not_enough_space", 507)
+
+    new_name = f"{_stem(archive.first)}.{fmt}" if convert else archive.first
+    timeout = settings.archive_timeout_minutes * 60
+    max_out = 2 * (old_size + kept_bytes) + 64 * 1024 * 1024
+    staging, staging_fd = adapter.create_staging(folder)
+    ctx.checkpoint({"staging": staging})
+    percent = re.compile(rb"(\d{1,3})%")
+
+    def check() -> None:
+        ctx.check()
+
+    def seven_progress(start: int, share: int):
+        def on_output(chunk: bytes) -> None:
+            found = percent.findall(chunk)
+            if found:
+                done = start + share * min(int(found[-1]), 100) // 100
+                ctx.progress(done=done, total=100, message=f"{done}%")
+        return on_output
+
+    trashed: list[tuple[str, str]] = []
+    try:
+        with _Opened(adapter, archive, settings) as opened:
+            if opened.key != listing.key:
+                raise ArchiveError(path, "the archive changed while it was being checked; try again", "changed", 409)
+            fds = (*opened.fds, staging_fd)
+            if archive.engine == "python":
+                out_fd = os.open(new_name, _NEW_FILE, 0o644, dir_fd=staging_fd)
+                buffer = b""
+                summary: dict = {}
+
+                def on_output(chunk: bytes) -> None:
+                    nonlocal buffer, summary
+                    buffer += chunk
+                    while b"\n" in buffer:
+                        line, buffer = buffer.split(b"\n", 1)
+                        item = json.loads(line)
+                        if item.get("end"):
+                            summary = item
+                        else:
+                            ctx.progress(done=item["bytes"], total=max(kept_bytes, item["bytes"]),
+                                         message=f"{item['files']} files")
+
+                try:
+                    with _path_list(settings, drop) as list_fd:
+                        result = limits.stream(
+                            _python_child("rewrite", archive.format, str(opened.fds[0]), str(out_fd), str(list_fd),
+                                          tar_compression(archive.first) if archive.format == "tar" else "",
+                                          str(max_out)),
+                            on_output=on_output, check=check, pass_fds=(*opened.fds, out_fd, list_fd),
+                            timeout=timeout)
+                finally:
+                    os.close(out_fd)
+                if result.returncode != 0 or not summary:
+                    raise ArchiveError(path, "the archive could not be rewritten: "
+                                       + result.errors.decode(errors="replace").strip()[-300:], "archive_unreadable")
+            elif not convert:
+                listfile = _write_list(opened.workdir, "remove", sorted(drop))
+                result = limits.stream(
+                    _sevenzip(settings, "d", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-scsUTF-8", f"-i@{listfile}",
+                              "-u-", f"-uq0!/proc/self/fd/{staging_fd}/{new_name}", "--", archive.first,
+                              cpu=timeout, files=max_out),
+                    on_output=seven_progress(0, 100), check=check, pass_fds=fds, timeout=timeout,
+                    cwd=opened.workdir)
+                if result.returncode not in (0, 1):
+                    raise ArchiveError(path, "7-Zip could not rewrite the archive: "
+                                       + result.errors.decode(errors="replace").strip()[-300:], "archive_unreadable")
+            else:
+                # Extract what stays into staging/c, then pack that folder into the new archive.
+                os.mkdir("c", 0o700, dir_fd=staging_fd)
+                content_fd = os.open("c", _DIR_FD, dir_fd=staging_fd)
+                try:
+                    links = [e["path"] for e in kept if e["kind"] in ("link", "special") and "\n" not in e["path"]]
+                    listfile = _write_list(opened.workdir, "exclude", sorted(drop | set(links)))
+                    biggest = max((e["size"] for e in kept if e["kind"] == "file"), default=0)
+                    result = limits.stream(
+                        _sevenzip(settings, "x", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-y", "-scsUTF-8",
+                                  f"-x@{listfile}", f"-o/proc/self/fd/{content_fd}", "--", archive.first,
+                                  cpu=timeout, files=biggest + 1024 * 1024),
+                        on_output=seven_progress(0, 50), check=check, pass_fds=(*fds, content_fd), timeout=timeout,
+                        cwd=opened.workdir)
+                    if result.returncode not in (0, 1):
+                        raise ArchiveError(path, "the archive could not be extracted: "
+                                           + result.errors.decode(errors="replace").strip()[-300:],
+                                           "archive_unreadable")
+                    adapter.clean_staging(folder, staging)
+                    kind = ["-tzip", "-mcu=on"] if fmt == "zip" else ["-t7z"]
+                    result = limits.stream(
+                        _sevenzip(settings, "a", "-bd", "-bso0", "-bsp1", "-bse2", *kind, "-mx=5", "--",
+                                  f"/proc/self/fd/{staging_fd}/{new_name}", "*", cpu=timeout, files=max_out),
+                        on_output=seven_progress(50, 50), check=check, pass_fds=(staging_fd, content_fd),
+                        timeout=timeout, cwd=f"/proc/self/fd/{content_fd}")
+                    if result.returncode not in (0, 1):
+                        raise ArchiveError(path, "the new archive could not be made: "
+                                           + result.errors.decode(errors="replace").strip()[-300:],
+                                           "archive_unreadable")
+                finally:
+                    os.close(content_fd)
+                shutil.rmtree("c", dir_fd=staging_fd)
+
+        # The new archive must hold exactly the files that stay.
+        made = os.stat(new_name, dir_fd=staging_fd, follow_symlinks=False)
+        if not stat.S_ISREG(made.st_mode):
+            raise ArchiveError(path, "the new archive was not written", "verify_failed")
+        expect = _files_of([e for e in kept if not convert or e["kind"] == "file"])
+        if _files_of(_list_new(settings, fmt, staging_fd, new_name)) != expect:
+            raise ArchiveError(path, "the new archive did not hold what it should; nothing was changed",
+                               "verify_failed")
+        os.close(staging_fd)
+        staging_fd = -1
+
+        if replace:
+            for volume in archive.volumes:
+                rel = join(folder, volume)
+                trashed.append((rel, adapter.move_to_trash(rel)))
+            final = archive.first if not convert else _free_archive_name(adapter, folder, new_name)
+        else:
+            final = _free_archive_name(adapter, folder, new_name)
+        try:
+            info = adapter.adopt_staging(folder, staging, new_name, final)
+        except StorageError:
+            for rel, trash_path in reversed(trashed):
+                try:
+                    adapter.restore_from_trash(trash_path, rel)
+                except StorageError:
+                    log.exception("could not put %s back from the trash", rel)
+            trashed.clear()
+            raise
+        adapter.remove_staging(folder, staging)
+    except BaseException:
+        if staging_fd >= 0:
+            os.close(staging_fd)
+        try:
+            adapter.remove_staging(folder, staging)
+        except StorageError:
+            log.exception("could not remove the staging folder %s in %s", staging, folder)
+        raise
+
+    volume_sizes = {join(folder, v.name): v.size for v in volumes}
+    for rel, trash_path in trashed:
+        def gone(s: Session, rel=rel, trash_path=trash_path) -> None:
+            size, files, _ = index_ops.record_removed(s, location.id, rel)
+            s.add(TrashItem(location_id=location.id, original_path=rel, trash_path=trash_path, kind="file",
+                            size=size or volume_sizes.get(rel, 0), files=files or 1, deleted_by=ctx.created_by,
+                            deleted_at=utcnow()))
+        _index_write(ctx, gone)
+        events.emit("file.removed", location_id=location.id, path=rel, user_id=ctx.created_by, trashed=True)
+    _index_write(ctx, lambda s: index_ops.record_created(s, location.id, info))
+    events.emit("file.created", location_id=location.id, path=info.path, kind="file", user_id=ctx.created_by)
+    removed_files = [e for e in removed if e["kind"] == "file"]
+    return {
+        "path": info.path, "format": fmt, "converted": convert, "replaced": replace,
+        "removed": len(removed_files), "removed_bytes": sum(e["size"] for e in removed_files),
+        "removed_paths": sorted(e["path"] for e in removed)[:50],
+        "kept": sum(1 for e in kept if e["kind"] == "file"),
+        "old_size": old_size, "new_size": info.size,
+        "trashed": [rel for rel, _ in trashed],
     }

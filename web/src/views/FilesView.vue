@@ -8,13 +8,15 @@ import BatchRenameDialog from '../components/BatchRenameDialog.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import FolderPicker, { type Conflict } from '../components/FolderPicker.vue'
 import ArchiveModal from '../components/ArchiveModal.vue'
-import ExtractDialog from '../components/ExtractDialog.vue'
+import ArchiveCleanDialog, { type CleanOptions } from '../components/ArchiveCleanDialog.vue'
+import ExtractDialog, { type ExtractOptions } from '../components/ExtractDialog.vue'
 import FileIcon from '../components/FileIcon.vue'
 import Icon from '../components/Icon.vue'
 import PreviewModal from '../components/PreviewModal.vue'
 import PromptDialog from '../components/PromptDialog.vue'
 import ShareDialog from '../components/ShareDialog.vue'
 import TextEditor from '../components/TextEditor.vue'
+import TextMergeDialog, { type MergeOptions } from '../components/TextMergeDialog.vue'
 import { formatCount, formatDate, formatSize, joinPath } from '../format'
 import { errorText, hasKey, t } from '../i18n'
 import { cancelJob, FINISHED, followJob, jobProgress, onTransferEnd, trackTransfer, transfers } from '../jobs'
@@ -57,6 +59,8 @@ const files = computed(() => items.value.filter((e) => e.kind === 'file'))
 const previewing = ref<number | null>(null)
 const archiveOpen = ref<Entry | null>(null)
 const extracting = ref<Entry | null>(null)
+const cleaning = ref<Entry | null>(null)
+const merging = ref<Entry[] | null>(null)
 const sharing = ref<Entry | null>(null)
 const editing = ref<string | null>(null) // the path of the file open in the editor
 let lastClicked = -1
@@ -217,7 +221,7 @@ function toggleAll() {
 function onKey(event: KeyboardEvent) {
   const target = event.target as HTMLElement
   // Typing in a text field is not a command; a ticked checkbox keeps focus, and that is fine.
-  if (dialog.value || editing.value || previewing.value !== null || archiveOpen.value || extracting.value || target.closest('input:not([type=checkbox]), textarea, select, [contenteditable]')) return
+  if (dialog.value || editing.value || previewing.value !== null || archiveOpen.value || extracting.value || cleaning.value || merging.value || target.closest('input:not([type=checkbox]), textarea, select, [contenteditable]')) return
   if (event.key === 'Escape') selected.value = new Set()
   else if ((event.key === 'Delete' || event.key === 'Backspace') && selected.value.size && canWrite.value) dialog.value = 'trash'
   else if (event.key === 'F2' && single.value && canWrite.value) openRename()
@@ -348,7 +352,10 @@ function transferLabel(job: Job): string {
   const done = job.progress.done ?? 0
   const total = job.progress.total ?? 0
   const amount = total ? `${formatSize(done)} / ${formatSize(total)}` : formatSize(done)
-  if (job.kind === 'extract') return `${t('archive.extracting')} ${String(job.params.path ?? '').split('/').pop()} · ${amount}`
+  const name = String(job.params.path ?? '').split('/').pop()
+  if (job.kind === 'extract') return `${t('archive.extracting')} ${name} · ${amount}`
+  if (job.kind === 'archive_clean') return `${t('clean.running')} ${name}`
+  if (job.kind === 'text_merge') return `${t('merge.running')} ${String(job.params.name ?? '')} · ${amount}`
   return `${t(job.params.op === 'move' ? 'files.moving' : 'files.copying')} · ${amount}`
 }
 
@@ -404,12 +411,36 @@ function show(entry: Entry) {
   else previewing.value = files.value.findIndex((e) => e.path === entry.path)
 }
 
-async function startExtract(entry: Entry, intoFolder: boolean) {
-  const job = await api.post<Job>(`/locations/${locationId.value}/extract`, { path: entry.path, into_folder: intoFolder })
+async function startExtract(entry: Entry, options: ExtractOptions) {
+  const job = await api.post<Job>(`/locations/${locationId.value}/extract`, {
+    path: entry.path, into_folder: options.intoFolder, flatten: options.flatten, ...(options.rules ?? {}),
+  })
   trackTransfer(job)
   archiveOpen.value = null
   selected.value = new Set()
   notify(t('archive.extractStarted'), 'info')
+}
+
+async function startClean(entry: Entry, options: CleanOptions) {
+  const job = await api.post<Job>(`/locations/${locationId.value}/archive/clean`, {
+    path: entry.path, ...options.rules, replace: options.replace, convert_to: options.convertTo,
+  })
+  trackTransfer(job)
+  selected.value = new Set()
+  notify(t('clean.started'), 'info')
+}
+
+/** Text files and folders can be merged; anything else in the selection rules it out. */
+const mergeable = computed(() => selectedEntries.value.length > 0
+  && selectedEntries.value.every((e) => e.kind === 'dir' || (e.kind === 'file' && e.preview === 'text')))
+
+async function startMerge(entries: Entry[], options: MergeOptions) {
+  const job = await api.post<Job>(`/locations/${locationId.value}/text/merge`, {
+    paths: entries.map((e) => e.path), dest: path.value, ...options,
+  })
+  trackTransfer(job)
+  selected.value = new Set()
+  notify(t('merge.started'), 'info')
 }
 
 function openTile(event: MouseEvent, entry: Entry, index: number) {
@@ -626,7 +657,7 @@ function goUp() {
     </div>
 
     <div v-for="tr in transfers.items" :key="tr.id" class="notice">
-      <Icon :name="tr.kind === 'extract' ? 'archive' : tr.params.op === 'move' ? 'move' : 'copy'" :size="17" />
+      <Icon :name="tr.kind === 'extract' || tr.kind === 'archive_clean' ? 'archive' : tr.kind === 'text_merge' ? 'file' : tr.params.op === 'move' ? 'move' : 'copy'" :size="17" />
       <div class="grow stack" style="gap: 6px; min-width: 0">
         <div class="ellipsis">
           {{ transferLabel(tr) }}
@@ -646,6 +677,8 @@ function goUp() {
       <button class="btn btn-sm btn-ghost" @click="selected = new Set()">{{ t('files.clearSelection') }}</button>
       <span class="grow" />
       <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="extracting = single"><Icon name="archive" :size="15" />{{ t('archive.extract') }}</button>
+      <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="cleaning = single"><Icon name="trash" :size="15" />{{ t('clean.button') }}</button>
+      <button v-if="mergeable && canWrite" class="btn btn-sm" @click="merging = selectedEntries"><Icon name="file" :size="15" />{{ t(single && single.kind === 'file' ? 'merge.buttonOne' : 'merge.button') }}</button>
       <button v-if="single && single.preview === 'text' && canWrite" class="btn btn-sm" @click="edit(single)"><Icon name="edit" :size="15" />{{ t('editor.edit') }}</button>
       <button v-if="single && single.kind === 'file'" class="btn btn-sm" @click="download(single)"><Icon name="download" :size="15" />{{ t('files.download') }}</button>
       <button v-else class="btn btn-sm" @click="downloadZip"><Icon name="download" :size="15" />{{ t('files.downloadZip') }}</button>
@@ -784,12 +817,27 @@ function goUp() {
     :can-extract="canWrite"
     @close="archiveOpen = null"
     @extract="extracting = archiveOpen; archiveOpen = null"
+    @clean="cleaning = archiveOpen; archiveOpen = null"
   />
   <ExtractDialog
     v-if="extracting"
+    :location-id="locationId"
     :entry="extracting"
-    :action="(intoFolder: boolean) => startExtract(extracting!, intoFolder)"
+    :action="(options: ExtractOptions) => startExtract(extracting!, options)"
     @close="extracting = null"
+  />
+  <ArchiveCleanDialog
+    v-if="cleaning"
+    :location-id="locationId"
+    :entry="cleaning"
+    :action="(options: CleanOptions) => startClean(cleaning!, options)"
+    @close="cleaning = null"
+  />
+  <TextMergeDialog
+    v-if="merging"
+    :entries="merging"
+    :action="(options: MergeOptions) => startMerge(merging!, options)"
+    @close="merging = null"
   />
   <PreviewModal
     v-if="previewing !== null && previewing >= 0"

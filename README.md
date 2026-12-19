@@ -32,6 +32,15 @@ web interface and a REST API, for several users with access per folder.
   files and unsafe names are left out and nothing is replaced. Zip files with Chinese
   names written by Windows tools are read correctly. Encrypted archives are shown as
   encrypted and not opened.
+  Extract only some files, chosen by extension or by name and path patterns (with a
+  preview of what will come out), keeping the archive's folders or putting everything side
+  by side. Remove files from an archive the same way, for example ads, web links and
+  `__MACOSX`: a new archive is written and checked, and the original goes to the trash
+  (RAR and split archives are packed again as 7z or zip).
+- **Text files**: merge files and folders of text files into one new UTF-8 file, removing
+  repeated lines (also ignoring case), spaces at the ends of lines and empty lines; one
+  file can have its repeats removed into a new file. GB18030 and UTF-16 files are read
+  correctly, line order is kept, and memory stays bounded for files of any size.
 - **Duplicate files**: a background search per location finds files with the same
   contents. Only files that share a size are read, first their start and end, and in full
   only when those match; hard links to one file count as one copy, and hashes are kept, so

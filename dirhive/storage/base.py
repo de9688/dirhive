@@ -251,6 +251,11 @@ class StorageAdapter(ABC):
     @abstractmethod
     def remove_staging(self, folder: str, staging: str) -> None: ...
 
+    def flatten_staging(self, folder: str, staging: str) -> int:
+        """Move all files in the staging folder's subfolders up into it (numbering taken
+        names) and remove the subfolders; returns how many were moved."""
+        raise StorageError(folder, "this storage cannot do this", code="unsupported", status=400)
+
     def replace_with_link(self, source: str, path: str, *, expect: tuple[int, int, int],
                           expect_source: tuple[int, int, int] | None = None) -> EntryInfo:
         """Replace the file at ``path`` with a hard link to ``source``, but only while it is

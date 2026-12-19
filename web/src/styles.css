@@ -447,3 +447,17 @@ svg[class*='type-'] { color: var(--type); }
 .editor-area { flex: 1; min-height: 0; width: 100%; border: none; resize: none; outline: none; padding: 14px 18px; background: var(--bg); color: var(--text); font: 13.5px/1.55 var(--mono); tab-size: 4; white-space: pre; overflow: auto; }
 .editor-area.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
 .editor-status { display: flex; gap: 14px; padding: 5px 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); white-space: nowrap; }
+
+/* Rules that choose entries of an archive, and what they choose. */
+.rules-text { height: auto; min-height: 64px; padding: 7px 10px; resize: vertical; font-family: var(--mono, ui-monospace, monospace); font-size: 13px; }
+.rules-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.rules-chips .label { margin-right: 2px; }
+.chip-btn { border: 0; cursor: pointer; padding: 3px 10px; font: inherit; font-size: 13px; }
+.chip-btn:hover { background: var(--accent-soft); color: var(--accent-strong); }
+.rule-preview { border: 1px solid var(--border); border-radius: 8px; max-height: 180px; overflow: auto; font-size: 13px; }
+.rule-preview div { padding: 4px 10px; display: flex; gap: 10px; border-bottom: 1px solid var(--border); }
+.rule-preview div:last-child { border-bottom: 0; }
+.rule-preview .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rule-summary { font-size: 14px; }
+.rule-summary.bad { color: var(--danger); }
+.option-row { display: flex; align-items: center; gap: 8px; font-size: 14px; cursor: pointer; }

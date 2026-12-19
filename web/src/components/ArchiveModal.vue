@@ -9,7 +9,7 @@ import type { ArchiveListing, Entry } from '../types'
 import Icon from './Icon.vue'
 
 const props = defineProps<{ locationId: number; entry: Entry; canExtract: boolean }>()
-const emit = defineEmits<{ close: []; extract: [] }>()
+const emit = defineEmits<{ close: []; extract: []; clean: [] }>()
 
 interface TextResult { text: string; encoding: string; truncated: boolean; binary: boolean; size: number }
 interface Row { name: string; path: string; kind: 'dir' | 'file' | 'link' | 'special'; size: number; mtime: string | null; encrypted: boolean; items: number }
@@ -184,6 +184,9 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
       <div class="dialog-foot">
         <a class="btn" :href="downloadUrl(locationId, entry.path)"><Icon name="download" />{{ t('files.download') }}</a>
         <span class="grow" />
+        <button v-if="canExtract" class="btn" :disabled="!listing || blocked" :title="blocked ? t('archive.encrypted') : ''" @click="emit('clean')">
+          <Icon name="trash" />{{ t('clean.button') }}
+        </button>
         <button v-if="canExtract" class="btn btn-primary" :disabled="!listing || blocked" :title="blocked ? t('archive.encrypted') : ''" @click="emit('extract')">
           <Icon name="archive" />{{ t('archive.extract') }}
         </button>
