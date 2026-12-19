@@ -41,7 +41,7 @@ const badName = (n: string) => !n.trim() || n.includes('/') || n.trim() === '.' 
 
 interface Saved {
   recursive?: boolean; extensions?: string[]; dedupe?: boolean; ignore_case?: boolean; trim?: boolean
-  drop_empty?: boolean; headers?: boolean; newline?: 'lf' | 'crlf'; sort?: 'none' | 'asc' | 'desc'; sort_numeric?: boolean
+  drop_empty?: boolean; headers?: boolean; newline?: 'lf' | 'crlf'; sort?: 'none' | 'asc' | 'desc' | 'shuffle'; sort_numeric?: boolean
   separator?: string
 }
 const saved = JSON.parse(localStorage.getItem('dirhive.merge') ?? '{}') as Saved
@@ -57,6 +57,9 @@ const merge = reactive({
   newline: saved.newline ?? 'lf',
   sort: saved.sort ?? 'none',
   sortNumeric: saved.sort_numeric ?? false,
+  case: 'none' as 'none' | 'upper' | 'lower',
+  prefix: '',
+  suffix: '',
   column: false,
   separator: saved.separator ?? ':',
   customSeparator: '',
@@ -81,6 +84,7 @@ function mergeBody(): Record<string, unknown> {
     recursive: merge.recursive, extensions: exts.length ? exts : ['txt'], dedupe: merge.dedupe,
     ignore_case: merge.ignoreCase, trim: merge.trim, drop_empty: merge.dropEmpty, headers: merge.headers,
     newline: merge.newline, sort: merge.sort, sort_numeric: merge.sortNumeric,
+    case: merge.case, prefix: merge.prefix, suffix: merge.suffix,
     min_length: lengthOf(merge.minLength), max_length: lengthOf(merge.maxLength),
     replace: merge.replace.filter((r) => r.find).map((r) => ({ ...r, ignore_case: false })),
   }
@@ -103,13 +107,16 @@ function remember(): void {
 
 const steps = computed(() => [
   merge.sort !== 'none', merge.column, merge.replace.some((r) => r.find), merge.filterMode !== 'off',
-  merge.minLength !== '' || merge.maxLength !== '',
+  merge.minLength !== '' || merge.maxLength !== '', merge.case !== 'none', !!(merge.prefix || merge.suffix),
 ].filter(Boolean).length)
 
 // -- split -----------------------------------------------------------------------------------
 
 const split = reactive({
-  by: 'lines' as 'lines' | 'bytes' | 'parts',
+  by: 'lines' as 'lines' | 'bytes' | 'parts' | 'rule',
+  rule: 'first_char' as 'first_char' | 'domain' | 'column',
+  separator: ':',
+  field: 2 as number | string,
   count: 100000 as number | string,
   name: single.value ? t('split.folderName', { name: stem(single.value.name) }) : '',
 })
@@ -152,7 +159,11 @@ const statsResult = computed(() => (statsJob.value?.state === 'succeeded' ? stat
 const canStart = computed(() => {
   if (busy.value) return false
   if (tool.value === 'merge') return !badName(merge.name) && (!merge.column || !!separator.value)
-  if (tool.value === 'split') return !!splitCount.value && !badName(split.name)
+  if (tool.value === 'split') {
+    if (badName(split.name)) return false
+    if (split.by !== 'rule') return !!splitCount.value
+    return split.rule !== 'column' || (!!split.separator && Number(split.field) >= 1)
+  }
   if (tool.value === 'compare') return sideA.value.length > 0 && sideB.value.length > 0 && !badName(compare.name)
   return !statsJob.value || FINISHED.has(statsJob.value.state)
 })
@@ -165,7 +176,12 @@ async function submit() {
       remember()
       await props.action('merge', mergeBody())
     } else if (tool.value === 'split') {
-      await props.action('split', { path: single.value!.path, by: split.by, count: splitCount.value, name: split.name.trim() })
+      const body: Record<string, unknown> = { path: single.value!.path, by: split.by, name: split.name.trim() }
+      if (split.by === 'rule') {
+        body.rule = split.rule
+        if (split.rule === 'column') Object.assign(body, { separator: split.separator, field: Number(split.field) })
+      } else body.count = splitCount.value
+      await props.action('split', body)
     } else if (tool.value === 'compare') {
       const exts = words(merge.extText)
       await props.action('compare', {
@@ -235,8 +251,9 @@ const title = computed(() => (single.value ? t('textTools.titleOne', { name: sin
                   <option value="none">{{ t('textTools.sortNone') }}</option>
                   <option value="asc">{{ t('textTools.sortAsc') }}</option>
                   <option value="desc">{{ t('textTools.sortDesc') }}</option>
+                  <option value="shuffle">{{ t('textTools.sortShuffle') }}</option>
                 </select>
-                <label v-if="merge.sort !== 'none'" class="option-row"><input v-model="merge.sortNumeric" type="checkbox" />{{ t('textTools.sortNumeric') }}</label>
+                <label v-if="merge.sort === 'asc' || merge.sort === 'desc'" class="option-row"><input v-model="merge.sortNumeric" type="checkbox" />{{ t('textTools.sortNumeric') }}</label>
               </div>
 
               <div class="tt-row">
@@ -292,6 +309,22 @@ const title = computed(() => (single.value ? t('textTools.titleOne', { name: sin
               </div>
 
               <div class="tt-row">
+                <label class="label" for="tt-case">{{ t('textTools.case') }}</label>
+                <select id="tt-case" v-model="merge.case" class="select" style="width: auto">
+                  <option value="none">{{ t('textTools.caseNone') }}</option>
+                  <option value="upper">{{ t('textTools.caseUpper') }}</option>
+                  <option value="lower">{{ t('textTools.caseLower') }}</option>
+                </select>
+              </div>
+
+              <div class="tt-row">
+                <span class="label">{{ t('textTools.wrap') }}</span>
+                <input v-model="merge.prefix" class="input tt-mid" maxlength="1000" :placeholder="t('textTools.prefix')" :aria-label="t('textTools.prefix')" spellcheck="false" />
+                <span class="muted">{{ t('textTools.line') }}</span>
+                <input v-model="merge.suffix" class="input tt-mid" maxlength="1000" :placeholder="t('textTools.suffix')" :aria-label="t('textTools.suffix')" spellcheck="false" />
+              </div>
+
+              <div class="tt-row">
                 <label class="label" for="tt-newline">{{ t('merge.newline') }}</label>
                 <select id="tt-newline" v-model="merge.newline" class="select" style="width: auto">
                   <option value="lf">{{ t('merge.lf') }}</option>
@@ -310,16 +343,31 @@ const title = computed(() => (single.value ? t('textTools.titleOne', { name: sin
               <option value="lines">{{ t('split.byLines') }}</option>
               <option value="bytes">{{ t('split.byBytes') }}</option>
               <option value="parts">{{ t('split.byParts') }}</option>
+              <option value="rule">{{ t('split.byRule') }}</option>
             </select>
-            <input v-model="split.count" type="number" min="1" :step="split.by === 'bytes' ? 'any' : 1" class="input tt-mid" :aria-label="t('split.count')" />
-            <span class="muted">{{ t(`split.unit.${split.by}`) }}</span>
-            <span v-if="splitEstimate" class="muted">· {{ splitEstimate }}</span>
+            <template v-if="split.by === 'rule'">
+              <select v-model="split.rule" class="select" style="width: auto" :aria-label="t('split.rule')">
+                <option value="first_char">{{ t('split.ruleFirstChar') }}</option>
+                <option value="domain">{{ t('split.ruleDomain') }}</option>
+                <option value="column">{{ t('split.ruleColumn') }}</option>
+              </select>
+              <template v-if="split.rule === 'column'">
+                <select v-model="split.separator" class="select" style="width: auto" :aria-label="t('textTools.separator')">
+                  <option v-for="s in SEPARATORS" :key="s" :value="s">{{ separatorLabel(s) }}</option>
+                </select>
+                <input v-model="split.field" type="number" min="1" class="input tt-short" :aria-label="t('split.field')" />
+                <span class="muted">{{ t('split.fieldUnit') }}</span>
+              </template>
+            </template>
+            <input v-else v-model="split.count" type="number" min="1" :step="split.by === 'bytes' ? 'any' : 1" class="input tt-mid" :aria-label="t('split.count')" />
+            <span v-if="split.by !== 'rule'" class="muted">{{ t(`split.unit.${split.by}`) }}</span>
+            <span v-if="split.by !== 'rule' && splitEstimate" class="muted">· {{ splitEstimate }}</span>
           </div>
           <div class="field">
             <label for="tt-split-name">{{ t('split.folder') }}</label>
             <input id="tt-split-name" v-model="split.name" class="input" autocomplete="off" spellcheck="false" />
           </div>
-          <p class="hint-text">{{ t('split.hint') }}</p>
+          <p class="hint-text">{{ t(split.by === 'rule' ? `split.ruleHint.${split.rule}` : 'split.hint') }}</p>
         </template>
 
         <template v-else-if="tool === 'compare'">

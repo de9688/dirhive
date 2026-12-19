@@ -5,7 +5,7 @@ import { api, ApiError } from './api'
 import { formatCount, formatSize } from './format'
 import { errorText, t } from './i18n'
 import { notify } from './toast'
-import type { CleanResult, CompareResult, EditResult, ExtractResult, Job, MergeResult, PackResult, SplitResult, TransferResult } from './types'
+import type { CleanResult, CompareResult, ConvertResult, EditResult, ExtractResult, Job, MergeResult, PackResult, SplitResult, TransferResult } from './types'
 
 export const FINISHED = new Set(['succeeded', 'failed', 'cancelled'])
 
@@ -81,6 +81,20 @@ function announceExtract(job: Job): void {
   if (r?.trashed?.length) notify(t('archive.sourceTrashed', { n: r.trashed.length }), 'info', 8000)
   if (r?.nested?.extracted) notify(t('archive.nestedDone', { n: r.nested.extracted }), 'info', 8000)
   if (r?.nested?.skipped_count) notify(t('archive.nestedSkipped', { n: r.nested.skipped_count }), 'info', 8000)
+}
+
+function announceConvert(job: Job): void {
+  const r = job.result as ConvertResult | null
+  if (job.state === 'failed') {
+    notify(`${t('convert.failed')}: ${jobError(job)}`, 'error', 9000)
+    return
+  }
+  const values = { path: r?.path ?? '', n: formatCount(r?.files ?? 0), size: formatSize(r?.new_size ?? 0), count: formatCount(r?.volumes ?? 0) }
+  notify(t(r?.volumes ? 'convert.doneVolumes' : 'convert.done', values), 'success', 8000)
+  if (r?.damaged_count) {
+    const names = (r.damaged ?? []).slice(0, 3).map(([name]) => name).join('、')
+    notify(t('convert.damaged', { n: formatCount(r.damaged_count), names }), 'info', 12000)
+  }
 }
 
 function announceEdit(job: Job): void {
@@ -172,6 +186,10 @@ function announce(job: Job): void {
   }
   if (job.kind === 'archive_edit') {
     announceEdit(job)
+    return
+  }
+  if (job.kind === 'archive_convert') {
+    announceConvert(job)
     return
   }
   if (job.kind === 'text_compare') {

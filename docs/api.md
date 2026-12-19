@@ -382,7 +382,38 @@ job's parameters (shown as `"password": true`) and which is removed when the job
 it is never in the database; a retried job asks for it again (`password_needed`). The
 extraction fails with `encrypted_archive` without the password and `wrong_password` with
 a wrong one. Encrypted archives cannot be changed (removing, adding, renaming:
-`encrypted_readonly`).
+`encrypted_readonly`), but they can be packed again with another password or none.
+
+## Packing an archive again
+
+```bash
+# A RAR archive as 7z in volumes of 100 MB, its password kept
+curl -H "$H" -H "Content-Type: application/json" -d '{"path": "in/big.rar", "format": "7z",
+  "volume_mb": 100, "password": "its password", "new_password": "keep"}' \
+  $DIRHIVE/api/locations/1/archive/convert
+# What can still be read of a damaged zip, as a new zip next to it
+curl -H "$H" -H "Content-Type: application/json" -d '{"path": "in/hurt.zip", "format": "zip",
+  "rescue": true, "replace": false}' $DIRHIVE/api/locations/1/archive/convert
+```
+
+The archive (any that can be listed, split ones too) is extracted next to it, without
+links and special files, packed again by 7-Zip as `format` (`7z`, the default, or `zip`)
+at `level`, checked against what was extracted and only then put in its place, as for
+removing entries: with `replace` (the default) every volume of the original goes to the
+trash, otherwise the new one gets a free name. `password` is the archive's own (or the
+one given to `archive/unlock`); `new_password` is `keep` (the default: the same one, if it
+had any), `none`, or `new` with `new_password_value` (zip: ASCII only). Both are handed
+to the job as described above, never stored. `volume_mb` (7z only) writes "name.7z.001",
+"name.7z.002", ... of that many MB each, at most 1000 (`bad_volumes`).
+
+A file 7-Zip reports as damaged (a wrong checksum, data cut off) fails the job with
+`archive_damaged`. With `"rescue": true` those files are left out and the rest is packed;
+it also works for archives that cannot be listed any more, such as a zip whose central
+directory is gone (7-Zip then reads the files one after the other). An archive with
+nothing readable fails with `archive_unreadable`. The result has `path` (the first
+volume), `format`, `volumes` (0 for one file), `files`, `encrypted`, `rescued`, `damaged`
+([name, what 7-Zip said], the first 50), `damaged_count`, `skipped`, `old_size`,
+`new_size` and `trashed`. Needs write access and 7-Zip (`no_sevenzip`).
 
 ## Adding files to an archive and renaming inside it
 
@@ -476,10 +507,15 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
 - `replace`: up to 20 replacements, done one after the other; plain text unless `regex`
   (Python syntax; `\1` in `to` refers to a group). `replaced` counts the changed lines.
 - `filter`: `keep` only the lines containing one of `words`, or `drop` them (`filtered`).
+- `case`: `upper` or `lower`, after the replacements (so repeats are found and words
+  matched in that case).
 - `min_length`, `max_length`: in characters, after the steps above (`by_length`).
 - `sort`: `asc` or `desc`, after the repeats are removed; `sort_numeric` puts lines that
-  start with a number first, by its value; `ignore_case` also applies. There are no
-  `headers` when sorting. Large inputs are sorted in runs on disk and merged.
+  start with a number first, by its value; `ignore_case` also applies. `shuffle` puts the
+  lines in a random order instead. There are no `headers` when sorting or shuffling. Large
+  inputs are sorted in runs on disk and merged, or shuffled through bucket files.
+- `prefix`, `suffix`: put before and after every line as it is written (at most 1000
+  characters, no line breaks).
 
 ## Splitting, comparing and counting text files
 
@@ -504,6 +540,14 @@ is cut into at most that many parts of about the same size. The bytes are copied
 are, so the parts keep the file's encoding; UTF-16 files are written as UTF-8. The result
 has `path` (the folder), `files`, `names` (the first 20), `lines` and `encoding`; an empty
 file fails with `empty_file`, a binary one with `binary_file`.
+
+`"by": "rule"` puts each line into a file named after what `rule` finds in it instead:
+`first_char` (a.txt to z.txt, 0-9.txt), `domain` (an e-mail address's domain or a web
+address's host, in lower case: alice@Gmail.com goes into gmail.com.txt) or `column`
+(`separator` and `field`, counted from 1: "x:red" into red.txt). Lines in which the rule
+finds nothing go into other.txt. The lines are copied as they are, in their order; the
+folder is filled out of sight and appears when it is complete. More than 1000 files fail
+with `too_many_files`. The result also has `groups`, the 20 biggest as [name, lines].
 
 `text/compare` reads the files and folders in `a` and in `b` like a merge does and writes
 the lines of A that are not in B (`only_a`), that are in both (`both`), or the lines of B

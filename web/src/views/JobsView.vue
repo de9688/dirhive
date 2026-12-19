@@ -9,7 +9,7 @@ import { hasKey, t } from '../i18n'
 import { FINISHED, jobProgress, jobError } from '../jobs'
 import { can, locationById, refreshLocations, session } from '../session'
 import { notifyError } from '../toast'
-import type { CleanResult, CompareResult, ExtractResult, Job, JobEvent, JobState, MergeResult, EditResult, PackResult, Page, SplitResult, StatsResult, TransferResult } from '../types'
+import type { CleanResult, CompareResult, ConvertResult, ExtractResult, Job, JobEvent, JobState, MergeResult, EditResult, PackResult, Page, SplitResult, StatsResult, TransferResult } from '../types'
 
 const STATES: JobState[] = ['queued', 'running', 'succeeded', 'failed', 'cancelled']
 const jobs = ref<Job[]>([])
@@ -98,7 +98,7 @@ function target(job: Job): string {
     const loc = locName(job.location_id)
     return `${loc} / ${job.params.path} → ${job.params.dest || '/'}`
   }
-  if (job.kind === 'archive_clean' || job.kind === 'archive_edit') return `${locName(job.location_id)} / ${job.params.path}`
+  if (job.kind === 'archive_clean' || job.kind === 'archive_edit' || job.kind === 'archive_convert') return `${locName(job.location_id)} / ${job.params.path}`
   if (job.kind === 'text_merge') {
     return t('jobs.mergeTarget', { n: job.params.paths?.length ?? 0, to: `${locName(job.location_id)} / ${job.params.dest ? `${job.params.dest}/` : ''}${job.params.name}` })
   }
@@ -156,6 +156,11 @@ function summary(job: Job): string {
     const r = job.result as EditResult | null
     if (!r || job.state !== 'succeeded') return ''
     return t('jobs.editSummary', { renamed: formatCount(r.renamed ?? 0), added: formatCount(r.added ?? 0), size: formatSize(r.new_size ?? 0) })
+  }
+  if (job.kind === 'archive_convert') {
+    const r = job.result as ConvertResult | null
+    if (!r || job.state !== 'succeeded') return ''
+    return t('jobs.convertSummary', { n: formatCount(r.files ?? 0), old: formatSize(r.old_size ?? 0), new: formatSize(r.new_size ?? 0) })
   }
   if (job.kind === 'archive_create') {
     const r = job.result as PackResult | null

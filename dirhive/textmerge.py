@@ -8,21 +8,25 @@ params: {"location_id", "paths": [...], "dest": folder, "name": file name,
          "replace": [{"find", "to", "regex", "ignore_case"}, ...],
          "filter": {"mode": "keep" | "drop", "words": [...], "regex", "ignore_case"} | None,
          "min_length": int | None, "max_length": int | None, "drop_empty": bool,
-         "dedupe": bool, "ignore_case": bool, "sort": "none" | "asc" | "desc",
-         "sort_numeric": bool, "headers": bool, "newline": "lf" | "crlf"}
+         "case": "none" | "upper" | "lower",
+         "dedupe": bool, "ignore_case": bool, "sort": "none" | "asc" | "desc" | "shuffle",
+         "sort_numeric": bool, "prefix": str, "suffix": str, "headers": bool, "newline": "lf" | "crlf"}
 
 Files are read in the order given (a folder's files sorted by path), each decoded on its
 own (UTF-8, UTF-16 with a byte order mark, otherwise GB18030), and written as UTF-8 into a
 new file: nothing is ever replaced, a taken name gets a number. Each line goes through the
 steps in the order listed above: trimmed, cut down to some of its columns, find and
-replace, kept or dropped by words, by length, empty lines dropped, repeats removed (the
-first copy is kept), and at the end, if asked, everything is sorted. With ``headers`` each
-file starts with a "==> path <==" line, which no step touches (there are none when sorting).
+replace, made upper or lower case, kept or dropped by words, by length, empty lines
+dropped, repeats removed (the first copy is kept); at the end, if asked, everything is
+sorted or shuffled, and each line written gets ``prefix`` before it and ``suffix`` after
+it. With ``headers`` each file starts with a "==> path <==" line, which no step touches
+(there are none when sorting or shuffling).
 
 Small inputs are deduplicated and sorted in memory. Larger ones are spread over bucket
 files by a hash of each line, each bucket is deduplicated on its own and the buckets are
-merged back in the original order; sorting goes through sorted runs merged at the end, so
-memory stays bounded whatever the size. texttools.py builds splitting, comparing and
+merged back in the original order; sorting goes through sorted runs merged at the end and
+shuffling through bucket files each line goes to at random, so memory stays bounded
+whatever the size. texttools.py builds splitting, comparing and
 counting on the same pieces.
 """
 
@@ -35,6 +39,7 @@ import heapq
 import io
 import logging
 import os
+import random
 import re
 import shutil
 import struct
@@ -59,6 +64,8 @@ MAX_RUNS = 1000  # sorted runs merged at once
 MAX_REPLACE = 20
 MAX_WORDS = 200
 MAX_PATTERN = 1000
+CASES = ("none", "upper", "lower")
+SORTS = ("none", "asc", "desc", "shuffle")
 _SAMPLE = 64 * 1024
 _RECORD = struct.Struct("<QBI")  # sequence number, 1 for a header line, length of the UTF-8 bytes
 _LENGTH = struct.Struct("<I")
@@ -310,6 +317,14 @@ def check_steps(params: dict) -> None:
     low, high = params.get("min_length"), params.get("max_length")
     if low is not None and high is not None and low > high:
         raise ValueError("the shortest length is above the longest")
+    if (params.get("case") or "none") not in CASES:
+        raise ValueError("case is none, upper or lower")
+    if (params.get("sort") or "none") not in SORTS:
+        raise ValueError("sort is none, asc, desc or shuffle")
+    for what in ("prefix", "suffix"):
+        text = params.get(what) or ""
+        if len(text) > MAX_PATTERN or any(c in text for c in "\r\n"):
+            raise ValueError(f"the {what} has at most {MAX_PATTERN} characters and no line breaks")
 
 
 def line_steps(params: dict, stats: Stats):
@@ -323,6 +338,7 @@ def line_steps(params: dict, stats: Stats):
     replacements = compile_replacements(params.get("replace"))
     keep_drop = compile_filter(params.get("filter"))
     low, high = params.get("min_length"), params.get("max_length")
+    case = {"upper": str.upper, "lower": str.lower}.get(params.get("case") or "none")
 
     def step(line: str) -> str | None:
         if trim:
@@ -344,6 +360,8 @@ def line_steps(params: dict, stats: Stats):
                 line = rx.sub(to, line)
             if line != before:
                 stats.replaced += 1
+        if case is not None:
+            line = case(line)
         if keep_drop is not None:
             keep, rx = keep_drop
             if (rx.search(line) is not None) != keep:
@@ -483,6 +501,38 @@ def sort_lines(lines, total_bytes: int, workdir: str, *, numeric: bool, ignore_c
     yield from heapq.merge(*(read(p) for p in runs), key=key, reverse=descending)
 
 
+def shuffle_lines(lines, total_bytes: int, workdir: str, check):
+    """``lines`` in a random order: in memory, or spread at random over bucket files that are
+    each shuffled and read one after the other (which is as random as shuffling them all)."""
+    rng = random.SystemRandom()
+    if total_bytes <= MEMORY_LIMIT:
+        out = list(lines)
+        rng.shuffle(out)
+        yield from out
+        return
+    count = bucket_count(total_bytes)
+    os.makedirs(workdir, mode=0o700, exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        buckets = [stack.enter_context(open(os.path.join(workdir, f"mix-{i}"), "wb", buffering=1024 * 1024))
+                   for i in range(count)]
+        for n, line in enumerate(lines):
+            data = _encode(line)
+            buckets[rng.randrange(count)].write(_LENGTH.pack(len(data)) + data)
+            if n % 50_000 == 0:
+                check()
+    for i in range(count):
+        path = os.path.join(workdir, f"mix-{i}")
+        chunk: list[str] = []
+        with open(path, "rb", buffering=1024 * 1024) as f:
+            while head := f.read(_LENGTH.size):
+                (length,) = _LENGTH.unpack(head)
+                chunk.append(_decode(f.read(length)))
+        os.unlink(path)
+        rng.shuffle(chunk)
+        check()
+        yield from chunk
+
+
 def write_lines(pending, lines, newline: str, check) -> int:
     """Writes ``lines`` to an open pending write; the number of lines."""
     buffer: list[str] = []
@@ -563,7 +613,7 @@ def merge(ctx: JobContext, params: dict) -> dict:
         raise TextError(dest, "no text file was found in what was chosen", "no_text_files")
     total = sum(size for _, size in files)
     dest_space(adapter, dest, total)
-    sorting = params.get("sort") in ("asc", "desc")
+    sorting = params.get("sort") in ("asc", "desc", "shuffle")
     deduping = bool(params.get("dedupe", True))
     if total > MEMORY_LIMIT:
         tmp_space(ctx, dest, total * (2 * deduping + sorting))
@@ -599,10 +649,15 @@ def merge(ctx: JobContext, params: dict) -> dict:
     try:
         kept = dedupe(stepped(), stats, bool(params.get("ignore_case")), total, workdir) if deduping else stepped()
         lines = (line for _, line in kept)
-        if sorting:
+        if params.get("sort") == "shuffle":
+            lines = shuffle_lines(lines, total, workdir, ctx.check)
+        elif sorting:
             lines = sort_lines(lines, total, workdir, numeric=bool(params.get("sort_numeric")),
                                ignore_case=bool(params.get("ignore_case")),
                                descending=params.get("sort") == "desc", check=ctx.check)
+        prefix, suffix = params.get("prefix") or "", params.get("suffix") or ""
+        if prefix or suffix:
+            lines = (prefix + line + suffix for line in lines)
         stats.lines_out = write_lines(pending, lines, newline, ctx.check)
         info = pending.commit()
     except BaseException:

@@ -10,7 +10,7 @@ import Icon from './Icon.vue'
 
 const props = defineProps<{ locationId: number; entry: Entry; canExtract: boolean }>()
 const emit = defineEmits<{
-  close: []; extract: [entries: string[]]; clean: []
+  close: []; extract: [entries: string[]]; clean: []; convert: []
   remove: [entries: string[]]; rename: [entry: string, isDir: boolean]
 }>()
 
@@ -274,6 +274,9 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
             <Icon name="trash" />{{ t('archive.removeTicked') }}
           </button>
         </template>
+        <button v-if="canExtract && !ticked.size" class="btn" @click="emit('convert')">
+          <Icon name="archive" />{{ t('convert.button') }}
+        </button>
         <button v-if="canExtract && !ticked.size" class="btn" :disabled="!listing || encrypted" :title="encrypted ? t('archive.cannotChangeEncrypted') : ''" @click="emit('clean')">
           <Icon name="trash" />{{ t('clean.button') }}
         </button>
