@@ -99,6 +99,9 @@ function target(job: Job): string {
     return `${loc} / ${job.params.path} → ${job.params.dest || '/'}`
   }
   if (job.kind === 'archive_clean' || job.kind === 'archive_edit' || job.kind === 'archive_convert') return `${locName(job.location_id)} / ${job.params.path}`
+  if (job.kind === 'text_merge' && job.params.each) {
+    return t(job.params.each_mode === 'replace' ? 'jobs.eachReplaceTarget' : 'jobs.eachTarget', { n: job.params.paths?.length ?? 0, where: locName(job.location_id) })
+  }
   if (job.kind === 'text_merge') {
     return t('jobs.mergeTarget', { n: job.params.paths?.length ?? 0, to: `${locName(job.location_id)} / ${job.params.dest ? `${job.params.dest}/` : ''}${job.params.name}` })
   }

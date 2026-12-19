@@ -507,6 +507,11 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
 - `replace`: up to 20 replacements, done one after the other; plain text unless `regex`
   (Python syntax; `\1` in `to` refers to a group). `replaced` counts the changed lines.
 - `filter`: `keep` only the lines containing one of `words`, or `drop` them (`filtered`).
+- `dedupe_key`: `{"separator", "fields"}` (as for `column`): lines are repeats when those
+  columns are the same (trimmed; `ignore_case` applies), and the line is kept whole, such
+  as one line per e-mail of `email:password` lines. A line without the separator is its
+  own first column; a line without the columns at all is never a repeat.
+- `keep`: `first` (the default) or `last`: which copy of a repeat stays, in its place.
 - `case`: `upper` or `lower`, after the replacements (so repeats are found and words
   matched in that case).
 - `min_length`, `max_length`: in characters, after the steps above (`by_length`).
@@ -516,6 +521,15 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
   inputs are sorted in runs on disk and merged, or shuffled through bucket files.
 - `prefix`, `suffix`: put before and after every line as it is written (at most 1000
   characters, no line breaks).
+
+With `"each": true` the chosen files (and the files in the chosen folders) are tidied one
+by one instead of merged: `"each_mode": "new"` (the default) writes "stem" + `name_suffix`
++ ext next to each, `"replace"` puts the result in the file's place, written out of
+sight first, the original going to the trash (and changed files are skipped). `name` and
+`dest` are not used. Files that cannot be read (binary, gone) are skipped and listed, the
+others go on; the job fails with `no_text_files` only when none could be read. The result
+has `each`, `replace`, `files`, `outputs` ([source, result, lines in, lines out], the first
+50), the summed counts, `trashed` and `skipped`.
 
 ## Splitting, comparing and counting text files
 

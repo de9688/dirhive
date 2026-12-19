@@ -49,7 +49,9 @@ web interface and a REST API, for several users with access per folder.
   repeated lines (also ignoring case), spaces at the ends of lines and empty lines; on
   the way, keep only some columns (`user:pass` → `user`), find and replace (also with
   regular expressions), keep or drop lines with given words, drop lines too short or too
-  long, make lines upper or lower case, add text before and after each line, and sort
+  long, remove repeats by some columns only (one line per e-mail, the first or the last
+  kept), tidy many files each on its own (into new files or in place), make lines upper
+  or lower case, add text before and after each line, and sort
   (also by number) or shuffle. Split a file by lines, size or number of parts, or by a
   rule (first letter, e-mail or web domain, value of a column);
   compare two sets of files (lines only in A, in both, only in B); count lines, repeats

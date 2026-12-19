@@ -17,6 +17,8 @@ const props = defineProps<{
   locationId: number
   entries: Entry[]
   folder: string
+  /** Chosen files that are not text, left out. */
+  leftOut?: number
   /** Starts a job that writes files; the dialog closes when it is queued. */
   action: (tool: Exclude<TextTool, 'stats'>, body: Record<string, unknown>) => Promise<void>
 }>()
@@ -64,6 +66,11 @@ const merge = reactive({
   separator: saved.separator ?? ':',
   customSeparator: '',
   fields: '1',
+  byKey: false,
+  keySeparator: saved.separator ?? ':',
+  keyFields: '1',
+  keep: 'first' as 'first' | 'last',
+  output: 'one' as 'one' | 'new' | 'replace',
   filterMode: 'off' as 'off' | 'keep' | 'drop',
   filterText: '',
   filterRegex: false,
@@ -89,6 +96,9 @@ function mergeBody(): Record<string, unknown> {
     replace: merge.replace.filter((r) => r.find).map((r) => ({ ...r, ignore_case: false })),
   }
   if (merge.column && separator.value) body.column = { separator: separator.value, fields: merge.fields.trim() || '1' }
+  if (merge.dedupe && merge.byKey) body.dedupe_key = { separator: merge.keySeparator, fields: merge.keyFields.trim() || '1' }
+  body.keep = merge.keep
+  if (merge.output !== 'one') Object.assign(body, { each: true, each_mode: merge.output, name_suffix: t('merge.eachSuffix') })
   const filterWords = merge.filterText.split('\n').map((w) => w.trim()).filter(Boolean)
   if (merge.filterMode !== 'off' && filterWords.length) {
     body.filter = { mode: merge.filterMode, words: filterWords, regex: merge.filterRegex, ignore_case: merge.filterIgnoreCase }
@@ -158,7 +168,7 @@ const statsResult = computed(() => (statsJob.value?.state === 'succeeded' ? stat
 
 const canStart = computed(() => {
   if (busy.value) return false
-  if (tool.value === 'merge') return !badName(merge.name) && (!merge.column || !!separator.value)
+  if (tool.value === 'merge') return (merge.output !== 'one' || !badName(merge.name)) && (!merge.column || !!separator.value)
   if (tool.value === 'split') {
     if (badName(split.name)) return false
     if (split.by !== 'rule') return !!splitCount.value
@@ -232,15 +242,40 @@ const title = computed(() => (single.value ? t('textTools.titleOne', { name: sin
         </template>
 
         <template v-if="tool === 'merge'">
-          <div class="field">
+          <fieldset class="choice">
+            <legend class="label">{{ t('merge.output') }}</legend>
+            <label><input v-model="merge.output" type="radio" value="one" />{{ single ? t('merge.outputCopy') : t('merge.outputOne') }}</label>
+            <label v-if="!single"><input v-model="merge.output" type="radio" value="new" />{{ t('merge.outputEach') }}</label>
+            <label><input v-model="merge.output" type="radio" value="replace" />{{ single ? t('merge.outputReplaceOne') : t('merge.outputReplace') }}</label>
+          </fieldset>
+          <div v-if="merge.output === 'one'" class="field">
             <label for="tt-name">{{ t('merge.name') }}</label>
             <input id="tt-name" v-model="merge.name" class="input" autocomplete="off" spellcheck="false" />
           </div>
+          <p v-else class="hint-text">{{ t(merge.output === 'new' ? 'merge.eachHint' : 'merge.replaceHint', { suffix: t('merge.eachSuffix') }) }}</p>
           <label class="option-row"><input v-model="merge.dedupe" type="checkbox" />{{ t('merge.dedupe') }}</label>
+          <div v-if="merge.dedupe" class="tt-row" style="padding-left: 24px">
+            <label class="option-row"><input v-model="merge.byKey" type="checkbox" />{{ t('merge.byKey') }}</label>
+            <template v-if="merge.byKey">
+              <select v-model="merge.keySeparator" class="select" style="width: auto" :aria-label="t('textTools.separator')">
+                <option v-for="s in SEPARATORS" :key="s" :value="s">{{ separatorLabel(s) }}</option>
+              </select>
+              <input v-model="merge.keyFields" class="input tt-short" placeholder="1" :aria-label="t('merge.keyFields')" />
+              <span class="muted">{{ t('merge.keyFieldsUnit') }}</span>
+            </template>
+          </div>
+          <div v-if="merge.dedupe" class="tt-row" style="padding-left: 24px">
+            <label class="label" for="tt-keep">{{ t('merge.keep') }}</label>
+            <select id="tt-keep" v-model="merge.keep" class="select" style="width: auto">
+              <option value="first">{{ t('merge.keepFirst') }}</option>
+              <option value="last">{{ t('merge.keepLast') }}</option>
+            </select>
+          </div>
+          <span v-if="merge.dedupe && merge.byKey" class="hint-text">{{ t('merge.byKeyHint') }}</span>
           <label class="option-row"><input v-model="merge.ignoreCase" type="checkbox" />{{ t('merge.ignoreCase') }}</label>
           <label class="option-row"><input v-model="merge.trim" type="checkbox" />{{ t('merge.trim') }}</label>
           <label class="option-row"><input v-model="merge.dropEmpty" type="checkbox" />{{ t('merge.dropEmpty') }}</label>
-          <label v-if="!single && merge.sort === 'none'" class="option-row"><input v-model="merge.headers" type="checkbox" />{{ t('merge.headers') }}</label>
+          <label v-if="!single && merge.sort === 'none' && merge.output === 'one'" class="option-row"><input v-model="merge.headers" type="checkbox" />{{ t('merge.headers') }}</label>
 
           <details class="tt-more" :open="steps > 0">
             <summary>{{ t('textTools.more') }}<span v-if="steps" class="muted"> · {{ t('textTools.stepsOn', { n: steps }) }}</span></summary>
@@ -334,7 +369,7 @@ const title = computed(() => (single.value ? t('textTools.titleOne', { name: sin
               <p class="hint-text">{{ t('textTools.order') }}</p>
             </div>
           </details>
-          <p class="hint-text">{{ t('merge.hint') }}</p>
+          <p v-if="merge.output === 'one'" class="hint-text">{{ t('merge.hint') }}</p>
         </template>
 
         <template v-else-if="tool === 'split'">
@@ -424,6 +459,7 @@ const title = computed(() => (single.value ? t('textTools.titleOne', { name: sin
             <p v-if="statsResult.skipped_count" class="hint-text">{{ t('merge.skipped', { n: statsResult.skipped_count }) }}</p>
           </template>
         </template>
+        <p v-if="leftOut" class="hint-text">{{ t('textTools.leftOut', { n: formatCount(leftOut) }) }}</p>
         <div v-if="error" class="error-text" role="alert">{{ error }}</div>
       </form>
     </div>

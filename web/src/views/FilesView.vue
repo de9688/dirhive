@@ -65,6 +65,10 @@ const extracting = ref<Entry | null>(null)
 const extractPicked = ref<string[]>([])
 const cleaning = ref<Entry | null>(null)
 const merging = ref<Entry[] | null>(null)
+const mergingLeftOut = ref(0)
+const pickingByType = ref(false)
+const loadingAll = ref(false)
+const pickTypesInitial = localStorage.getItem('dirhive.pickTypes') ?? 'txt'
 const packing = ref<Entry[] | null>(null)
 const adding = ref<Entry[] | null>(null)
 const converting = ref<Entry | null>(null)
@@ -228,10 +232,33 @@ function toggleAll() {
   selected.value = allSelected.value ? new Set() : new Set(items.value.map((e) => e.path))
 }
 
+const MAX_SELECT = 100_000
+
+/** Load the rest of the folder (the list shows it page by page), then select what matches. */
+async function selectEverything(match: (e: Entry) => boolean = () => true) {
+  loadingAll.value = true
+  try {
+    const gen = generation
+    while (cursor.value && items.value.length < MAX_SELECT && gen === generation) await load(true)
+    if (gen !== generation) return
+    selected.value = new Set(items.value.filter(match).map((e) => e.path))
+    if (!selected.value.size) notify(t('files.noneMatch'), 'info')
+  } finally {
+    loadingAll.value = false
+  }
+}
+
+async function selectByType(value: string) {
+  const exts = value.split(/[\s,;]+/).map((x) => x.trim().replace(/^\*?\./, '').toLowerCase()).filter(Boolean)
+  if (!exts.length) throw new Error(t('files.giveExtension'))
+  localStorage.setItem('dirhive.pickTypes', exts.join(' '))
+  await selectEverything((e) => e.kind === 'file' && exts.some((x) => e.name.toLowerCase().endsWith(`.${x}`)))
+}
+
 function onKey(event: KeyboardEvent) {
   const target = event.target as HTMLElement
   // Typing in a text field is not a command; a ticked checkbox keeps focus, and that is fine.
-  if (dialog.value || editing.value || previewing.value !== null || archiveOpen.value || extracting.value || cleaning.value || merging.value || packing.value || adding.value || converting.value || archiveRemove.value || archiveRename.value || target.closest('input:not([type=checkbox]), textarea, select, [contenteditable]')) return
+  if (dialog.value || editing.value || previewing.value !== null || archiveOpen.value || extracting.value || cleaning.value || merging.value || packing.value || adding.value || converting.value || pickingByType.value || archiveRemove.value || archiveRename.value || target.closest('input:not([type=checkbox]), textarea, select, [contenteditable]')) return
   if (event.key === 'Escape') selected.value = new Set()
   else if ((event.key === 'Delete' || event.key === 'Backspace') && selected.value.size && canWrite.value) dialog.value = 'trash'
   else if (event.key === 'F2' && single.value && canWrite.value) openRename()
@@ -368,7 +395,7 @@ function transferLabel(job: Job): string {
   if (job.kind === 'archive_create') return `${t('pack.running')} ${String(job.params.name ?? '')} · ${amount}`
   if (job.kind === 'archive_edit') return `${t('archiveEdit.running')} ${name}`
   if (job.kind === 'archive_convert') return `${t('convert.running')} ${name}`
-  if (job.kind === 'text_merge') return `${t('merge.running')} ${String(job.params.name ?? '')} · ${amount}`
+  if (job.kind === 'text_merge') return `${t('merge.running')} ${job.params.each ? t('merge.runningEach') : String(job.params.name ?? '')} · ${amount}`
   if (job.kind === 'text_compare') return `${t('compare.running')} ${String(job.params.name ?? '')} · ${amount}`
   if (job.kind === 'text_split') return `${t('split.running')} ${name} · ${amount}`
   return `${t(job.params.op === 'move' ? 'files.moving' : 'files.copying')} · ${amount}`
@@ -448,9 +475,9 @@ async function startClean(entry: Entry, options: CleanOptions) {
   notify(t('clean.started'), 'info')
 }
 
-/** Text files and folders can be merged; anything else in the selection rules it out. */
-const mergeable = computed(() => selectedEntries.value.length > 0
-  && selectedEntries.value.every((e) => e.kind === 'dir' || (e.kind === 'file' && e.preview === 'text')))
+/** Text files and folders go to the text tools; other chosen files are left out (and said so). */
+const textChoice = computed(() => selectedEntries.value.filter((e) => e.kind === 'dir' || (e.kind === 'file' && e.preview === 'text')))
+const mergeable = computed(() => textChoice.value.length > 0)
 
 async function startEdit(entry: Entry, body: Record<string, unknown>) {
   const job = await api.post<Job>(`/locations/${locationId.value}/archive/edit`, { path: entry.path, ...body })
@@ -667,6 +694,9 @@ function goUp() {
       <router-link class="btn icon-btn" :title="t('nav.space')" :to="{ name: 'space', params: { id: locationId, path: segments } }">
         <Icon name="pie" :size="17" />
       </router-link>
+      <button class="btn icon-btn" :title="t('files.selectByType')" :aria-label="t('files.selectByType')" :disabled="!items.length" @click="pickingByType = true">
+        <Icon name="check" :size="17" />
+      </button>
       <button v-if="canRefresh" class="btn icon-btn" :title="t('files.refresh')" :disabled="!!job" @click="refreshFolder">
         <Icon name="refresh" :size="17" />
       </button>
@@ -728,13 +758,14 @@ function goUp() {
     <div v-if="selected.size" class="selection-bar">
       <strong>{{ t('files.selected', { n: selected.size }) }}</strong>
       <button class="btn btn-sm btn-ghost" @click="selected = new Set()">{{ t('files.clearSelection') }}</button>
+      <button v-if="allSelected && cursor" class="btn btn-sm btn-ghost" :disabled="loadingAll" @click="selectEverything()">{{ loadingAll ? t('common.loading') : t('files.selectWholeFolder') }}</button>
       <span class="grow" />
       <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="extractPicked = []; extracting = single"><Icon name="archive" :size="15" />{{ t('archive.extract') }}</button>
       <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="cleaning = single"><Icon name="trash" :size="15" />{{ t('clean.button') }}</button>
       <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="converting = single"><Icon name="archive" :size="15" />{{ t('convert.button') }}</button>
       <button v-if="canWrite && selectedEntries.every((e) => e.kind === 'file' || e.kind === 'dir')" class="btn btn-sm" @click="packing = selectedEntries"><Icon name="archive" :size="15" />{{ t('pack.button') }}</button>
       <button v-if="canWrite && archivesHere.some((a) => !selected.has(a.path)) && selectedEntries.every((e) => e.kind === 'file' || e.kind === 'dir')" class="btn btn-sm" @click="adding = selectedEntries"><Icon name="plus" :size="15" />{{ t('addArchive.button') }}</button>
-      <button v-if="mergeable && canWrite" class="btn btn-sm" @click="merging = selectedEntries"><Icon name="file" :size="15" />{{ t('textTools.button') }}</button>
+      <button v-if="mergeable && canWrite" class="btn btn-sm" @click="mergingLeftOut = selectedEntries.length - textChoice.length; merging = textChoice"><Icon name="file" :size="15" />{{ t('textTools.button') }}</button>
       <button v-if="single && single.preview === 'text' && canWrite" class="btn btn-sm" @click="edit(single)"><Icon name="edit" :size="15" />{{ t('editor.edit') }}</button>
       <button v-if="single && single.kind === 'file'" class="btn btn-sm" @click="download(single)"><Icon name="download" :size="15" />{{ t('files.download') }}</button>
       <button v-else class="btn btn-sm" @click="downloadZip"><Icon name="download" :size="15" />{{ t('files.downloadZip') }}</button>
@@ -897,6 +928,15 @@ function goUp() {
     :action="(name: string) => renameInside(archiveRename!, name)"
     @close="archiveRename = null"
   />
+  <PromptDialog
+    v-if="pickingByType"
+    :title="t('files.selectByType')"
+    :label="t('files.selectByTypeLabel')"
+    :initial="pickTypesInitial"
+    :submit-text="t('files.selectByTypeStart')"
+    :action="selectByType"
+    @close="pickingByType = false"
+  />
   <ConvertArchiveDialog
     v-if="converting"
     :location-id="locationId"
@@ -938,6 +978,7 @@ function goUp() {
     :location-id="locationId"
     :entries="merging"
     :folder="path"
+    :left-out="mergingLeftOut"
     :action="startText"
     @close="merging = null"
   />
