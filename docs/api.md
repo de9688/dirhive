@@ -216,6 +216,74 @@ A webhook gets a `POST` with this JSON (with `"format": "slack"`, only `{"text":
 success; `408`, `425`, `429` and `5xx` are tried again (after `Retry-After`, if given);
 anything else, redirects included, gives up.
 
+## Renaming many items
+
+`POST /api/locations/{id}/rename-batch` gives several items of one folder new names in one
+request. The names are worked out by the caller; DirHive checks them and does the work:
+
+```bash
+curl -H "$H" -H "Content-Type: application/json" -d '{"items": [
+  {"path": "Photos/IMG_001.jpg", "name": "Kyoto 01.jpg"},
+  {"path": "Photos/IMG_002.jpg", "name": "Kyoto 02.jpg"}]}' $DIRHIVE/api/locations/1/rename-batch
+# -> {"results": [{"path": "Photos/IMG_001.jpg", "ok": true, "to": "Photos/Kyoto 01.jpg"}, ...]}
+```
+
+Up to 1,000 items, all in the same folder (else `400 mixed_folders`). Names may be swapped
+or passed along (`a` to `b` while `b` becomes `c`): items whose name another item wants
+step aside under a hidden name (`.dirhive-renaming-…`) first. Each item gets its own
+result; an item fails, and keeps its name, when its new name is not allowed
+(`invalid_name`), is wanted by another item too (`duplicate_name`), or belongs to
+something that is staying (`already_exists`). Share links, favourites and recent files
+follow, as with any rename.
+
+## Editing text files
+
+```bash
+# Open: the whole file, decoded, and what is needed to save it back
+curl -H "$H" "$DIRHIVE/api/locations/1/edit?path=Docs/notes.txt"
+# -> {"text": "...", "encoding": "gb18030", "bom": false, "newline": "crlf",
+#     "mixed_newlines": false, "version": "a3f2-1c-18b7...", "writable": true, ...}
+
+# Save: send back the version it was opened at
+curl -H "$H" -X PUT -H "Content-Type: application/json" -d '{"path": "Docs/notes.txt",
+  "text": "...", "version": "a3f2-1c-18b7...", "encoding": "gb18030", "newline": "crlf",
+  "keep_previous": true}' $DIRHIVE/api/locations/1/edit
+# -> {"entry": {...}, "version": "<the new version>", "trash_id": 12}
+
+# A new file: no version (fails with already_exists if the name is taken)
+curl -H "$H" -X PUT -H "Content-Type: application/json" -d '{"path": "Docs/todo.md",
+  "text": "# To do\n", "version": null}' $DIRHIVE/api/locations/1/edit
+```
+
+Files up to 2 MB that decode cleanly as UTF-8, GB18030 or UTF-16 (with a byte order mark)
+and encode back to exactly the same bytes can be edited; others answer `413 too_large`,
+`415 binary_file` or `415 unknown_encoding`. The text comes with `\n` line endings;
+`newline` (`lf`, `crlf`, `cr`) and `bom` put the file's own back. If the file changed
+after it was opened, saving answers `409 changed` with the file's current version in
+`error.details.version` (`null` if it is gone); save again with that version to replace
+it. `keep_previous` moves the version being replaced to the trash (the web interface
+asks for it on the first save of each editing session). Opening needs read access,
+saving write access. A replaced file keeps its permissions.
+
+## Favourites and recent files
+
+Each user's own; only items in locations they can still open are listed, with `exists`
+checked on the disk and their paths following renames and moves.
+
+```bash
+curl -H "$H" $DIRHIVE/api/favorites
+curl -H "$H" -H "Content-Type: application/json" -d '{"location_id": 1, "path": "Photos/2026"}' $DIRHIVE/api/favorites
+curl -H "$H" -X DELETE $DIRHIVE/api/favorites/7
+
+curl -H "$H" "$DIRHIVE/api/recent?limit=20"     # newest first; files that are gone are left out
+curl -H "$H" -H "Content-Type: application/json" -d '{"location_id": 1, "path": "Docs/notes.txt"}' $DIRHIVE/api/recent
+curl -H "$H" -X DELETE $DIRHIVE/api/recent/31   # one; DELETE /api/recent clears the list
+```
+
+A user can have 500 favourites (`409 too_many`); the newest 100 recent files are kept.
+The web interface adds a file to the recent list when it is shown for a moment, edited or
+downloaded.
+
 ## Jobs
 
 Long work (indexing, copies and moves between disks or locations, extraction, duplicate

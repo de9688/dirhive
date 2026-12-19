@@ -2,6 +2,7 @@
 // Who is signed in, and the locations they can see.
 import { reactive } from 'vue'
 import { ApiError, api, setCsrf } from './api'
+import { clearFavorites, loadFavorites } from './bookmarks'
 import { loadPlugins, plugins } from './plugins'
 import type { Access, Location, TwoFactorStatus, User } from './types'
 
@@ -27,7 +28,7 @@ async function loadRest(): Promise<void> {
     await loadFeatures()
     return
   }
-  await Promise.all([refreshLocations(), loadPlugins(), loadFeatures()])
+  await Promise.all([refreshLocations(), loadPlugins(), loadFeatures(), loadFavorites()])
 }
 
 async function loadFeatures(): Promise<void> {
@@ -93,6 +94,7 @@ export function forget(): void {
   session.twoFactor = null
   session.locations = []
   plugins.items = []
+  clearFavorites()
   setCsrf(null)
 }
 

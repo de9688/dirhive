@@ -462,3 +462,43 @@ class DavLock(Base):
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
 
     __table_args__ = (Index("ix_dav_locks_location_path", "location_id", "path"),)
+
+
+class Favorite(Base):
+    """A file or folder a user starred, to find it again from the sidebar. The path follows
+    renames and moves made through DirHive; if the item goes away, the star stays (shown as
+    missing) until the user removes it, so that restoring it from the trash brings it back."""
+
+    __tablename__ = "favorites"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    location_id: Mapped[int] = mapped_column(ForeignKey("locations.id", ondelete="CASCADE"))
+    path: Mapped[str] = mapped_column(PathText)
+    kind: Mapped[str] = mapped_column(String(8))  # file | dir
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "location_id", "path"),
+        Index("ix_favorites_location_path", "location_id", "path"),
+    )
+
+
+class RecentItem(Base):
+    """A file a user opened in the web interface (shown, edited or downloaded). Only the
+    newest ones are kept; nobody else sees them. The path follows renames and moves."""
+
+    __tablename__ = "recent_items"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    location_id: Mapped[int] = mapped_column(ForeignKey("locations.id", ondelete="CASCADE"))
+    path: Mapped[str] = mapped_column(PathText)
+    kind: Mapped[str] = mapped_column(String(8))  # file | dir
+    opened_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "location_id", "path"),
+        Index("ix_recent_items_user_opened", "user_id", "opened_at"),
+        Index("ix_recent_items_location_path", "location_id", "path"),
+    )

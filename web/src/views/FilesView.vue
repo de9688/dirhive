@@ -3,6 +3,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, ApiError, downloadUrl, zipUrl } from '../api'
+import { favoriteOf, loadFavorites, recordOpened, toggleFavorite } from '../bookmarks'
+import BatchRenameDialog from '../components/BatchRenameDialog.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import FolderPicker, { type Conflict } from '../components/FolderPicker.vue'
 import ArchiveModal from '../components/ArchiveModal.vue'
@@ -12,6 +14,7 @@ import Icon from '../components/Icon.vue'
 import PreviewModal from '../components/PreviewModal.vue'
 import PromptDialog from '../components/PromptDialog.vue'
 import ShareDialog from '../components/ShareDialog.vue'
+import TextEditor from '../components/TextEditor.vue'
 import { formatCount, formatDate, formatSize, joinPath } from '../format'
 import { errorText, hasKey, t } from '../i18n'
 import { cancelJob, FINISHED, followJob, jobProgress, onTransferEnd, trackTransfer, transfers } from '../jobs'
@@ -55,13 +58,14 @@ const previewing = ref<number | null>(null)
 const archiveOpen = ref<Entry | null>(null)
 const extracting = ref<Entry | null>(null)
 const sharing = ref<Entry | null>(null)
+const editing = ref<string | null>(null) // the path of the file open in the editor
 let lastClicked = -1
 let generation = 0
 
 const job = ref<Job | null>(null)
 let stopFollowing: (() => void) | null = null
 
-type Dialog = 'newFolder' | 'rename' | 'move' | 'copy' | 'trash' | null
+type Dialog = 'newFolder' | 'newFile' | 'rename' | 'batchRename' | 'move' | 'copy' | 'trash' | null
 const dialog = ref<Dialog>(null)
 // The entry being renamed is fixed when the dialog opens: the selection changes under it.
 const renaming = ref<Entry | null>(null)
@@ -115,6 +119,11 @@ async function reveal(gen: number) {
       selected.value = new Set([found.path])
       await nextTick()
       scroller.value?.querySelector(`[data-name="${CSS.escape(name)}"]`)?.scrollIntoView({ block: 'center' })
+      if (route.query.open === '1') {
+        // From the favourites or recent files: show the file, once.
+        router.replace({ query: { ...route.query, open: undefined } })
+        if (found.kind === 'file') show(found)
+      }
       return
     }
     if (!cursor.value) return
@@ -131,6 +140,10 @@ function reset() {
 }
 
 watch([locationId, path], reset)
+// Already in the folder, and asked to show something in it (from favourites or recent files).
+watch(() => route.query.select, (name) => {
+  if (name && !loading.value) void reveal(generation)
+})
 watch([sort, order], () => {
   localStorage.setItem('dirhive.sort', JSON.stringify({ sort: sort.value, order: order.value }))
   reset()
@@ -204,10 +217,11 @@ function toggleAll() {
 function onKey(event: KeyboardEvent) {
   const target = event.target as HTMLElement
   // Typing in a text field is not a command; a ticked checkbox keeps focus, and that is fine.
-  if (dialog.value || previewing.value !== null || archiveOpen.value || extracting.value || target.closest('input:not([type=checkbox]), textarea, select, [contenteditable]')) return
+  if (dialog.value || editing.value || previewing.value !== null || archiveOpen.value || extracting.value || target.closest('input:not([type=checkbox]), textarea, select, [contenteditable]')) return
   if (event.key === 'Escape') selected.value = new Set()
   else if ((event.key === 'Delete' || event.key === 'Backspace') && selected.value.size && canWrite.value) dialog.value = 'trash'
   else if (event.key === 'F2' && single.value && canWrite.value) openRename()
+  else if (event.key === 'F2' && selected.value.size > 1 && canWrite.value) dialog.value = 'batchRename'
   else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a' && items.value.length) {
     event.preventDefault()
     selected.value = new Set(items.value.map((e) => e.path))
@@ -231,6 +245,7 @@ function report(results: OpResult[], doneKey: 'files.moved' | 'files.trashed') {
 async function afterChange() {
   await load()
   void refreshLocations()
+  void loadFavorites() // their paths follow renames and moves
 }
 
 async function createFolder(name: string) {
@@ -250,6 +265,53 @@ async function rename(name: string) {
   notify(t('files.renamed'), 'success')
   selected.value = new Set([joinPath(path.value, name)])
   await afterChange()
+}
+
+function renamedMany(results: OpResult[]) {
+  const failed = results.filter((r) => !r.ok)
+  const done = results.filter((r) => r.ok && !r.unchanged).length
+  if (done) notify(t('files.renamedMany', { n: done }), 'success')
+  if (failed.length) {
+    const first = failed[0]
+    const why = errorText(new ApiError(0, first.error?.code ?? 'error', first.error?.message ?? ''))
+    notify(t('files.someFailed', { n: failed.length, first: `${first.path.split('/').pop()}: ${why}` }), 'error', 9000)
+  }
+  selected.value = new Set(results.map((r) => (r.ok && r.to ? r.to : r.path)))
+  void afterChange()
+}
+
+async function createFile(name: string) {
+  const filePath = joinPath(path.value, name)
+  await api.put(`/locations/${locationId.value}/edit`, { path: filePath, text: '', version: null })
+  await afterChange()
+  selected.value = new Set([filePath])
+  editing.value = filePath
+}
+
+function edit(entry: Entry) {
+  previewing.value = null
+  editing.value = entry.path
+}
+
+function closeEditor(saved: Entry | null) {
+  editing.value = null
+  if (saved) void afterChange()
+}
+
+const folderStarred = computed(() => !!path.value && !!favoriteOf(locationId.value, path.value))
+const starredHere = computed(() => {
+  const set = new Set<string>()
+  for (const e of items.value) if (favoriteOf(locationId.value, e.path)) set.add(e.path)
+  return set
+})
+
+async function star(itemPath: string) {
+  try {
+    const now = await toggleFavorite(locationId.value, itemPath)
+    notify(t(now ? 'favorites.added' : 'favorites.removed'), 'success', 2000)
+  } catch (e) {
+    notifyError(e)
+  }
 }
 
 async function move(target: string, targetLocationId: number) {
@@ -321,6 +383,7 @@ async function trash() {
 }
 
 function download(entry: Entry) {
+  recordOpened(locationId.value, entry.path)
   window.location.assign(downloadUrl(locationId.value, entry.path))
 }
 
@@ -523,8 +586,16 @@ function goUp() {
       <button v-if="canRefresh" class="btn icon-btn" :title="t('files.refresh')" :disabled="!!job" @click="refreshFolder">
         <Icon name="refresh" :size="17" />
       </button>
+      <button
+        v-if="path"
+        class="btn icon-btn"
+        :title="t(folderStarred ? 'favorites.unstarFolder' : 'favorites.starFolder')"
+        :aria-pressed="folderStarred"
+        @click="star(path)"
+      ><Icon name="star" :size="17" :class="{ starred: folderStarred }" /></button>
       <template v-if="canWrite">
         <button class="btn" :disabled="!parent" :title="t('files.newFolder')" @click="dialog = 'newFolder'"><Icon name="plus" :size="17" /><span class="hide-narrow">{{ t('files.newFolder') }}</span></button>
+        <button class="btn icon-btn" :disabled="!parent" :title="t('files.newFile')" @click="dialog = 'newFile'"><Icon name="file-plus" :size="17" /></button>
         <button class="btn" :disabled="!parent" :title="t('files.uploadFolder')" @click="pickFolder"><Icon name="folder" :size="17" /><span class="hide-narrow">{{ t('files.uploadFolder') }}</span></button>
         <button class="btn btn-primary" :disabled="!parent" @click="pickFiles"><Icon name="upload" :size="17" />{{ t('files.upload') }}</button>
         <input ref="fileInput" type="file" multiple hidden @change="onPicked" />
@@ -575,14 +646,19 @@ function goUp() {
       <button class="btn btn-sm btn-ghost" @click="selected = new Set()">{{ t('files.clearSelection') }}</button>
       <span class="grow" />
       <button v-if="single && single.archive && canWrite" class="btn btn-sm" @click="extracting = single"><Icon name="archive" :size="15" />{{ t('archive.extract') }}</button>
+      <button v-if="single && single.preview === 'text' && canWrite" class="btn btn-sm" @click="edit(single)"><Icon name="edit" :size="15" />{{ t('editor.edit') }}</button>
       <button v-if="single && single.kind === 'file'" class="btn btn-sm" @click="download(single)"><Icon name="download" :size="15" />{{ t('files.download') }}</button>
       <button v-else class="btn btn-sm" @click="downloadZip"><Icon name="download" :size="15" />{{ t('files.downloadZip') }}</button>
       <button v-if="single && location?.sharing && (single.kind === 'file' || single.kind === 'dir')" class="btn btn-sm" @click="sharing = single">
         <Icon name="share" :size="15" />{{ t('share.button') }}
       </button>
+      <button v-if="single && (single.kind === 'file' || single.kind === 'dir')" class="btn btn-sm" @click="star(single.path)">
+        <Icon name="star" :size="15" :class="{ starred: starredHere.has(single.path) }" />{{ t(starredHere.has(single.path) ? 'favorites.unstar' : 'favorites.star') }}
+      </button>
       <button v-if="canCopy" class="btn btn-sm" @click="dialog = 'copy'"><Icon name="copy" :size="15" />{{ t('files.copyTo') }}</button>
       <template v-if="canWrite">
-        <button v-if="single" class="btn btn-sm" @click="openRename"><Icon name="edit" :size="15" />{{ t('files.rename') }}</button>
+        <button v-if="single" class="btn btn-sm" @click="openRename"><Icon name="rename" :size="15" />{{ t('files.rename') }}</button>
+        <button v-else class="btn btn-sm" @click="dialog = 'batchRename'"><Icon name="rename" :size="15" />{{ t('files.batchRename') }}</button>
         <button class="btn btn-sm" @click="dialog = 'move'"><Icon name="move" :size="15" />{{ t('files.moveTo') }}</button>
         <button class="btn btn-sm btn-danger" @click="dialog = 'trash'"><Icon name="trash" :size="15" />{{ t('files.trash') }}</button>
       </template>
@@ -672,10 +748,12 @@ function goUp() {
                 <template v-if="entry.kind === 'dir'">
                   <Icon name="folder" class="icon-folder" />
                   <router-link class="name" :to="folderRoute(entry)">{{ entry.name }}</router-link>
+                  <Icon v-if="starredHere.has(entry.path)" name="star" :size="13" class="starred star-mark" :title="t('nav.favorites')" />
                 </template>
                 <template v-else-if="entry.kind === 'file'">
                   <FileIcon :entry="entry" :location-id="locationId" :size="entry.thumb ? 28 : 18" class="icon-file" />
                   <a class="name" :href="downloadUrl(locationId, entry.path)" @click="openFile($event, entry)">{{ entry.name }}</a>
+                  <Icon v-if="starredHere.has(entry.path)" name="star" :size="13" class="starred star-mark" :title="t('nav.favorites')" />
                 </template>
                 <template v-else>
                   <Icon name="link" class="icon-file" />
@@ -718,7 +796,28 @@ function goUp() {
     :location-id="locationId"
     :entries="files"
     :start="previewing"
+    :can-edit="canWrite"
     @close="previewing = null"
+    @edit="edit"
+  />
+  <TextEditor v-if="editing" :location-id="locationId" :path="editing" @close="closeEditor" />
+  <BatchRenameDialog
+    v-if="dialog === 'batchRename'"
+    :location-id="locationId"
+    :entries="selectedEntries"
+    :siblings="items.map((e) => e.name)"
+    @done="renamedMany"
+    @close="dialog = null"
+  />
+  <PromptDialog
+    v-if="dialog === 'newFile'"
+    :title="t('files.newFile')"
+    :label="t('files.fileName')"
+    initial="untitled.txt"
+    select-stem
+    :submit-text="t('common.create')"
+    :action="createFile"
+    @close="dialog = null"
   />
   <PromptDialog
     v-if="dialog === 'newFolder'"

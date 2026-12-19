@@ -54,6 +54,23 @@ upgrades the database).
   listed with theirs.
 - Database revision 0009: WebDAV locks, and the scope of API tokens (existing tokens get
   `api`).
+- Favourites: star files and folders to find them in the sidebar and on the new
+  "Favourites" page; they follow renames and moves and stay, marked missing, while the
+  item is in the trash. "Recent" lists the files you showed, edited or downloaded (the
+  newest 100; only you see them). API: `/api/favorites` and `/api/recent`.
+- Batch rename: select several items of a folder and rename them all, by find and replace
+  (plain text or a regular expression), adding text before or after the name, numbering
+  or letter case, with the new names shown first and conflicts marked. Swaps and chains
+  of names work. API: `POST /api/locations/{id}/rename-batch`.
+- Editing text files in the browser (up to 2 MB): from the preview or the selection bar,
+  and "New text file". The encoding (UTF-8, GB18030, UTF-16), byte order mark and line
+  endings are kept; files that would not come back byte for byte are not opened for
+  editing. A save made after someone else changed the file asks before replacing their
+  version, and the first save of each editing session puts the old version in the trash.
+  API: `GET`/`PUT /api/locations/{id}/edit`.
+- A new version of a file (an upload or WebDAV save that replaces it, or an edit) keeps
+  the permissions of the file it replaces.
+- Database revision 0010: the favorites and recent_items tables.
 - Storage: `set_mtime` in the adapter interface, and a full disk is reported as
   `507 no_space` instead of a general error.
 - New dependency: [segno](https://pypi.org/project/segno/) (BSD) draws the QR code for

@@ -124,6 +124,42 @@ export interface Entry {
   indexed_at: string
 }
 
+/** A starred file or folder, or a recently opened file (see bookmarks.ts). */
+export interface Bookmark {
+  id: number
+  location_id: number
+  location_name: string
+  path: string
+  name: string
+  kind: 'file' | 'dir'
+  exists: boolean
+  created_at?: string
+  opened_at?: string
+  size?: number
+  ext?: string
+  preview?: PreviewKind | null
+  thumb?: 'image' | 'video' | null
+  archive?: Entry['archive']
+  mtime?: string
+  mtime_ns?: number
+}
+
+/** A text file opened for editing. */
+export interface EditDoc {
+  path: string
+  name: string
+  text: string
+  encoding: 'utf-8' | 'gb18030' | 'utf-16-le' | 'utf-16-be'
+  bom: boolean
+  newline: 'lf' | 'crlf' | 'cr'
+  mixed_newlines: boolean
+  version: string
+  size: number
+  mtime: string
+  writable: boolean
+  max_bytes: number
+}
+
 export interface Listing {
   parent: Entry
   items: Entry[]
@@ -324,6 +360,7 @@ export interface OpResult {
   queued?: boolean
   to?: string
   trash_id?: number
+  unchanged?: boolean
   error?: { code: string; message: string }
 }
 

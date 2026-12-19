@@ -4,6 +4,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Icon from './components/Icon.vue'
 import UploadPanel from './components/UploadPanel.vue'
+import { bookmarkRoute, favorites } from './bookmarks'
 import { formatSize } from './format'
 import { locale, setLocale, t } from './i18n'
 import { localText, plugins } from './plugins'
@@ -13,6 +14,7 @@ import { dismiss, toasts } from './toast'
 const route = useRoute()
 const router = useRouter()
 const navOpen = ref(false)
+const FAVORITES_SHOWN = 12
 const currentLocation = computed(() => (route.params.id ? Number(route.params.id) : session.locations[0]?.id))
 
 watch(() => route.fullPath, () => (navOpen.value = false))
@@ -48,6 +50,24 @@ function toggleLanguage() {
         </router-link>
         <div v-if="!session.locations.length" class="nav-item faint">{{ t('nav.noLocations') }}</div>
 
+        <template v-if="favorites.items.length">
+          <router-link :to="{ name: 'favorites' }" class="nav-title nav-title-link">{{ t('nav.favorites') }}</router-link>
+          <router-link
+            v-for="fav in favorites.items.slice(0, FAVORITES_SHOWN)"
+            :key="fav.id"
+            :to="bookmarkRoute(fav)"
+            class="nav-item"
+            :class="{ faint: !fav.exists }"
+            :title="`${fav.location_name} / ${fav.path}`"
+          >
+            <Icon :name="fav.kind === 'dir' ? 'folder' : 'file'" />
+            <span class="grow ellipsis">{{ fav.name }}</span>
+          </router-link>
+          <router-link v-if="favorites.items.length > FAVORITES_SHOWN" :to="{ name: 'favorites' }" class="nav-item faint">
+            {{ t('nav.moreFavorites', { n: favorites.items.length - FAVORITES_SHOWN }) }}
+          </router-link>
+        </template>
+
         <div class="nav-title">{{ t('nav.activity') }}</div>
         <router-link
           v-if="currentLocation"
@@ -64,6 +84,9 @@ function toggleLanguage() {
           :class="{ active: route.name === 'space' }"
         >
           <Icon name="pie" />{{ t('nav.space') }}
+        </router-link>
+        <router-link :to="{ name: 'recent' }" class="nav-item" :class="{ active: route.name === 'recent' || route.name === 'favorites' }">
+          <Icon name="clock" />{{ t('nav.recent') }}
         </router-link>
         <router-link :to="{ name: 'jobs' }" class="nav-item" active-class="active"><Icon name="activity" />{{ t('nav.jobs') }}</router-link>
         <router-link :to="{ name: 'shares' }" class="nav-item" active-class="active"><Icon name="share" />{{ t('nav.shares') }}</router-link>

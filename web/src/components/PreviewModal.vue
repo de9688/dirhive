@@ -3,15 +3,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { locationSource, type FileSource, type TextResult } from '../api'
+import { recordOpened } from '../bookmarks'
 import { formatDate, formatSize } from '../format'
 import { errorText, t } from '../i18n'
 import type { Entry } from '../types'
 import FileIcon from './FileIcon.vue'
 import Icon from './Icon.vue'
 
-const props = defineProps<{ locationId?: number; source?: FileSource; entries: Entry[]; start: number }>()
+const props = defineProps<{ locationId?: number; source?: FileSource; entries: Entry[]; start: number; canEdit?: boolean }>()
 const src = computed(() => props.source ?? locationSource(props.locationId ?? 0))
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; edit: [entry: Entry] }>()
 
 const index = ref(props.start)
 const entry = computed<Entry | undefined>(() => props.entries[index.value])
@@ -39,9 +40,17 @@ async function loadText(limit?: number) {
   }
 }
 
+// A file counts as opened (for "Recent") once it has been on screen for a moment, so that
+// paging through a folder with the arrow keys does not fill the list.
+let openedTimer = 0
 watch(
   entry,
   (current) => {
+    window.clearTimeout(openedTimer)
+    if (current && props.locationId && !props.source) {
+      const locationId = props.locationId
+      openedTimer = window.setTimeout(() => recordOpened(locationId, current.path), 1200)
+    }
     text.value = null
     textError.value = ''
     mediaError.value = false
@@ -73,7 +82,10 @@ onMounted(async () => {
   await nextTick()
   box.value?.focus()
 })
-onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onKey)
+  window.clearTimeout(openedTimer)
+})
 </script>
 
 <template>
@@ -91,6 +103,9 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
           rel="noopener"
           :title="t('preview.openNew')"
         ><Icon name="external" :size="16" /></a>
+        <button v-if="canEdit && entry.preview === 'text'" class="btn btn-ghost btn-sm" :title="t('editor.edit')" @click="emit('edit', entry)">
+          <Icon name="edit" :size="16" /><span class="hide-narrow">{{ t('editor.edit') }}</span>
+        </button>
         <a class="btn btn-ghost btn-sm icon-btn" :href="src.download(entry.path)" :title="t('files.download')"><Icon name="download" :size="16" /></a>
         <button class="btn btn-ghost btn-sm icon-btn" :title="t('common.close')" @click="emit('close')"><Icon name="x" :size="16" /></button>
       </header>

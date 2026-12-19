@@ -142,3 +142,29 @@ def test_set_mtime(tmp_path):
     with pytest.raises(StorageError):
         storage.set_mtime("link", 1)  # links are not followed, and keep their time
     assert os.stat(tmp_path / "f.txt").st_mtime_ns == before
+
+
+def test_a_replaced_file_keeps_its_permissions(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    storage = LocalStorage(str(root))
+    for name in ("script.sh", "big.bin"):
+        (root / name).write_bytes(b"old")
+        os.chmod(root / name, 0o4750)  # set-user-ID is not carried over
+    storage.write("script.sh", [b"new"], overwrite=True)
+    temp = storage.create_temp("big.bin", overwrite=True)
+    handle = storage.open_temp("big.bin", temp, 0)
+    handle.write(b"new")
+    handle.close()
+    storage.commit_temp("big.bin", temp, overwrite=True)
+    for name in ("script.sh", "big.bin"):
+        assert (root / name).read_bytes() == b"new"
+        assert os.stat(root / name).st_mode & 0o7777 == 0o750
+    storage.write("fresh.txt", [b"x"])
+    assert os.stat(root / "fresh.txt").st_mode & 0o777 == 0o644 & ~_umask()
+
+
+def _umask() -> int:
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask

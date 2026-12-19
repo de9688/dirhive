@@ -15,6 +15,7 @@ import os
 from sqlalchemy import Text, and_, delete, func, literal, or_, select, update
 from sqlalchemy.orm import Session
 
+from . import bookmarks
 from .indexer import _i64
 from .models import Entry
 from .shares import follow_move
@@ -123,6 +124,7 @@ def record_moved(s: Session, location_id: int, src: str, info: EntryInfo) -> Ent
     """``src`` was renamed or moved to ``info.path``; its subtree keeps its rows and ids."""
     dst = info.path
     follow_move(s, location_id, src, dst)  # it moved on disk, whatever the index knew
+    bookmarks.follow_move(s, location_id, src, dst)
     entry = get_entry(s, location_id, src)
     new_parent = get_entry(s, location_id, parent_of(dst))
     if entry is None or new_parent is None or new_parent.kind != "dir":

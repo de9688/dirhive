@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 DirHive contributors
-"""File operations: upload (whole or resumable), new folder, rename, move, copy, trash,
-restore, empty trash.
+"""File operations: upload (whole or resumable), new folder, rename (one or many), move,
+copy, trash, restore, empty trash.
 
 Every operation goes through the storage adapter (no links followed, nothing replaced
 unless asked), needs write access (emptying the trash needs manage), updates the index
@@ -50,6 +50,15 @@ class FolderIn(BaseModel):
 class RenameIn(BaseModel):
     path: str = Field(min_length=1, max_length=4096)
     name: str = Field(min_length=1, max_length=255)
+
+
+class RenameItem(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    name: str = Field(min_length=1, max_length=255)
+
+
+class RenameBatchIn(BaseModel):
+    items: list[RenameItem] = Field(min_length=1, max_length=1000)
 
 
 class PathsIn(BaseModel):
@@ -149,6 +158,125 @@ def rename(location_id: int, body: RenameIn, request: Request,
     events.emit("file.moved", location_id=location.id, path=src, to=info.path, to_location_id=location.id,
                 user_id=p.user.id)
     return entry_out(entry) if entry is not None else _info_out(info)
+
+
+class _Fail(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@router.post("/{location_id}/rename-batch")
+def rename_batch(location_id: int, body: RenameBatchIn, request: Request,
+                 p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """Give several items of one folder new names at once (the client works the names out).
+
+    Names may be swapped or passed along (a -> b while b -> c): items whose name another
+    item wants first step aside to a hidden name (an ordinary one, not the reserved names
+    of files being written, so that if the server stopped right then the item would still
+    be listed and could be renamed by hand). Each item gets a result; one that cannot be
+    renamed (its new name is taken or not allowed) keeps its name.
+    """
+    location, _ = load_location(s, p, location_id, "write")
+    adapter = adapter_for(location)
+    sources = [normalize(item.path) for item in body.items]
+    if "" in sources:
+        raise ApiError(400, "invalid_path", "the location root cannot be renamed")
+    if len(set(sources)) != len(sources):
+        raise ApiError(400, "invalid_request", "an item is listed twice")
+    folder = index_ops.parent_of(sources[0])
+    if any(index_ops.parent_of(src) != folder for src in sources):
+        raise ApiError(400, "mixed_folders", "everything renamed at once must be in the same folder")
+
+    results: dict[str, dict] = {}
+    plan: dict[str, str] = {}  # source -> new path, for the items whose name changes
+    for src, item in zip(sources, body.items, strict=True):
+        try:
+            dst = join(folder, _name(item.name))
+            normalize(dst)  # the rules of any path: no reserved or temporary names
+        except (ApiError, PathError) as exc:
+            results[src] = _result(src, _Fail(getattr(exc, "code", "invalid_name"), getattr(exc, "message", str(exc))))
+            continue
+        if dst == src:
+            results[src] = _result(src, to=src, unchanged=True)
+        else:
+            plan[src] = dst
+    wanted: dict[str, list[str]] = {}
+    for src, dst in plan.items():
+        wanted.setdefault(dst, []).append(src)
+    for dst, srcs in wanted.items():
+        if len(srcs) > 1:
+            for src in srcs:
+                results[src] = _result(src, _Fail("duplicate_name", f"{len(srcs)} items would be called "
+                                                                    f"{dst.rsplit('/', 1)[-1]}"))
+                del plan[src]
+    # A new name must be free, or be the old name of an item that is itself being renamed.
+    # Dropping one item can make another fail in turn, so go round until nothing changes.
+    exists = {dst: _exists(adapter, dst) for dst in plan.values()}
+    changed = True
+    while changed:
+        changed = False
+        for src, dst in list(plan.items()):
+            if exists[dst] and dst not in plan:
+                results[src] = _result(src, _Fail("already_exists", f"{dst.rsplit('/', 1)[-1]} already exists"))
+                del plan[src]
+                changed = True
+
+    now = {src: src for src in plan}  # where each item is on disk at the moment
+    moves: list[tuple[str, object]] = []  # for the index, in order: (from, new entry info)
+    targets = set(plan.values())
+    for src in plan:
+        if src in targets:  # another item wants this name: step aside first
+            try:
+                info = adapter.rename(src, join(folder, f".dirhive-renaming-{secrets.token_hex(8)}"))
+                moves.append((src, info))
+                now[src] = info.path
+            except (PathError, StorageError) as exc:
+                results[src] = _result(src, exc)
+    for src, dst in plan.items():
+        if src in results:
+            continue
+        try:
+            info = adapter.rename(now[src], dst)
+            moves.append((now[src], info))
+            now[src] = dst
+            results[src] = _result(src, to=dst)
+        except (PathError, StorageError) as exc:
+            results[src] = _result(src, exc)
+    for src in plan:  # one that stepped aside and then failed goes back, if it can
+        if now[src] != src and not results[src]["ok"]:
+            try:
+                info = adapter.rename(now[src], src)
+                moves.append((now[src], info))
+                now[src] = src
+            except (PathError, StorageError):
+                results[src]["error"]["message"] += f"; it is now called {now[src].rsplit('/', 1)[-1]}"
+
+    for old, info in moves:
+        index_ops.record_moved(s, location.id, old, info)
+    out = [results[src] for src in sources]
+    renamed = [r for r in out if r["ok"] and not r.get("unchanged")]
+    failed = sum(not r["ok"] for r in out)
+    audit(request, s, "file.rename_batch", p.user, target_type="location", target_id=location.id,
+          outcome="success" if not failed else "partial",
+          details={"folder": folder, "renamed": len(renamed), "failed": failed,
+                   "names": [[r["path"].rsplit("/", 1)[-1], r["to"].rsplit("/", 1)[-1]] for r in renamed][:50]})
+    s.commit()
+    for r in renamed:
+        events.emit("file.moved", location_id=location.id, path=r["path"], to=r["to"], to_location_id=location.id,
+                    user_id=p.user.id)
+    return {"results": out}
+
+
+def _exists(adapter, path: str) -> bool:
+    try:
+        adapter.stat(path)
+    except StorageError as exc:
+        if exc.code == "not_found":
+            return False
+        raise
+    return True
 
 
 def _transfer_target(s: Session, p: Principal, location, body: MoveIn):

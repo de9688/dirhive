@@ -423,3 +423,27 @@ svg[class*='type-'] { color: var(--type); }
 .dav-help summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .dav-help .segmented { margin: 12px 0 10px; }
 .dav-help .steps code { word-break: break-all; }
+
+/* -- favourites, batch rename, text editor ------------------------------------- */
+.starred path { fill: var(--accent); stroke: var(--accent); }
+.star-mark { flex: none; }
+.nav-title-link { display: block; }
+.nav-title-link:hover { color: var(--muted); }
+.show-narrow { display: none; }
+@media (max-width: 860px) { .show-narrow { display: block; } }
+
+.rename-modes { flex-wrap: wrap; }
+.rename-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+@media (max-width: 640px) { .rename-pair { grid-template-columns: 1fr; } }
+.rename-preview { max-height: 280px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+.rename-preview .table td { padding: 5px 10px; font-size: 13px; }
+.rename-name { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.editor { position: fixed; inset: 0; z-index: 56; background: var(--surface); display: flex; flex-direction: column; }
+.editor-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); min-height: 52px; }
+.editor-title { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.editor-notice { margin: 8px 12px 0; }
+.editor-body { flex: 1; overflow: auto; padding: 16px; }
+.editor-area { flex: 1; min-height: 0; width: 100%; border: none; resize: none; outline: none; padding: 14px 18px; background: var(--bg); color: var(--text); font: 13.5px/1.55 var(--mono); tab-size: 4; white-space: pre; overflow: auto; }
+.editor-area.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+.editor-status { display: flex; gap: 14px; padding: 5px 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); white-space: nowrap; }

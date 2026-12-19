@@ -158,12 +158,12 @@ def _translate(exc: OSError, path: str) -> StorageError:
     return StorageError(path, exc.strerror or str(exc), code="io_error")
 
 
-def _check_target(pfd: int, name: str, rel: str, overwrite: bool) -> None:
-    """May a new file be written at ``name``?"""
+def _check_target(pfd: int, name: str, rel: str, overwrite: bool) -> os.stat_result | None:
+    """May a new file be written at ``name``? Returns what is there now, if anything."""
     try:
         st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
     except FileNotFoundError:
-        return
+        return None
     except OSError as exc:
         raise _translate(exc, rel) from exc
     if stat.S_ISDIR(st.st_mode):
@@ -172,6 +172,7 @@ def _check_target(pfd: int, name: str, rel: str, overwrite: bool) -> None:
         raise AlreadyExists(rel)
     if not stat.S_ISREG(st.st_mode):
         raise UnsafePath(rel, "only regular files can be replaced")
+    return st
 
 
 class LocalStorage(StorageAdapter):
@@ -325,12 +326,17 @@ class LocalStorage(StorageAdapter):
         rel = "/".join(parts)
         pfd = self._open_dir(parts[:-1])
         try:
-            _check_target(pfd, parts[-1], rel, overwrite)
+            old = _check_target(pfd, parts[-1], rel, overwrite)
             tmp = new_temp_name()
             try:
                 fd = os.open(tmp, _CREATE, 0o644, dir_fd=pfd)
             except OSError as exc:
                 raise _translate(exc, rel) from exc
+            if old is not None:
+                # A new version keeps the permissions of the file it replaces (a script stays
+                # executable), but never set-user-ID and the like.
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, stat.S_IMODE(old.st_mode) & 0o777)
         except BaseException:
             os.close(pfd)
             raise
@@ -600,10 +606,13 @@ class LocalStorage(StorageAdapter):
     def commit_temp(self, path: str, temp: str, *, overwrite: bool = False) -> EntryInfo:
         _check_temp(temp)
         with self._parent(path) as (pfd, name, rel):
-            _check_target(pfd, name, rel, overwrite)  # something may have appeared meanwhile
+            old = _check_target(pfd, name, rel, overwrite)  # something may have appeared meanwhile
             try:
                 fd = os.open(temp, _APPEND, dir_fd=pfd)
                 try:
+                    if old is not None:  # keep the permissions of the file being replaced
+                        with contextlib.suppress(OSError):
+                            os.fchmod(fd, stat.S_IMODE(old.st_mode) & 0o777)
                     os.fsync(fd)
                 finally:
                     os.close(fd)

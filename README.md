@@ -15,8 +15,10 @@ web interface and a REST API, for several users with access per folder.
   drop, with a choice when a name is taken), new folder, rename, move and copy (also to
   another location, with progress and cancel), move to trash, restore, empty the trash,
   download files or a zip of several, refresh one folder; a list or a thumbnail grid;
-  jobs; account and API tokens; administration of users, access, locations and the audit
-  log.
+  favourites in the sidebar and a list of recently opened files; rename many items at
+  once (find and replace, add text, numbering, letter case, with a preview); edit text
+  files in the browser, keeping their encoding and line endings; jobs; account and API
+  tokens; administration of users, access, locations and the audit log.
 - **Previews**: images, video and audio play in the browser, PDF files open in the
   browser's viewer, and text files are shown with their encoding detected (UTF-8, UTF-16,
   GB18030), with previous / next through the folder. Thumbnails of images (Pillow) and
@@ -171,7 +173,9 @@ DirHive 是一款自托管的文件管理和索引系统，面向本地盘很大
 
 功能：网页界面（中英文、深浅色、手机可用；浏览、文件夹大小、排序、上传文件和整个文件夹、新建、重命名、
 移动和复制（可跨存储位置，后台进行，可看进度、可取消）、回收站、下载和打包下载、刷新单个文件夹、任务、账号、
-用户和权限、存储位置、操作日志）；预览（图片、视频、音频、PDF、文本，自动识别编码）和缩略图（在受限的子进程里生成）；
+用户和权限、存储位置、操作日志）；收藏（侧栏里直接打开，重命名和移动后照常可用）和最近打开的文件；
+批量重命名（查找替换、加前后缀、编号、大小写，改之前先预览，互换名称也行）；在网页里编辑文本文件（2 MB 以内，
+保留原来的编码和换行符，别人改过会先提醒，第一次保存前的版本进回收站）；预览（图片、视频、音频、PDF、文本，自动识别编码）和缩略图（在受限的子进程里生成）；
 压缩包（zip、tar 直接读，7z、RAR 和分卷需要 7-Zip；包内浏览、预览，后台解压，链接和不安全的文件名不会解压出来，
 不覆盖已有文件，加密的只提示、不打开）；重复文件（按内容查找，多余副本移到回收站或换成硬链接，动手前逐字节再比一次）；
 分享链接（文件或文件夹发给没有账号的人，可设有效期、密码、下载次数；也可以生成「收集文件」链接让别人上传到指定文件夹，
