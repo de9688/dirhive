@@ -1135,6 +1135,28 @@ const en = {
   'locations.name': 'Name',
   'locations.root': 'Folder on the server',
   'locations.rootHint': 'An absolute path, such as /srv/media. The DirHive server account must be able to read it.',
+  'locations.browse': 'Browse…',
+  'locations.rootChanged': 'Changing the folder rebuilds the index from scratch, and the location’s trash must be empty first. Favourites, recent items and share links keep their paths, so they now point into the new folder.',
+  'locations.reindexing': 'Rebuilding the index',
+  'locations.readOnly': 'Read only',
+  'locations.readOnlyHint': 'DirHive cannot change files in this folder',
+  'serverPicker.title': 'Choose a folder on the server',
+  'serverPicker.top': 'Server',
+  'serverPicker.choose': 'Choose this folder',
+  'serverPicker.allowed': 'Allowed folders: {roots}',
+  'serverPicker.truncated': 'Only the first 1000 folders are shown.',
+  'serverPicker.readOnly': 'Read only: DirHive cannot change files here',
+  'serverPicker.unreadable': 'cannot read',
+  'serverPicker.isLocation': 'Already a location',
+  'serverPicker.insideLocation': 'Inside an existing location',
+  'serverPicker.pickOne': 'Open a folder to choose it.',
+  'rootReason.not_absolute': 'Use an absolute path, such as /srv/media',
+  'rootReason.not_found': 'There is no such folder on the server',
+  'rootReason.not_allowed': 'This folder is outside the folders DirHive is allowed to use',
+  'rootReason.not_readable': 'The DirHive server account cannot read this folder',
+  'rootReason.data_dir': 'This folder holds DirHive’s own data',
+  'rootReason.overlap': 'This folder overlaps another location',
+  'error.trash_not_empty': 'Empty this location’s trash first',
   'locations.oneFilesystem': 'Stay on one filesystem (do not index other disks mounted inside)',
   'locations.enabled': 'Turned on',
   'locations.index': 'Index',
@@ -2422,6 +2444,28 @@ const zh: Record<Key, string> = {
   'locations.name': '名称',
   'locations.root': '服务器上的文件夹',
   'locations.rootHint': '绝对路径，例如 /srv/media。DirHive 运行账号要能读取它。',
+  'locations.browse': '浏览…',
+  'locations.rootChanged': '换文件夹会从头重新建立索引，而且要先清空这个存储位置的回收站。收藏、最近访问和分享链接保留原来的路径，换完后会指向新文件夹里的同名位置。',
+  'locations.reindexing': '正在重新建立索引',
+  'locations.readOnly': '只读',
+  'locations.readOnlyHint': 'DirHive 不能修改这个文件夹里的文件',
+  'serverPicker.title': '选择服务器上的文件夹',
+  'serverPicker.top': '服务器',
+  'serverPicker.choose': '选这个文件夹',
+  'serverPicker.allowed': '允许使用的文件夹：{roots}',
+  'serverPicker.truncated': '只显示前 1000 个文件夹。',
+  'serverPicker.readOnly': '只读：DirHive 不能在这里修改文件',
+  'serverPicker.unreadable': '无法读取',
+  'serverPicker.isLocation': '已是存储位置',
+  'serverPicker.insideLocation': '在已有存储位置里',
+  'serverPicker.pickOne': '打开一个文件夹后再选择。',
+  'rootReason.not_absolute': '请填绝对路径，例如 /srv/media',
+  'rootReason.not_found': '服务器上没有这个文件夹',
+  'rootReason.not_allowed': '这个文件夹不在 DirHive 允许使用的范围内',
+  'rootReason.not_readable': 'DirHive 运行账号读不了这个文件夹',
+  'rootReason.data_dir': '这个文件夹放着 DirHive 自己的数据',
+  'rootReason.overlap': '这个文件夹和另一个存储位置重叠',
+  'error.trash_not_empty': '请先清空这个存储位置的回收站',
   'locations.oneFilesystem': '只在同一个文件系统内（不索引挂载在里面的其他磁盘）',
   'locations.enabled': '开启',
   'locations.index': '建立索引',
@@ -2603,6 +2647,13 @@ export function t(key: Key, params: Record<string, string | number> = {}): strin
 /** Words for an error: our translation when the code is known, else the server's message. */
 export function errorText(error: unknown): string {
   if (error instanceof ApiError) {
+    // A folder that cannot be a location root: say why. The server's English text has the
+    // details (allowed folders, owner and mode), so other languages show it after ours.
+    const reason = (error.details as { reason?: unknown } | null)?.reason
+    if (error.code === 'invalid_root' && typeof reason === 'string' && hasKey(`rootReason.${reason}`)) {
+      if (locale.value === 'en') return error.message
+      return `${t(`rootReason.${reason}` as Key)}（${error.message}）`
+    }
     const key = `error.${error.code}` as Key
     return key in en ? t(key) : error.message
   }

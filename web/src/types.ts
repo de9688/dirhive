@@ -101,7 +101,30 @@ export interface Location {
   dirs: number | null
   index_job_id: number | null
   root?: string
+  root_writable?: boolean // admins only: DirHive can write in the root folder
   options?: { one_filesystem?: boolean; index_every_minutes?: number; sharing?: boolean }
+}
+
+/** Why a folder cannot be a location root (details.reason of invalid_root). */
+export type RootReason = 'not_absolute' | 'not_found' | 'not_allowed' | 'not_readable' | 'data_dir' | 'overlap'
+
+export interface ServerFolder {
+  name: string
+  path: string
+  readable: boolean
+  writable: boolean
+  location: { id: number; name: string } | null // a location whose root is exactly this folder
+  inside_location: boolean // inside or containing a location
+}
+
+/** GET /api/locations/server-folders */
+export interface ServerFolders {
+  path: string // "" at the top
+  parent: string | null
+  allowed_roots: string[] // [] when there is no limit
+  folders: ServerFolder[]
+  truncated: boolean
+  current: { readable: boolean; writable: boolean; usable: boolean; reason: RootReason | string | null }
 }
 
 export type PreviewKind = 'image' | 'video' | 'audio' | 'pdf' | 'text'

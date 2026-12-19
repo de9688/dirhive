@@ -18,7 +18,9 @@ git clone https://github.com/dirhive/dirhive.git && cd dirhive
 Edit `docker-compose.yml`:
 
 1. Under `volumes`, mount each folder DirHive should manage, at the same path inside the
-   container, for example `- /srv/files:/srv/files`.
+   container, for example `- /srv/files:/srv/files`. Mount them under `/srv`, `/mnt` or
+   `/media`: the image only lets locations be inside these (`DIRHIVE_ALLOWED_ROOTS`; set
+   it to `""` to allow any folder of the container).
 2. The containers run as uid and gid 1000. If the folders belong to someone else, set
    `DIRHIVE_UID` and `DIRHIVE_GID` (in the environment or a `.env` file next to the compose
    file) to their owner.
@@ -36,8 +38,8 @@ docker compose exec api dirhive create-admin --username admin
 ```
 
 Open http://127.0.0.1:8000, sign in, and add a location under **Administration →
-Locations** (for example `/srv/files`); its first index run starts by itself. Locations
-cannot be inside one another, or contain DirHive's data folder.
+Locations** (for example `/srv/files`, or pick it with **Browse…**); its first index run
+starts by itself. Locations cannot be inside one another, or contain DirHive's data folder.
 
 The `api` container brings the database up to date each time it starts (turn that off with
 `DIRHIVE_AUTO_MIGRATE=0`); the `worker` container waits for it.

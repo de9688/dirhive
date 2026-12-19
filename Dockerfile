@@ -30,7 +30,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_ROOT_USER_ACTION=ignore \
-    DIRHIVE_DATA_DIR=/data
+    DIRHIVE_DATA_DIR=/data \
+    DIRHIVE_ALLOWED_ROOTS=/srv:/mnt:/media
 RUN groupadd --system --gid 1000 dirhive \
  && useradd --system --uid 1000 --gid dirhive --home-dir /data --no-create-home --shell /usr/sbin/nologin dirhive \
  && mkdir -m 0700 /data && chown dirhive:dirhive /data
