@@ -44,12 +44,19 @@ def entry_out(entry: Entry) -> dict:
     }
 
 
+def _params(params: dict | None) -> dict | None:
+    """A job's parameters, without the name of the secret it was handed (see jobsecrets)."""
+    if not params or "secret" not in params:
+        return params
+    return {**{k: v for k, v in params.items() if k != "secret"}, "password": True}
+
+
 def job_out(job: Job) -> dict:
     return {
         "id": job.id,
         "kind": job.kind,
         "state": job.state,
-        "params": job.params,
+        "params": _params(job.params),
         "result": job.result,
         "error": job.error,
         "progress": {

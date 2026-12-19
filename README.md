@@ -30,8 +30,9 @@ web interface and a REST API, for several users with access per folder.
   it in the background into a new folder or the current one. Extraction runs in a limited
   child process into a hidden folder that is checked before it appears: links, special
   files and unsafe names are left out and nothing is replaced. Zip files with Chinese
-  names written by Windows tools are read correctly. Encrypted archives are shown as
-  encrypted and not opened.
+  names written by Windows tools are read correctly. Encrypted archives (zip, 7z, RAR)
+  open with their password, which is never stored; archives inside an archive can be
+  extracted too, up to three levels deep.
   Extract only some files, chosen by extension or by name and path patterns (with a
   preview of what will come out), keeping the archive's folders or putting everything side
   by side. Remove files from an archive the same way, for example ads, web links and
@@ -39,7 +40,9 @@ web interface and a REST API, for several users with access per folder.
   (RAR and split archives are packed again as 7z or zip). Tick files and folders in the
   archive browser to extract only those; choose whether taken names are numbered,
   skipped or replaced (into the trash); move the archive to the trash once it is
-  extracted. Pack files and folders into a new zip or 7z archive on the server.
+  extracted. Pack files and folders into a new zip or 7z archive on the server, with a
+  password if wanted. Rename files and folders inside an archive, remove the ticked ones,
+  and add files and folders to it.
 - **Text files**: merge files and folders of text files into one new UTF-8 file, removing
   repeated lines (also ignoring case), spaces at the ends of lines and empty lines; on
   the way, keep only some columns (`user:pass` → `user`), find and replace (also with

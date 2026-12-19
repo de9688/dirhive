@@ -12,7 +12,7 @@ import RulesInput from './RulesInput.vue'
 export type Conflict = 'rename' | 'skip' | 'replace'
 export interface ExtractOptions {
   intoFolder: boolean; flatten: boolean; skipJunk: boolean; rules: RuleSet | null
-  entries: string[]; onConflict: Conflict; trashSource: boolean
+  entries: string[]; onConflict: Conflict; trashSource: boolean; password: string; nested: number
 }
 
 const props = defineProps<{ locationId: number; entry: Entry; picked?: string[]; action: (options: ExtractOptions) => Promise<void> }>()
@@ -23,6 +23,9 @@ const flatten = ref(false)
 const skipJunk = ref(true)
 const onConflict = ref<Conflict>((localStorage.getItem('dirhive.extract.conflict') as Conflict | null) ?? 'rename')
 const trashSource = ref(false)
+const password = ref('')
+const nestedOn = ref(false)
+const nestedLevels = ref(1)
 const ticked = computed(() => props.picked ?? [])
 const extText = ref('')
 const patText = ref('')
@@ -64,7 +67,13 @@ const junkCount = computed(() => {
   return files.filter((e) => isMacJunk(e.path)).length
 })
 const chosenSize = computed(() => chosen.value.reduce((n, e) => n + e.size, 0))
-const canStart = computed(() => !busy.value && (!some.value || chosen.value.length > 0 || (!listing.value && !isEmpty(rules.value))))
+/** A password is asked for when the archive needs one that was not given in the browser. */
+const needsPassword = computed(() => !!listing.value && (listing.value.encrypted || listing.value.encrypted_entries > 0) && !listing.value.unlocked)
+const ARCHIVE = /\.(zip|7z|rar|tar|tgz|tbz2?|txz|tar\.(gz|bz2|xz))$/i
+/** Archives in the archive, which can be extracted too (shown when the listing is known). */
+const innerArchives = computed(() => listing.value ? listing.value.entries.filter((e) => e.kind === 'file' && ARCHIVE.test(e.path)).length : 0)
+const canStart = computed(() => !busy.value && (!needsPassword.value || !!password.value)
+  && (!some.value || chosen.value.length > 0 || (!listing.value && !isEmpty(rules.value))))
 
 onMounted(async () => {
   try {
@@ -82,6 +91,7 @@ async function submit() {
     await props.action({
       intoFolder: intoFolder.value, flatten: flatten.value, skipJunk: skipJunk.value, rules: some.value && !ticked.value.length ? rules.value : null,
       entries: ticked.value, onConflict: onConflict.value, trashSource: trashSource.value,
+      password: needsPassword.value ? password.value : '', nested: nestedOn.value ? nestedLevels.value : 0,
     })
     emit('close')
   } catch (e) {
@@ -95,6 +105,10 @@ async function submit() {
 <template>
   <Modal :title="t('archive.extractTitle', { name: entry.name })" :wide="some" @close="emit('close')">
     <form id="extract-form" class="stack" @submit.prevent="submit">
+      <div v-if="needsPassword" class="field">
+        <label for="extract-password">{{ t('archive.passwordNeeded') }}</label>
+        <input id="extract-password" v-model="password" class="input" type="password" autocomplete="off" />
+      </div>
       <div v-if="ticked.length" class="rule-summary">{{ t('archive.extractingTicked', { n: formatCount(ticked.length) }) }}</div>
       <fieldset v-else class="choice" style="margin-top: 0">
         <legend class="label">{{ t('archive.what') }}</legend>
@@ -128,6 +142,15 @@ async function submit() {
       <label class="option-row">
         <input v-model="skipJunk" type="checkbox" />{{ t('archive.skipJunk') }}
         <span v-if="junkCount" class="muted">{{ t('archive.junkFound', { n: formatCount(junkCount) }) }}</span>
+      </label>
+      <label v-if="innerArchives || !listing" class="option-row">
+        <input v-model="nestedOn" type="checkbox" />{{ t('archive.nested') }}
+        <select v-model.number="nestedLevels" class="select select-sm" style="width: auto" :disabled="!nestedOn" :aria-label="t('archive.nestedLevels')">
+          <option :value="1">{{ t('archive.levels', { n: 1 }) }}</option>
+          <option :value="2">{{ t('archive.levels', { n: 2 }) }}</option>
+          <option :value="3">{{ t('archive.levels', { n: 3 }) }}</option>
+        </select>
+        <span v-if="innerArchives" class="muted">{{ t('archive.innerFound', { n: formatCount(innerArchives) }) }}</span>
       </label>
       <label class="option-row"><input v-model="trashSource" type="checkbox" />{{ t('archive.trashSource') }}</label>
       <p class="hint-text">{{ t('archive.extractHint') }}</p>

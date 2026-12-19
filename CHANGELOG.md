@@ -36,6 +36,15 @@ upgrades the database).
 - Pack files and folders into a new zip or 7z archive on the server
   (`POST /api/locations/{id}/archive/create`), checked before it gets its name; links
   and special files are left out.
+- Encrypted archives: give the password in the archive browser to list (also 7z and RAR
+  archives with encrypted names) and preview them (`POST .../archive/unlock`), or with an
+  extraction. Passwords are handed to 7-Zip on its input and never stored: jobs get them
+  through a file in the data folder that is removed when the job ends. Packing can
+  encrypt (7z with names, zip with AES-256).
+- Extract the archives inside an archive too, up to three levels (`nested`).
+- Rename files and folders inside an archive and add files and folders to it
+  (`POST /api/locations/{id}/archive/edit`); remove the ticked entries of the archive
+  browser (`entries` for `archive/clean`). Encrypted archives cannot be changed.
 
 ## [0.1.0] - 2026-12-19
 

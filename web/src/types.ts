@@ -308,6 +308,7 @@ export interface ArchiveListing {
   files: number
   total_size: number
   encrypted_entries: number
+  unlocked?: boolean  // its password was given in this session
 }
 
 export interface ExtractResult {
@@ -328,6 +329,7 @@ export interface ExtractResult {
   replaced?: string[]
   replaced_count?: number
   trashed?: string[]
+  nested?: { extracted: number; archives: string[]; skipped: [string, string][]; skipped_count: number } | null
   error?: { code: string; message: string }
 }
 
@@ -363,7 +365,22 @@ export interface MergeResult {
   error?: { code: string; message: string }
 }
 
+export interface EditResult {
+  path?: string
+  format?: string
+  converted?: boolean
+  renamed?: number
+  added?: number
+  overwritten?: number
+  left_alone_count?: number
+  skipped_count?: number
+  old_size?: number
+  new_size?: number
+  error?: { code: string; message: string }
+}
+
 export interface PackResult {
+  encrypted?: boolean
   path?: string
   format?: 'zip' | '7z'
   files?: number

@@ -5,7 +5,7 @@ import { api, ApiError } from './api'
 import { formatCount, formatSize } from './format'
 import { errorText, t } from './i18n'
 import { notify } from './toast'
-import type { CleanResult, CompareResult, ExtractResult, Job, MergeResult, PackResult, SplitResult, TransferResult } from './types'
+import type { CleanResult, CompareResult, EditResult, ExtractResult, Job, MergeResult, PackResult, SplitResult, TransferResult } from './types'
 
 export const FINISHED = new Set(['succeeded', 'failed', 'cancelled'])
 
@@ -79,6 +79,18 @@ function announceExtract(job: Job): void {
   if (r?.kept_existing_count) notify(t('archive.keptExisting', { n: r.kept_existing_count }), 'info', 8000)
   if (r?.replaced_count) notify(t('archive.replacedToTrash', { n: r.replaced_count }), 'info', 8000)
   if (r?.trashed?.length) notify(t('archive.sourceTrashed', { n: r.trashed.length }), 'info', 8000)
+  if (r?.nested?.extracted) notify(t('archive.nestedDone', { n: r.nested.extracted }), 'info', 8000)
+  if (r?.nested?.skipped_count) notify(t('archive.nestedSkipped', { n: r.nested.skipped_count }), 'info', 8000)
+}
+
+function announceEdit(job: Job): void {
+  const r = job.result as EditResult | null
+  if (job.state === 'failed') {
+    notify(`${t('archiveEdit.failed')}: ${jobError(job)}`, 'error', 9000)
+    return
+  }
+  notify(t('archiveEdit.done', { path: r?.path ?? '', renamed: formatCount(r?.renamed ?? 0), added: formatCount(r?.added ?? 0) }), 'success', 8000)
+  if (r?.left_alone_count) notify(t('archive.keptExisting', { n: r.left_alone_count }), 'info', 8000)
 }
 
 function announceClean(job: Job): void {
@@ -156,6 +168,10 @@ function announce(job: Job): void {
   }
   if (job.kind === 'archive_create') {
     announcePack(job)
+    return
+  }
+  if (job.kind === 'archive_edit') {
+    announceEdit(job)
     return
   }
   if (job.kind === 'text_compare') {

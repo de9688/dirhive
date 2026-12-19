@@ -9,7 +9,10 @@ import type { ArchiveListing, Entry } from '../types'
 import Icon from './Icon.vue'
 
 const props = defineProps<{ locationId: number; entry: Entry; canExtract: boolean }>()
-const emit = defineEmits<{ close: []; extract: [entries: string[]]; clean: [] }>()
+const emit = defineEmits<{
+  close: []; extract: [entries: string[]]; clean: []
+  remove: [entries: string[]]; rename: [entry: string, isDir: boolean]
+}>()
 
 interface TextResult { text: string; encoding: string; truncated: boolean; binary: boolean; size: number }
 interface Row { name: string; path: string; kind: 'dir' | 'file' | 'link' | 'special'; size: number; mtime: string | null; encrypted: boolean; items: number }
@@ -26,12 +29,38 @@ const text = ref<TextResult | null>(null)
 const viewError = ref('')
 /** Ticked rows, by their cleaned path; a folder takes what is below it. */
 const ticked = ref(new Set<string>())
+const password = ref('')
+const unlocking = ref(false)
+const unlockError = ref('')
 
 function clean(path: string): string {
   return path.replace(/\\/g, '/').split('/').filter((p) => p && p !== '.').join('/')
 }
 
-const blocked = computed(() => !!listing.value && (listing.value.encrypted || listing.value.encrypted_entries > 0))
+const encrypted = computed(() => !!listing.value && (listing.value.encrypted || listing.value.encrypted_entries > 0))
+/** Extracting and previews need the password first; changing the archive is not possible at all. */
+const blocked = computed(() => encrypted.value && !listing.value?.unlocked)
+
+async function unlock() {
+  unlocking.value = true
+  unlockError.value = ''
+  try {
+    listing.value = await api.post<ArchiveListing>(`/locations/${props.locationId}/archive/unlock`, { path: props.entry.path, password: password.value })
+    password.value = ''
+  } catch (e) {
+    unlockError.value = errorText(e)
+  } finally {
+    unlocking.value = false
+  }
+}
+
+/** The one ticked row, for renaming. */
+const tickedRow = computed(() => {
+  if (ticked.value.size !== 1) return null
+  const path = [...ticked.value][0]
+  const isDir = !!listing.value?.entries.some((e) => clean(e.path).startsWith(`${path}/`) || (clean(e.path) === path && e.kind === 'dir'))
+  return { path, isDir }
+})
 
 /** The archive as folders: entries need not list their folders, so they are made up here. */
 const rows = computed<Row[]>(() => {
@@ -106,7 +135,7 @@ function ext(name: string): string {
 }
 
 function kindOf(row: Row): 'image' | 'text' | null {
-  if (row.kind !== 'file' || row.encrypted) return null
+  if (row.kind !== 'file' || (row.encrypted && !listing.value?.unlocked)) return null
   if (IMAGES.includes(ext(row.name))) return 'image'
   if (TEXTS.includes(ext(row.name)) || !ext(row.name)) return 'text'
   return null
@@ -173,8 +202,14 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
             <span>{{ t('archive.summary', { n: listing.files, files: formatCount(listing.files), size: formatSize(listing.total_size) }) }}</span>
             <span v-if="listing.volumes.length > 1">· {{ t('archive.volumes', { n: listing.volumes.length }) }}</span>
           </div>
-          <div v-if="listing.encrypted" class="notice"><Icon name="key" :size="17" />{{ t('archive.encrypted') }}</div>
-          <div v-else-if="listing.encrypted_entries" class="notice"><Icon name="key" :size="17" />{{ t('archive.someEncrypted', { n: listing.encrypted_entries }) }}</div>
+          <form v-if="blocked" class="notice unlock-form" @submit.prevent="unlock">
+            <Icon name="key" :size="17" />
+            <span>{{ listing.encrypted ? t('archive.encrypted') : t('archive.someEncrypted', { n: listing.encrypted_entries }) }}</span>
+            <input v-model="password" class="input" type="password" autocomplete="off" :placeholder="t('archive.password')" :aria-label="t('archive.password')" />
+            <button class="btn btn-sm btn-primary" type="submit" :disabled="unlocking || !password">{{ t('archive.unlock') }}</button>
+            <span v-if="unlockError" class="error-text" role="alert">{{ unlockError }}</span>
+          </form>
+          <div v-else-if="encrypted" class="notice"><Icon name="key" :size="17" />{{ t('archive.unlocked') }}</div>
           <div v-if="listing.truncated" class="notice">{{ t('archive.truncated') }}</div>
 
           <template v-if="viewing">
@@ -232,8 +267,14 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
         <template v-if="canExtract && ticked.size">
           <span class="muted">{{ t('archive.ticked', { n: formatCount(tickedFiles.n), size: formatSize(tickedFiles.size) }) }}</span>
           <button class="btn btn-ghost btn-sm" @click="ticked = new Set()">{{ t('files.clearSelection') }}</button>
+          <button v-if="tickedRow" class="btn" :disabled="encrypted" :title="encrypted ? t('archive.cannotChangeEncrypted') : ''" @click="emit('rename', tickedRow.path, tickedRow.isDir)">
+            <Icon name="edit" />{{ t('files.rename') }}
+          </button>
+          <button class="btn" :disabled="encrypted" :title="encrypted ? t('archive.cannotChangeEncrypted') : ''" @click="emit('remove', [...ticked])">
+            <Icon name="trash" />{{ t('archive.removeTicked') }}
+          </button>
         </template>
-        <button v-if="canExtract && !ticked.size" class="btn" :disabled="!listing || blocked" :title="blocked ? t('archive.encrypted') : ''" @click="emit('clean')">
+        <button v-if="canExtract && !ticked.size" class="btn" :disabled="!listing || encrypted" :title="encrypted ? t('archive.cannotChangeEncrypted') : ''" @click="emit('clean')">
           <Icon name="trash" />{{ t('clean.button') }}
         </button>
         <button v-if="canExtract" class="btn btn-primary" :disabled="!listing || blocked" :title="blocked ? t('archive.encrypted') : ''" @click="emit('extract', [...ticked])">
