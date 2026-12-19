@@ -61,6 +61,11 @@ class MergeIn(Sources):
     max_length: int | None = Field(default=None, ge=0, le=1_000_000)
     drop_empty: bool = False  # remove empty lines (also lines of only spaces)
     dedupe: bool = True  # remove repeated lines, keeping the first
+    dedupe_key: ColumnIn | None = None  # repeats by these columns only; the line is kept whole
+    keep: Literal["first", "last"] = "first"  # which copy of a repeat stays
+    each: bool = False  # tidy every file on its own instead of merging them
+    each_mode: Literal["new", "replace"] = "new"  # each: a new file next to it, or in its place (to the trash)
+    name_suffix: str | None = Field(default=None, max_length=50)  # each, new: "stem" + this + ext
     ignore_case: bool = False  # "ABC" and "abc" are repeats (and sort together)
     case: Literal["none", "upper", "lower"] = "none"
     sort: Literal["none", "asc", "desc", "shuffle"] = "none"
@@ -132,7 +137,9 @@ def start_merge(location_id: int, body: MergeIn, request: Request,
     except ValueError as exc:
         raise ApiError(400, "bad_steps", str(exc)) from exc
     return _start(request, s, p, location, TEXT_MERGE, params, "file.text_merge", dest,
-                  {"count": len(paths), "name": params["name"], "dedupe": body.dedupe, "sort": body.sort})
+                  {"count": len(paths), "name": params["name"], "dedupe": body.dedupe, "sort": body.sort,
+                   **({"each": body.each_mode} if body.each else {}),
+                   **({"key": body.dedupe_key.fields} if body.dedupe_key else {})})
 
 
 @router.post("/{location_id}/text/split", status_code=202)

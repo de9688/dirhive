@@ -50,6 +50,13 @@ upgrades the database).
   of a damaged archive that can still be read (the damaged ones are left out and listed).
 - When merging text: make lines upper or lower case, add a prefix and a suffix to each
   line, and shuffle the lines (large inputs through bucket files on disk).
+- Repeats by some columns only, keeping whole lines (`dedupe_key`), and keeping the last
+  copy instead of the first (`keep`).
+- Tidy each chosen text file on its own (`each`): into a new file next to it, or in its
+  place with the original in the trash.
+- Selecting files: "Select everything in this folder" loads the rest of a long folder; a
+  toolbar button selects files by extension; the text tools leave out chosen files that
+  are not text instead of hiding themselves.
 - Split a text file by a rule: one file per first letter, per e-mail or web domain, or
   per value of a column (`"by": "rule"` for `text/split`).
 

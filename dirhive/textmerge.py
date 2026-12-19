@@ -9,7 +9,9 @@ params: {"location_id", "paths": [...], "dest": folder, "name": file name,
          "filter": {"mode": "keep" | "drop", "words": [...], "regex", "ignore_case"} | None,
          "min_length": int | None, "max_length": int | None, "drop_empty": bool,
          "case": "none" | "upper" | "lower",
-         "dedupe": bool, "ignore_case": bool, "sort": "none" | "asc" | "desc" | "shuffle",
+         "dedupe": bool, "dedupe_key": {"separator", "fields"} | None, "keep": "first" | "last",
+         "each": bool, "each_mode": "new" | "replace", "name_suffix": str,
+         "ignore_case": bool, "sort": "none" | "asc" | "desc" | "shuffle",
          "sort_numeric": bool, "prefix": str, "suffix": str, "headers": bool, "newline": "lf" | "crlf"}
 
 Files are read in the order given (a folder's files sorted by path), each decoded on its
@@ -17,10 +19,16 @@ own (UTF-8, UTF-16 with a byte order mark, otherwise GB18030), and written as UT
 new file: nothing is ever replaced, a taken name gets a number. Each line goes through the
 steps in the order listed above: trimmed, cut down to some of its columns, find and
 replace, made upper or lower case, kept or dropped by words, by length, empty lines
-dropped, repeats removed (the first copy is kept); at the end, if asked, everything is
+dropped, repeats removed (the first copy is kept, or the last; with ``dedupe_key`` a line is a repeat when those columns
+are, and is kept whole); at the end, if asked, everything is
 sorted or shuffled, and each line written gets ``prefix`` before it and ``suffix`` after
 it. With ``headers`` each file starts with a "==> path <==" line, which no step touches
 (there are none when sorting or shuffling).
+
+With ``each`` every file is tidied on its own instead: into a new file next to it named
+"stem" + ``name_suffix`` + ext ("each_mode": "new"), or in its place, the original going to
+the trash ("replace"; the new file is written out of sight first). A file that cannot be
+read is skipped and listed; the others go on.
 
 Small inputs are deduplicated and sorted in memory. Larger ones are spread over bucket
 files by a hash of each line, each bucket is deduplicated on its own and the buckets are
@@ -317,6 +325,18 @@ def check_steps(params: dict) -> None:
     low, high = params.get("min_length"), params.get("max_length")
     if low is not None and high is not None and low > high:
         raise ValueError("the shortest length is above the longest")
+    key = params.get("dedupe_key")
+    if key:
+        if not key.get("separator"):
+            raise ValueError("a key column needs a separator")
+        parse_fields(key.get("fields") or "")
+    if (params.get("keep") or "first") not in ("first", "last"):
+        raise ValueError("keep is first or last")
+    if params.get("each_mode", "new") not in ("new", "replace"):
+        raise ValueError("each file goes to a new file or replaces it")
+    suffix_name = params.get("name_suffix")
+    if suffix_name is not None and (len(suffix_name) > 50 or "/" in suffix_name or "\n" in suffix_name):
+        raise ValueError("the name suffix has at most 50 characters and no slash")
     if (params.get("case") or "none") not in CASES:
         raise ValueError("case is none, upper or lower")
     if (params.get("sort") or "none") not in SORTS:
@@ -394,27 +414,64 @@ def sort_key(numeric: bool, ignore_case: bool):
     return key
 
 
-def dedupe(lines, stats: Stats, ignore_case: bool, total_bytes: int, workdir: str):
-    """(is_header, line) without repeats, the first copy kept, headers never removed."""
-    if total_bytes <= MEMORY_LIMIT:
+def key_function(params: dict):
+    """The key a line's repeats are found by: the whole line, or with ``dedupe_key`` some of
+    its columns (the line is kept whole). None for a line without those columns, which is
+    then never a repeat."""
+    ignore_case = bool(params.get("ignore_case"))
+    spec = params.get("dedupe_key") or None
+    if not spec:
+        return lambda line: _key(line, ignore_case)
+    separator = spec["separator"]
+    ranges = parse_fields(spec.get("fields") or "1")
+    widest = max(last or first for first, last in ranges)
+
+    def key(line: str) -> bytes | None:
+        parts = line.split(separator)
+        if len(parts) < widest and all(len(parts) < first for first, _ in ranges):
+            return None
+        picked: list[str] = []
+        for first, last in ranges:
+            picked.extend(part.strip() for part in parts[first - 1:last])
+        if not any(picked):
+            return None
+        return _key("\x1f".join(picked), ignore_case)
+
+    return key
+
+
+def dedupe(lines, stats: Stats, key_of, total_bytes: int, workdir: str, keep_last: bool = False):
+    """(is_header, line) without repeats, the first copy kept (or with ``keep_last`` the last,
+    in its place), headers never removed."""
+    if total_bytes > MEMORY_LIMIT:
+        yield from _bucketed(lines, stats, key_of, total_bytes, workdir, keep_last)
+        return
+    if not keep_last:
         seen: set[bytes] = set()
         for header, line in lines:
             if not header:
-                key = _key(line, ignore_case)
-                if key in seen:
-                    stats.duplicates += 1
-                    continue
-                seen.add(key)
+                key = key_of(line)
+                if key is not None:
+                    if key in seen:
+                        stats.duplicates += 1
+                        continue
+                    seen.add(key)
             yield header, line
         return
-    yield from _bucketed(lines, stats, ignore_case, total_bytes, workdir)
+    held = [(header, line, None if header else key_of(line)) for header, line in lines]
+    last = {key: i for i, (_h, _l, key) in enumerate(held) if key is not None}
+    for i, (header, line, key) in enumerate(held):
+        if key is not None and last[key] != i:
+            stats.duplicates += 1
+            continue
+        yield header, line
 
 
 def bucket_count(total_bytes: int) -> int:
     return min(MAX_BUCKETS, max(2, -(-total_bytes // BUCKET_BYTES)))
 
 
-def _bucketed(lines, stats: Stats, ignore_case: bool, total_bytes: int, workdir: str):
+def _bucketed(lines, stats: Stats, key_of, total_bytes: int, workdir: str, keep_last: bool = False):
     count = bucket_count(total_bytes)
     os.makedirs(workdir, mode=0o700, exist_ok=True)
     with contextlib.ExitStack() as stack:
@@ -422,21 +479,34 @@ def _bucketed(lines, stats: Stats, ignore_case: bool, total_bytes: int, workdir:
                    for i in range(count)]
         for seq, (header, line) in enumerate(lines):
             data = _encode(line)
-            target = 0 if header else int.from_bytes(_key(line, ignore_case)[:4], "little") % count
+            key = None if header else key_of(line)
+            target = 0 if header else (seq if key is None else int.from_bytes(key[:4], "little")) % count
             buckets[target].write(_RECORD.pack(seq, 1 if header else 0, len(data)) + data)
-    # Each bucket holds its lines in their order, so the first of each key is the one to keep.
+    # Each bucket holds its lines in their order and every copy of a key, so the first (or
+    # the last) of each key is found within the bucket.
     for i in range(count):
-        seen: set[bytes] = set()
         with open(os.path.join(workdir, f"in-{i}"), "rb", buffering=1024 * 1024) as src, \
                 open(os.path.join(workdir, f"out-{i}"), "wb", buffering=1024 * 1024) as dst:
-            for seq, header, data in records(src):
-                if not header:
-                    key = _key(_decode(data), ignore_case)
-                    if key in seen:
+            if keep_last:
+                held = [(seq, header, data, None if header else key_of(_decode(data)))
+                        for seq, header, data in records(src)]
+                last = {key: n for n, (_s, _h, _d, key) in enumerate(held) if key is not None}
+                for n, (seq, header, data, key) in enumerate(held):
+                    if key is not None and last[key] != n:
                         stats.duplicates += 1
                         continue
-                    seen.add(key)
-                dst.write(_RECORD.pack(seq, header, len(data)) + data)
+                    dst.write(_RECORD.pack(seq, header, len(data)) + data)
+            else:
+                seen: set[bytes] = set()
+                for seq, header, data in records(src):
+                    if not header:
+                        key = key_of(_decode(data))
+                        if key is not None:
+                            if key in seen:
+                                stats.duplicates += 1
+                                continue
+                            seen.add(key)
+                    dst.write(_RECORD.pack(seq, header, len(data)) + data)
         os.unlink(os.path.join(workdir, f"in-{i}"))
     yield from merge_back(workdir, count)
 
@@ -599,37 +669,11 @@ def failing(handler):
 # -- the merge job ---------------------------------------------------------------------------
 
 
-@register(TEXT_MERGE)
-@failing
-def merge(ctx: JobContext, params: dict) -> dict:
-    from .tasks import free_name
-
-    location, adapter = open_location(ctx, params)
-    dest = folder_of(adapter, params.get("dest") or "")
-    walk_skipped: list[tuple[str, str]] = []
-    files = gather(adapter, params.get("paths") or [], extensions_of(params), bool(params.get("recursive", True)),
-                   walk_skipped)
-    if not files:
-        raise TextError(dest, "no text file was found in what was chosen", "no_text_files")
-    total = sum(size for _, size in files)
-    dest_space(adapter, dest, total)
+def _tidy(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]], total: int, params: dict,
+          stats: Stats, out, workdir: str, on_bytes, headers: bool) -> int:
+    """Read ``files`` through every step into ``out`` (anything with write(bytes)); the
+    number of lines written."""
     sorting = params.get("sort") in ("asc", "desc", "shuffle")
-    deduping = bool(params.get("dedupe", True))
-    if total > MEMORY_LIMIT:
-        tmp_space(ctx, dest, total * (2 * deduping + sorting))
-    headers = bool(params.get("headers")) and not sorting
-    check_steps(params)
-
-    stats = Stats()
-    for path, why in walk_skipped:
-        stats.skip(path, why)
-    done = 0
-
-    def on_bytes(n: int) -> None:
-        nonlocal done
-        done += n
-        ctx.progress(done=done, total=max(total, done), message=f"{stats.lines_in:,} lines")
-
     step = line_steps(params, stats)
 
     def stepped():
@@ -642,23 +686,66 @@ def merge(ctx: JobContext, params: dict) -> dict:
             if line is not None:
                 yield False, line
 
+    kept = stepped()
+    if params.get("dedupe", True):
+        kept = dedupe(kept, stats, key_function(params), total, workdir, params.get("keep") == "last")
+    lines = (line for _, line in kept)
+    if params.get("sort") == "shuffle":
+        lines = shuffle_lines(lines, total, workdir, ctx.check)
+    elif sorting:
+        lines = sort_lines(lines, total, workdir, numeric=bool(params.get("sort_numeric")),
+                           ignore_case=bool(params.get("ignore_case")),
+                           descending=params.get("sort") == "desc", check=ctx.check)
+    prefix, suffix = params.get("prefix") or "", params.get("suffix") or ""
+    if prefix or suffix:
+        lines = (prefix + line + suffix for line in lines)
     newline = "\r\n" if params.get("newline") == "crlf" else "\n"
+    return write_lines(out, lines, newline, ctx.check)
+
+
+def _counts(stats: Stats) -> dict:
+    return {"duplicates": stats.duplicates, "empty": stats.empty, "no_column": stats.no_column,
+            "filtered": stats.filtered, "by_length": stats.by_length, "replaced": stats.replaced}
+
+
+@register(TEXT_MERGE)
+@failing
+def merge(ctx: JobContext, params: dict) -> dict:
+    from .tasks import free_name
+
+    location, adapter = open_location(ctx, params)
+    walk_skipped: list[tuple[str, str]] = []
+    files = gather(adapter, params.get("paths") or [], extensions_of(params), bool(params.get("recursive", True)),
+                   walk_skipped)
+    check_steps(params)
+    if params.get("each"):
+        return _each(ctx, location, adapter, files, walk_skipped, params)
+    dest = folder_of(adapter, params.get("dest") or "")
+    if not files:
+        raise TextError(dest, "no text file was found in what was chosen", "no_text_files")
+    total = sum(size for _, size in files)
+    dest_space(adapter, dest, total)
+    sorting = params.get("sort") in ("asc", "desc", "shuffle")
+    deduping = bool(params.get("dedupe", True))
+    if total > MEMORY_LIMIT:
+        tmp_space(ctx, dest, total * (2 * deduping + sorting))
+    headers = bool(params.get("headers")) and not sorting
+
+    stats = Stats()
+    for path, why in walk_skipped:
+        stats.skip(path, why)
+    done = 0
+
+    def on_bytes(n: int) -> None:
+        nonlocal done
+        done += n
+        ctx.progress(done=done, total=max(total, done), message=f"{stats.lines_in:,} lines")
+
     name = free_name(adapter, dest, split(normalize(params["name"]))[1] or "merged.txt", False)
     pending = adapter.begin_write(join(dest, name))
     workdir = workdir_for(ctx, "merge")
     try:
-        kept = dedupe(stepped(), stats, bool(params.get("ignore_case")), total, workdir) if deduping else stepped()
-        lines = (line for _, line in kept)
-        if params.get("sort") == "shuffle":
-            lines = shuffle_lines(lines, total, workdir, ctx.check)
-        elif sorting:
-            lines = sort_lines(lines, total, workdir, numeric=bool(params.get("sort_numeric")),
-                               ignore_case=bool(params.get("ignore_case")),
-                               descending=params.get("sort") == "desc", check=ctx.check)
-        prefix, suffix = params.get("prefix") or "", params.get("suffix") or ""
-        if prefix or suffix:
-            lines = (prefix + line + suffix for line in lines)
-        stats.lines_out = write_lines(pending, lines, newline, ctx.check)
+        stats.lines_out = _tidy(ctx, adapter, files, total, params, stats, pending, workdir, on_bytes, headers)
         info = pending.commit()
     except BaseException:
         pending.abort()
@@ -671,7 +758,144 @@ def merge(ctx: JobContext, params: dict) -> dict:
     return {
         "path": info.path, "files": stats.files, "bytes_in": stats.bytes_in, "bytes_out": info.size,
         "lines_in": stats.lines_in, "lines_out": stats.lines_out - (stats.files if headers else 0),
-        "duplicates": stats.duplicates, "empty": stats.empty, "no_column": stats.no_column,
-        "filtered": stats.filtered, "by_length": stats.by_length, "replaced": stats.replaced,
-        "encodings": stats.encodings, "skipped": stats.skipped, "skipped_count": stats.skipped_count,
+        **_counts(stats), "encodings": stats.encodings, "skipped": stats.skipped,
+        "skipped_count": stats.skipped_count,
+    }
+
+
+class _FdOut:
+    def __init__(self, fd: int):
+        self.fd = fd
+
+    def write(self, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(self.fd, view):]
+
+
+_NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: list[tuple[str, int]],
+          walk_skipped: list[tuple[str, str]], params: dict) -> dict:
+    """Every file tidied on its own, into a new file next to it or in its place."""
+    from .archives import record_trashed
+    from .tasks import free_name
+
+    if not files:
+        raise TextError("", "no text file was found in what was chosen", "no_text_files")
+    replace = params.get("each_mode") == "replace"
+    name_suffix = params.get("name_suffix")
+    if name_suffix is None:
+        name_suffix = " (tidy)"
+    total = sum(size for _, size in files)
+    start = int(ctx.resume.get("next") or 0)
+    old = ctx.resume.get("staging")
+    if old:
+        with contextlib.suppress(StorageError):
+            adapter.remove_staging(old[0], old[1])
+    totals = Stats()
+    for path, why in walk_skipped:
+        totals.skip(path, why)
+    outputs: list[list] = list(ctx.resume.get("outputs") or [])
+    trashed = int(ctx.resume.get("trashed") or 0)
+    done_files = int(ctx.resume.get("done_files") or 0)
+    done = sum(size for _, size in files[:start])
+
+    def on_bytes(n: int) -> None:
+        nonlocal done
+        done += n
+        ctx.progress(done=done, total=max(total, done), message=f"{done_files + 1}/{len(files)}")
+
+    for index in range(start, len(files)):
+        path, size = files[index]
+        ctx.check()
+        folder, base = split(path)
+        stem, ext = os.path.splitext(base)
+        if not stem:
+            stem, ext = base, ""
+        stats = Stats()
+        workdir = workdir_for(ctx, "merge")
+        try:
+            dest_space(adapter, folder, size)
+            if size > MEMORY_LIMIT:
+                tmp_space(ctx, folder, size * 3)
+            before = adapter.stat(path)
+            if replace:
+                staging, sfd = adapter.create_staging(folder)
+                ctx.checkpoint({"next": index, "staging": [folder, staging], "outputs": outputs[:50],
+                                "trashed": trashed, "done_files": done_files})
+                try:
+                    fd = os.open("out", _NEW_FILE, 0o644, dir_fd=sfd)
+                    try:
+                        stats.lines_out = _tidy(ctx, adapter, [(path, size)], size, params, stats, _FdOut(fd),
+                                                workdir, on_bytes, False)
+                    finally:
+                        os.close(fd)
+                    os.close(sfd)
+                    sfd = -1
+                    if stats.files == 0:
+                        raise TextError(path, stats.skipped[0][1] if stats.skipped else "unreadable", "skipped")
+                    now = adapter.stat(path)
+                    if (now.size, now.mtime_ns) != (before.size, before.mtime_ns):
+                        raise TextError(path, "the file changed while it was read", "changed", 409)
+                    trash_path = adapter.move_to_trash(path)
+                    try:
+                        info = adapter.adopt_staging(folder, staging, "out", base)
+                    except StorageError:
+                        adapter.restore_from_trash(trash_path, path)
+                        raise
+                    adapter.remove_staging(folder, staging)
+                except BaseException:
+                    if sfd >= 0:
+                        os.close(sfd)
+                    with contextlib.suppress(StorageError):
+                        adapter.remove_staging(folder, staging)
+                    raise
+                record_trashed(ctx, location, [(path, trash_path, before)])
+                trashed += 1
+            else:
+                name = free_name(adapter, folder, f"{stem}{name_suffix}{ext}", False)
+                pending = adapter.begin_write(join(folder, name))
+                try:
+                    stats.lines_out = _tidy(ctx, adapter, [(path, size)], size, params, stats, pending, workdir,
+                                            on_bytes, False)
+                    if stats.files == 0:
+                        raise TextError(path, stats.skipped[0][1] if stats.skipped else "unreadable", "skipped")
+                    info = pending.commit()
+                except BaseException:
+                    pending.abort()
+                    raise
+        except TextError as exc:
+            if exc.code not in ("skipped", "changed", "not_enough_space"):
+                raise
+            totals.skip(path, exc.message if exc.code == "skipped" else exc.code)
+            continue
+        except StorageError as exc:
+            if exc.code in ("not_found", "permission_denied"):
+                totals.skip(path, exc.code)
+                continue
+            raise
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+        created(ctx, location, info)
+        done_files += 1
+        for name in ("lines_in", "lines_out", "duplicates", "empty", "no_column", "filtered", "by_length",
+                     "replaced"):
+            setattr(totals, name, getattr(totals, name) + getattr(stats, name))
+        for enc, n in stats.encodings.items():
+            totals.encodings[enc] = totals.encodings.get(enc, 0) + n
+        if len(outputs) < 50:
+            outputs.append([path, info.path, stats.lines_in, stats.lines_out])
+        ctx.checkpoint({"next": index + 1, "outputs": outputs[:50], "trashed": trashed, "done_files": done_files})
+    if not done_files:
+        raise TextError("", "none of the files could be read"
+                        + (f": {totals.skipped[0][0]} ({totals.skipped[0][1]})" if totals.skipped else ""),
+                        "no_text_files")
+    ctx.progress(done=total, total=total, message="done", force=True)
+    return {
+        "each": True, "replace": replace, "files": done_files, "path": outputs[0][1] if outputs else "",
+        "outputs": outputs, "lines_in": totals.lines_in, "lines_out": totals.lines_out, **_counts(totals),
+        "trashed": trashed, "encodings": totals.encodings, "skipped": totals.skipped,
+        "skipped_count": totals.skipped_count,
     }
