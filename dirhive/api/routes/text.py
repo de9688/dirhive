@@ -18,14 +18,17 @@ from ...jobs import enqueue
 from ...models import TextPreset
 from ...types import utcnow
 from ...paths import normalize, split
-from ...textmerge import TEXT_MERGE, check_steps
-from ...texttools import MAX_PARTS, MAX_TOP, TEXT_APPEND, TEXT_COMPARE, TEXT_JOIN, TEXT_SPLIT, TEXT_STATS, check_key
+from ...storage import adapter_for
+from ...textmerge import TEXT_MERGE, _wanted, check_steps, extensions_of
+from ...texttools import (MAX_PARTS, MAX_TOP, TEXT_APPEND, TEXT_COMPARE, TEXT_JOIN, TEXT_SPLIT, TEXT_STATS, check_key,
+                          detect_structure)
 from ..deps import Principal, audit, db_session, load_location, principal
 from ..errors import ApiError
 from ..out import job_out
 from .files import _name
 
 router = APIRouter(prefix="/api/locations", tags=["files"])
+DETECT_FILES = 20  # files sampled to find the structure of lines
 presets_router = APIRouter(prefix="/api", tags=["text"])
 
 Text = Field(default="", max_length=1000)
@@ -52,11 +55,22 @@ class FilterIn(BaseModel):
 
 class CheckIn(BaseModel):
     format: Literal["email", "phone", "mobile_cn", "integer", "number", "url", "ipv4", "date", "hex",
-                    "letters_digits", "regex"]
+                    "letters_digits", "address", "regex"]
     pattern: str | None = Field(default=None, max_length=1000)  # format "regex"
     separator: str | None = Field(default=None, min_length=1, max_length=20)  # none: the whole line
     fields: str = Field(default="1", min_length=1, max_length=200)
     keep: Literal["valid", "invalid"] = "valid"
+
+
+ColumnType = Literal["text", "email", "phone", "mobile_cn", "integer", "number", "url", "ipv4", "date", "hex",
+                     "letters_digits", "address"]
+
+
+class StructureIn(BaseModel):
+    separator: str = Field(min_length=1, max_length=20)
+    columns: int = Field(ge=2, le=1000)  # a line has the structure with exactly this many columns
+    mode: Literal["keep", "drop"] = "keep"  # keep only those lines, or remove them
+    types: list[ColumnType | None] = Field(default_factory=list, max_length=1000)  # each column's format
 
 
 class Sources(BaseModel):
@@ -76,6 +90,7 @@ class MergeIn(Sources):
     max_length: int | None = Field(default=None, ge=0, le=1_000_000)
     drop_empty: bool = False  # remove empty lines (also lines of only spaces)
     check: CheckIn | None = None  # keep the lines whose columns have a format (or the others)
+    structure: StructureIn | None = None  # keep (or drop) the lines of exactly this structure
     dedupe: bool = True  # remove repeated lines, keeping the first
     dedupe_key: ColumnIn | None = None  # repeats by these columns only; the line is kept whole
     keep: Literal["first", "last"] = "first"  # which copy of a repeat stays
@@ -191,6 +206,38 @@ def start_merge(location_id: int, body: MergeIn, request: Request,
                    **({"key": body.dedupe_key.fields} if body.dedupe_key else {})})
 
 
+class DetectIn(Sources):
+    paths: list[str] = Field(min_length=1, max_length=10_000)
+    separator: str | None = Field(default=None, min_length=1, max_length=20)  # try only this one
+
+
+@router.post("/{location_id}/text/detect")
+def detect(location_id: int, body: DetectIn, p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """The separator and columns most of the first lines of the chosen files have (the first
+    5000 lines or 8 MB are read, right away), some lines split up and each column's likely
+    type: e-mail, url, address, ... or text. ``found`` says whether enough lines fit."""
+    location, _ = load_location(s, p, location_id, "read")
+    adapter = adapter_for(location)
+    extensions = extensions_of(body.model_dump())
+    files: list[tuple[str, int]] = []
+    for path in _paths(body.paths):  # a sample is enough: stop at the first files found
+        info = adapter.stat(path)
+        if info.kind == "file":
+            files.append((info.path, info.size))
+        elif info.kind == "dir":
+            below = adapter.walk(path, skipped=[]) if body.recursive else adapter.list_dir(path)
+            for item in below:
+                if item.kind == "file" and _wanted(item.name, extensions):
+                    files.append((item.path, item.size))
+                    if len(files) >= DETECT_FILES:
+                        break
+        if len(files) >= DETECT_FILES:
+            break
+    if not files:
+        raise ApiError(400, "no_text_files", "no text file was found in what was chosen")
+    return detect_structure(adapter, files, body.separator)
+
+
 @router.post("/{location_id}/text/split", status_code=202)
 def start_split(location_id: int, body: SplitIn, request: Request,
                 p: Principal = Depends(principal), s: Session = Depends(db_session)):
@@ -278,7 +325,7 @@ def start_stats(location_id: int, body: StatsIn, request: Request,
 
 MAX_PRESETS = 100
 MAX_PRESET_BYTES = 20_000
-PresetTool = Literal["merge", "split", "compare", "join", "append", "stats"]
+PresetTool = Literal["merge", "structure", "split", "compare", "join", "append", "stats"]
 
 
 class PresetIn(BaseModel):

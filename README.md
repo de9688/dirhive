@@ -60,7 +60,9 @@ web interface and a REST API, for several users with access per folder.
   column or the e-mail domains, and save the counts. Text files found by a search can be
   chosen and handled the same way. Keep or find the lines whose columns are not a valid
   e-mail, phone number, number, web address, IP address, date or match a pattern; save
-  the settings of a tool under a name to use them again. GB18030 and UTF-16 files are read correctly, and memory
+  the settings of a tool under a name to use them again. Lines of one structure, such as
+  `address|account|password`, can be extracted or removed: the separator and columns are
+  found from the first lines (or chosen), shown with examples, and used once found. GB18030 and UTF-16 files are read correctly, and memory
   stays bounded for files of any size.
 - **Duplicate files**: a background search per location finds files with the same
   contents. Only files that share a size are read, first their start and end, and in full

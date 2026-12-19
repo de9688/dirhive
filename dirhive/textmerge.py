@@ -10,6 +10,7 @@ params: {"location_id", "paths": [...], "dest": folder, "name": file name,
          "min_length": int | None, "max_length": int | None, "drop_empty": bool,
          "case": "none" | "upper" | "lower",
          "check": {"format", "pattern", "separator", "fields", "keep": "valid" | "invalid"} | None,
+         "structure": {"separator", "columns", "mode": "keep" | "drop", "types": [format | None]} | None,
          "dedupe": bool, "dedupe_key": {"separator", "fields"} | None, "keep": "first" | "last",
          "each": bool, "each_mode": "new" | "replace", "name_suffix": str,
          "ignore_case": bool, "sort": "none" | "asc" | "desc" | "shuffle",
@@ -18,7 +19,8 @@ params: {"location_id", "paths": [...], "dest": folder, "name": file name,
 Files are read in the order given (a folder's files sorted by path), each decoded on its
 own (UTF-8, UTF-16 with a byte order mark, otherwise GB18030), and written as UTF-8 into a
 new file: nothing is ever replaced, a taken name gets a number. Each line goes through the
-steps in the order listed above: trimmed, checked (``check``: the chosen columns of the
+steps in the order listed above: trimmed, kept or dropped by its structure (``structure``:
+exactly that many columns of that separator, of those types), checked (``check``: the chosen columns of the
 line as read, or the whole line, must have a format such as an e-mail address; the lines
 that fail are dropped, or with "keep": "invalid" only they are kept), cut down to some of its columns, find and
 replace, made upper or lower case, kept or dropped by words, by length, empty lines
@@ -116,6 +118,7 @@ class Stats:
     filtered: int = 0  # lines dropped by the words
     by_length: int = 0  # lines too short or too long
     replaced: int = 0  # lines a replacement changed
+    structure: int = 0  # lines dropped by the structure step
     invalid: int = 0  # lines dropped by the format check
     skipped: list[list[str]] = field(default_factory=list)
     skipped_count: int = 0
@@ -270,6 +273,10 @@ FORMATS = {
     "date": re.compile(r"([0-9]{4})[-/.]([0-9]{1,2})[-/.]([0-9]{1,2})"),
     "hex": re.compile(r"(?:0x)?[0-9A-Fa-f]+"),
     "letters_digits": re.compile(r"[A-Za-z0-9]+"),
+    # Any address: with a scheme ("android://...", "https://..."), or a bare domain or IP
+    # with an optional port and path ("www.a.com/login", "10.0.0.1:8080").
+    "address": re.compile(r"(?:[a-z][a-z0-9+.-]*://\S+|(?:(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}"
+                          r"|[0-9]{1,3}(?:\.[0-9]{1,3}){3})(?::[0-9]{1,5})?(?:[/?#]\S*)?)", re.I),
 }
 
 
@@ -287,6 +294,26 @@ def _value_ok(value: str, fmt: str, rx: re.Pattern) -> bool:
         except ValueError:
             return False
     return True
+
+
+def structure_check(spec):
+    """A function telling whether a line is to be kept by ``spec`` ({"separator", "columns",
+    "mode": "keep" | "drop", "types"}): a line has the structure when it splits into exactly
+    ``columns`` columns, each of the format in ``types`` (None or "text": anything). "keep"
+    keeps only those lines, "drop" removes them."""
+    if not spec:
+        return None
+    separator, columns = spec["separator"], int(spec["columns"])
+    checks = [(i, fmt, FORMATS[fmt]) for i, fmt in enumerate(spec.get("types") or []) if fmt and fmt != "text"]
+
+    def fits(line: str) -> bool:
+        parts = line.split(separator)
+        if len(parts) != columns:
+            return False
+        return all(_value_ok(parts[i].strip(), fmt, rx) for i, fmt, rx in checks)
+
+    keep = (spec.get("mode") or "keep") == "keep"
+    return lambda line: fits(line) == keep
 
 
 def format_check(spec):
@@ -407,6 +434,17 @@ def check_steps(params: dict) -> None:
                 raise ValueError(f"not a regular expression: {exc}") from exc
         if check.get("separator"):
             parse_fields(check.get("fields") or "1")
+    structure = params.get("structure")
+    if structure:
+        if not structure.get("separator") or len(structure["separator"]) > 20:
+            raise ValueError("the structure needs a separator")
+        if not 2 <= int(structure.get("columns") or 0) <= 1000:
+            raise ValueError("a structure has 2 to 1000 columns")
+        if (structure.get("mode") or "keep") not in ("keep", "drop"):
+            raise ValueError("lines of the structure are kept or dropped")
+        types = structure.get("types") or []
+        if len(types) > int(structure["columns"]) or any(t not in (None, "text", *FORMATS) for t in types):
+            raise ValueError("unknown column type")
     if (params.get("keep") or "first") not in ("first", "last"):
         raise ValueError("keep is first or last")
     if params.get("each_mode", "new") not in ("new", "replace"):
@@ -437,10 +475,14 @@ def line_steps(params: dict, stats: Stats):
     low, high = params.get("min_length"), params.get("max_length")
     case = {"upper": str.upper, "lower": str.lower}.get(params.get("case") or "none")
     passes = format_check(params.get("check"))
+    shaped = structure_check(params.get("structure"))
 
     def step(line: str) -> str | None:
         if trim:
             line = line.strip()
+        if shaped is not None and not shaped(line):
+            stats.structure += 1
+            return None
         if passes is not None and not passes(line):
             stats.invalid += 1
             return None
@@ -787,7 +829,7 @@ def _tidy(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]]
 def _counts(stats: Stats) -> dict:
     return {"duplicates": stats.duplicates, "empty": stats.empty, "no_column": stats.no_column,
             "filtered": stats.filtered, "by_length": stats.by_length, "replaced": stats.replaced,
-            "invalid": stats.invalid}
+            "invalid": stats.invalid, "structure": stats.structure}
 
 
 @register(TEXT_MERGE)
@@ -963,7 +1005,7 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
         created(ctx, location, info)
         done_files += 1
         for name in ("lines_in", "lines_out", "duplicates", "empty", "no_column", "filtered", "by_length", "invalid",
-                     "replaced"):
+                     "structure", "replaced"):
             setattr(totals, name, getattr(totals, name) + getattr(stats, name))
         for enc, n in stats.encodings.items():
             totals.encodings[enc] = totals.encodings.get(enc, 0) + n

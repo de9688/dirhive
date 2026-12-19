@@ -3,18 +3,18 @@
      split one file, compare two sets of lines, join two files by a column, add new lines to
      a master file, count lines or the values of a column. -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { words } from '../archiveRules'
 import { formatCount, formatSize } from '../format'
-import { errorText, t } from '../i18n'
+import { errorText, t, type Key } from '../i18n'
 import { FINISHED, followJob, jobError, jobProgress } from '../jobs'
 import { notify } from '../toast'
 import type { Entry, Job, StatsResult } from '../types'
 import ColumnPicker, { type Columns } from './ColumnPicker.vue'
 import Modal from './Modal.vue'
 
-export type TextTool = 'merge' | 'split' | 'compare' | 'join' | 'append' | 'stats'
+export type TextTool = 'merge' | 'structure' | 'split' | 'compare' | 'join' | 'append' | 'stats'
 
 const props = defineProps<{
   locationId: number
@@ -23,7 +23,7 @@ const props = defineProps<{
   /** Chosen files that are not text, left out. */
   leftOut?: number
   /** Starts a job that writes files; the dialog closes when it is queued. */
-  action: (tool: Exclude<TextTool, 'stats'>, body: Record<string, unknown>) => Promise<void>
+  action: (tool: Exclude<TextTool, 'stats' | 'structure'>, body: Record<string, unknown>) => Promise<void>
 }>()
 const emit = defineEmits<{ close: [] }>()
 
@@ -31,7 +31,7 @@ const single = computed(() => (props.entries.length === 1 && props.entries[0].ki
 const folders = computed(() => props.entries.some((e) => e.kind === 'dir'))
 const pair = computed(() => props.entries.length >= 2)
 const tools = computed<TextTool[]>(() => [
-  'merge', ...(single.value ? ['split' as const] : []),
+  'merge', 'structure', ...(single.value ? ['split' as const] : []),
   ...(pair.value ? ['compare' as const, 'join' as const] : []),
   ...(pair.value && props.entries.some((e) => e.kind === 'file') ? ['append' as const] : []), 'stats',
 ])
@@ -90,7 +90,7 @@ const merge = reactive({
   checkCols: { separator: saved.separator ?? ':', fields: '1' },
   checkKeep: 'valid' as 'valid' | 'invalid',
 })
-const FORMATS = ['email', 'phone', 'mobile_cn', 'integer', 'number', 'url', 'ipv4', 'date', 'hex', 'letters_digits', 'regex'] as const
+const FORMATS = ['email', 'phone', 'mobile_cn', 'integer', 'number', 'url', 'address', 'ipv4', 'date', 'hex', 'letters_digits', 'regex'] as const
 const SEPARATORS = [':', '----', '\t', ',', ';', '|', ' ']
 const separatorLabel = (s: string) => (s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
 const separator = computed(() => (merge.separator === 'custom' ? merge.customSeparator : merge.separator))
@@ -138,6 +138,59 @@ const steps = computed(() => [
   merge.sort !== 'none', merge.column, merge.replace.some((r) => r.find), merge.filterMode !== 'off', merge.checkFormat !== 'off',
   merge.minLength !== '' || merge.maxLength !== '', merge.case !== 'none', !!(merge.prefix || merge.suffix),
 ].filter(Boolean).length)
+
+// -- by structure ----------------------------------------------------------------------------
+
+interface Detected {
+  found: boolean; unsure?: boolean; separator: string | null; columns: number; matching: number; share: number; lines: number
+  samples: string[][]; types: string[]; candidates: { separator: string; columns: number; share: number }[]
+}
+const structure = reactive({
+  sepChoice: 'auto', customSep: '', mode: 'keep' as 'keep' | 'drop', outCols: '', typed: false, dedupe: false,
+  output: 'one' as 'one' | 'new' | 'replace',
+  name: single.value ? t('structure.nameOne', { name: stem(single.value.name) }) : t('structure.name'),
+})
+const detected = ref<Detected | null>(null)
+const detecting = ref(false)
+const detectError = ref('')
+const structureSep = computed(() => (structure.sepChoice === 'custom' ? structure.customSep : structure.sepChoice))
+let detectRun = 0
+
+async function detect() {
+  const sep = structureSep.value
+  if (structure.sepChoice === 'custom' && !sep) return
+  const run = ++detectRun
+  detecting.value = true
+  detectError.value = ''
+  try {
+    const exts = words(merge.extText)
+    const result = await api.post<Detected>(`/locations/${props.locationId}/text/detect`, {
+      paths: props.entries.map((e) => e.path), recursive: merge.recursive, extensions: exts.length ? exts : ['txt'],
+      ...(sep === 'auto' ? {} : { separator: sep }),
+    })
+    if (run === detectRun) detected.value = result
+  } catch (e) {
+    if (run === detectRun) { detected.value = null; detectError.value = errorText(e) }
+  } finally {
+    if (run === detectRun) detecting.value = false
+  }
+}
+watch(() => [tool.value, structure.sepChoice], () => { if (tool.value === 'structure') void detect() })
+const pct = (share: number) => `${Math.round(share * 1000) / 10}%`
+const sepName = (s: string | null) => (s === null ? '' : s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
+
+function structureBody(): Record<string, unknown> {
+  const d = detected.value!
+  const exts = words(merge.extText)
+  const body: Record<string, unknown> = {
+    paths: props.entries.map((e) => e.path), dest: props.folder, name: structure.name.trim(), recursive: merge.recursive,
+    extensions: exts.length ? exts : ['txt'], dedupe: structure.dedupe,
+    structure: { separator: d.separator, columns: d.columns, mode: structure.mode, types: structure.typed ? d.types : [] },
+  }
+  if (structure.mode === 'keep' && structure.outCols.trim()) body.column = { separator: d.separator, fields: structure.outCols.trim() }
+  if (structure.output !== 'one') Object.assign(body, { each: true, each_mode: structure.output, name_suffix: t('structure.suffix') })
+  return body
+}
 
 // -- split -----------------------------------------------------------------------------------
 
@@ -208,6 +261,9 @@ const statsResult = computed(() => (statsJob.value?.state === 'succeeded' ? stat
 
 const canStart = computed(() => {
   if (busy.value) return false
+  if (tool.value === 'structure') {
+    return !detecting.value && !!detected.value?.found && (structure.output !== 'one' || !badName(structure.name))
+  }
   if (tool.value === 'merge' && merge.checkFormat === 'regex' && !merge.checkPattern) return false
   if (tool.value === 'merge') return (merge.output !== 'one' || !badName(merge.name)) && (!merge.column || !!separator.value)
   if (tool.value === 'split') {
@@ -231,6 +287,8 @@ async function submit() {
     if (tool.value === 'merge') {
       remember()
       await props.action('merge', mergeBody())
+    } else if (tool.value === 'structure') {
+      await props.action('merge', structureBody())
     } else if (tool.value === 'split') {
       const body: Record<string, unknown> = { path: single.value!.path, by: split.by, name: split.name.trim() }
       if (split.by === 'rule') {
@@ -294,6 +352,7 @@ const toolPresets = computed(() => presets.value.filter((p) => p.tool === tool.v
 const NOT_KEPT = new Set(['name', 'saveName', 'target'])
 function formsOf(k: TextTool): Record<string, unknown>[] {
   if (k === 'merge') return [merge]
+  if (k === 'structure') return [structure]
   if (k === 'split') return [split]
   if (k === 'compare') return [compare, compareKey]
   if (k === 'join') return [joining]
@@ -541,6 +600,60 @@ const title = computed(() => (single.value ? t('textTools.titleOne', { name: sin
             </div>
           </details>
           <p v-if="merge.output === 'one'" class="hint-text">{{ t('merge.hint') }}</p>
+        </template>
+
+        <template v-else-if="tool === 'structure'">
+          <div class="tt-row">
+            <label class="label" for="tt-st-sep">{{ t('textTools.separator') }}</label>
+            <select id="tt-st-sep" v-model="structure.sepChoice" class="select" style="width: auto">
+              <option value="auto">{{ t('structure.auto') }}</option>
+              <option v-for="s in SEPARATORS" :key="s" :value="s">{{ separatorLabel(s) }}</option>
+              <option value="custom">{{ t('textTools.custom') }}</option>
+            </select>
+            <input v-if="structure.sepChoice === 'custom'" v-model="structure.customSep" class="input tt-short" maxlength="20" :aria-label="t('textTools.separator')" @change="detect" />
+            <button type="button" class="btn btn-sm btn-ghost" :disabled="detecting" @click="detect">{{ detecting ? t('structure.detecting') : t('structure.again') }}</button>
+          </div>
+          <div v-if="detectError" class="error-text" role="alert">{{ detectError }}</div>
+          <div v-else-if="detected" class="stack" style="gap: 6px">
+            <p v-if="detected.found" class="tt-found">
+              {{ t('structure.found', { sep: sepName(detected.separator), n: detected.columns, matching: formatCount(detected.matching), lines: formatCount(detected.lines), pct: pct(detected.share) }) }}
+            </p>
+            <p v-else class="error-text" role="alert">
+              {{ detected.unsure ? t('structure.unsure', { sep: sepName(detected.separator), n: detected.columns, pct: pct(detected.share) }) : detected.separator ? t('structure.notFound', { sep: sepName(detected.separator), n: detected.columns, pct: pct(detected.share) }) : t('structure.nothing') }}
+            </p>
+            <div v-if="detected.samples.length" class="table-wrap">
+              <table class="table tt-sample">
+                <thead><tr><th v-for="(type, i) in detected.types" :key="i">{{ t('structure.column', { n: i + 1 }) }} · {{ t(`structure.type.${type}` as Key) }}</th></tr></thead>
+                <tbody><tr v-for="(row, r) in detected.samples" :key="r"><td v-for="(cell, i) in row" :key="i" class="ellipsis">{{ cell }}</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+          <template v-if="detected?.found">
+            <fieldset class="choice">
+              <legend class="label">{{ t('structure.mode') }}</legend>
+              <label><input v-model="structure.mode" type="radio" value="keep" />{{ t('structure.keep', { n: detected.columns }) }}</label>
+              <label><input v-model="structure.mode" type="radio" value="drop" />{{ t('structure.drop', { n: detected.columns }) }}</label>
+            </fieldset>
+            <label class="option-row"><input v-model="structure.typed" type="checkbox" />{{ t('structure.typed') }}</label>
+            <div v-if="structure.mode === 'keep'" class="field">
+              <label for="tt-st-cols">{{ t('structure.outCols') }}</label>
+              <input id="tt-st-cols" v-model="structure.outCols" class="input" :placeholder="t('structure.outColsPlaceholder')" autocomplete="off" />
+              <span class="hint">{{ t('structure.outColsHint') }}</span>
+            </div>
+            <label class="option-row"><input v-model="structure.dedupe" type="checkbox" />{{ t('merge.dedupe') }}</label>
+            <fieldset class="choice">
+              <legend class="label">{{ t('merge.output') }}</legend>
+              <label><input v-model="structure.output" type="radio" value="one" />{{ single ? t('merge.outputCopy') : t('merge.outputOne') }}</label>
+              <label v-if="!single"><input v-model="structure.output" type="radio" value="new" />{{ t('merge.outputEach') }}</label>
+              <label><input v-model="structure.output" type="radio" value="replace" />{{ single ? t('merge.outputReplaceOne') : t('merge.outputReplace') }}</label>
+            </fieldset>
+            <div v-if="structure.output === 'one'" class="field">
+              <label for="tt-st-name">{{ t('merge.name') }}</label>
+              <input id="tt-st-name" v-model="structure.name" class="input" autocomplete="off" spellcheck="false" />
+            </div>
+            <p v-else class="hint-text">{{ t(structure.output === 'new' ? 'merge.eachHint' : 'merge.replaceHint', { suffix: t('structure.suffix') }) }}</p>
+          </template>
+          <p class="hint-text">{{ t('structure.hint') }}</p>
         </template>
 
         <template v-else-if="tool === 'split'">

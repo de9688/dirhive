@@ -962,3 +962,84 @@ def count_lines(ctx: JobContext, params: dict) -> dict:
         "top": [[text[:300], n] for n, text in best], "encodings": stats.encodings,
         "skipped": stats.skipped, "skipped_count": stats.skipped_count,
     }
+
+
+
+# -- finding the structure of lines ----------------------------------------------------------
+
+DETECT_LINES = 5000  # lines read to find the structure
+DETECT_BYTES = 8 * 1024 * 1024
+DETECT_SEPARATORS = ("----", "|", "\t", ";", ",", ":", " ")
+DETECT_SHARE = 0.6  # lines that must have the structure for it to count as found
+# When every column is plain text (words of a sentence look like that too), found on its
+# own only with this many; never with spaces, which any sentence has.
+DETECT_SHARE_TEXT = 0.9
+# Column types guessed, the first that most values have.
+_GUESSES = ("email", "url", "address", "ipv4", "date", "mobile_cn", "integer", "number", "phone")
+
+
+def guess_type(values: list[str]) -> str:
+    values = [v.strip() for v in values if v.strip()]
+    if not values:
+        return "text"
+    for fmt in _GUESSES:
+        rx = tm.FORMATS[fmt]
+        if sum(tm._value_ok(v, fmt, rx) for v in values) >= 0.8 * len(values):
+            return fmt
+    return "text"
+
+
+def _shape(lines: list[str], separator: str) -> dict:
+    counts: dict[int, int] = {}
+    for line in lines:
+        n = len(line.split(separator))
+        counts[n] = counts.get(n, 0) + 1
+    columns, matching = max(((n, c) for n, c in counts.items() if n >= 2), key=lambda x: (x[1], x[0]),
+                            default=(1, 0))
+    return {"separator": separator, "columns": columns, "matching": matching,
+            "share": round(matching / len(lines), 4) if lines else 0.0}
+
+
+def detect_structure(adapter, files: list[tuple[str, int]], separator: str | None = None) -> dict:
+    """The separator and number of columns most of the first lines of ``files`` have, how
+    many lines have them, some of them split up and a guess of each column's type. With
+    ``separator`` only that one is tried. ``found`` is False when too few lines fit, and
+    (``unsure``) when found by itself in columns of plain text only, which might be words."""
+    stats = tm.Stats()
+    read = 0
+    lines: list[str] = []
+
+    def on_bytes(n: int) -> None:
+        nonlocal read
+        read += n
+
+    for _header, line in tm._lines(adapter, files, stats, headers=False, on_bytes=on_bytes, check=lambda: None):
+        line = line.strip()
+        if line:
+            lines.append(line)
+        if len(lines) >= DETECT_LINES or read >= DETECT_BYTES:
+            break
+    tried = [_shape(lines, sep) for sep in ((separator,) if separator else DETECT_SEPARATORS)]
+    tried = [t for t in tried if t["matching"]]
+    best = None
+    if tried:
+        top = max(t["share"] for t in tried)
+        # Of the separators about as good as the best, the one giving the most columns
+        # ("https://a.com|user|pw" has one ":" in every line too, but "|" gives 3 columns).
+        best = max((t for t in tried if t["share"] >= top - 0.05), key=lambda t: (t["columns"], t["share"]))
+    out: dict = {"lines": len(lines), "files": stats.files, "skipped": stats.skipped[:20],
+                 "candidates": sorted(tried, key=lambda t: -t["share"])[:5], "found": False,
+                 "separator": None, "columns": 0, "matching": 0, "share": 0.0, "samples": [], "types": [],
+                 "unsure": False}
+    if best is None:
+        return out
+    fitting = [line.split(best["separator"]) for line in lines
+               if len(line.split(best["separator"])) == best["columns"]]
+    types = [guess_type([row[i] for row in fitting[:500]]) for i in range(best["columns"])]
+    enough = best["share"] >= DETECT_SHARE
+    plain = all(t == "text" for t in types)
+    strict = best["share"] >= DETECT_SHARE_TEXT and best["separator"] != " "
+    found = enough if separator or not plain else strict
+    out.update(best, found=found, unsure=enough and not found, types=types,
+               samples=[[part[:200] for part in row] for row in fitting[:5]])
+    return out
