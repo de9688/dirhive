@@ -483,8 +483,10 @@ folder of the first path) with `newline` `lf` (default) or `crlf`; a taken name 
 number and nothing is replaced. `dedupe` (default true) keeps the first copy of each line,
 `ignore_case` compares without case, `trim` removes spaces at both ends of each line,
 `drop_empty` removes empty lines, `headers` starts each file's part with
-`==> path <==`. Line order is kept. Large inputs are deduplicated through bucket files in
-the data folder, which needs about twice the input size free. The result has `path`,
+`==> path <==`. Line order is kept. Large inputs (more than 64 MB) are cut into pieces
+read by several helper processes at once (`DIRHIVE_TEXT_WORKERS`), with work files in the
+data folder, which needs about four times the input size free (six when sorting); the
+new file is the same as with one process. The result has `path`,
 `files`, `lines_in`, `lines_out`, `duplicates`, `empty`, `encodings` and `skipped`.
 
 Each line can also go through these steps, in this order (any that are left out are not
@@ -533,7 +535,7 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
 - `sort`: `asc` or `desc`, after the repeats are removed; `sort_numeric` puts lines that
   start with a number first, by its value; `ignore_case` also applies. `shuffle` puts the
   lines in a random order instead. There are no `headers` when sorting or shuffling. Large
-  inputs are sorted in runs on disk and merged, or shuffled through bucket files.
+  inputs are cut into ranges of the order, each sorted (or shuffled) by its own process.
 - `prefix`, `suffix`: put before and after every line as it is written (at most 1000
   characters, no line breaks).
 

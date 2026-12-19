@@ -39,8 +39,9 @@ Small inputs are deduplicated and sorted in memory. Larger ones are spread over 
 files by a hash of each line, each bucket is deduplicated on its own and the buckets are
 merged back in the original order; sorting goes through sorted runs merged at the end and
 shuffling through bucket files each line goes to at random, so memory stays bounded
-whatever the size. texttools.py builds splitting, comparing and
-counting on the same pieces.
+whatever the size. When helper processes can be used (textparallel.py), large inputs go
+there instead: the same steps on pieces of the files at once, the same file written.
+texttools.py builds splitting, comparing and counting on the same pieces.
 """
 
 from __future__ import annotations
@@ -753,6 +754,13 @@ def tmp_space(ctx: JobContext, dest: str, needed: int) -> None:
                         "this much text", "not_enough_space", 507)
 
 
+def tmp_needed(total: int, deduping: bool, sorting: bool) -> int:
+    """About how many bytes of work files a large merge writes: its lines once, the key of
+    each line when removing repeats, and the lines once more (with their sort keys) when
+    sorting; the pieces written out before they are copied to the new file."""
+    return total * (2 + 2 * deduping + 2 * sorting)
+
+
 def dest_space(adapter: StorageAdapter, dest: str, needed: int) -> None:
     free = adapter.free_space(dest)
     if free is not None and needed > free - 64 * 1024 * 1024:
@@ -796,6 +804,10 @@ def _tidy(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]]
           stats: Stats, out, workdir: str, on_bytes, headers: bool) -> int:
     """Read ``files`` through every step into ``out`` (anything with write(bytes)); the
     number of lines written."""
+    from . import textparallel
+
+    if textparallel.can_run(ctx, adapter, total):
+        return textparallel.tidy(ctx, adapter, files, total, params, stats, out, workdir, on_bytes, headers)
     sorting = params.get("sort") in ("asc", "desc", "shuffle")
     step = line_steps(params, stats)
 
@@ -852,7 +864,7 @@ def merge(ctx: JobContext, params: dict) -> dict:
     sorting = params.get("sort") in ("asc", "desc", "shuffle")
     deduping = bool(params.get("dedupe", True))
     if total > MEMORY_LIMIT:
-        tmp_space(ctx, dest, total * (2 * deduping + sorting))
+        tmp_space(ctx, dest, tmp_needed(total, deduping, sorting))
     headers = bool(params.get("headers")) and not sorting
 
     stats = Stats()
@@ -943,7 +955,8 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
         try:
             dest_space(adapter, folder, size)
             if size > MEMORY_LIMIT:
-                tmp_space(ctx, folder, size * 3)
+                tmp_space(ctx, folder, tmp_needed(size, bool(params.get("dedupe", True)),
+                                                  params.get("sort") in ("asc", "desc", "shuffle")))
             before = adapter.stat(path)
             if replace:
                 staging, sfd = adapter.create_staging(folder)
