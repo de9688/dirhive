@@ -27,6 +27,11 @@ upgrades the database).
   "a field is not filled in correctly" (the API takes 1,000 paths a request): the page now
   sends them in parts of 1,000. Copying, a background job, takes up to 10,000 items, and a
   bigger selection is told so.
+- A folder loads all of itself without scrolling or a "Load more" button: the first 200
+  entries show at once and the rest follow in pages of 1,000, with a note of how many are
+  in so far. Ticking, select all, select by type, the tools and the selection's actions
+  wait until the whole folder is in, so "all" always means the whole folder. The rows are
+  drawn 500 at a time as the list is scrolled, so a folder of 50,000 entries stays quick.
 
 ### Archives and text files
 

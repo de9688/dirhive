@@ -31,7 +31,9 @@ import type { Entry, Job, Listing, OpResult } from '../types'
 import { addUploads, onUploaded, type PickedFile } from '../uploads'
 
 type SortKey = 'name' | 'size' | 'mtime'
-const PAGE = 200
+const PAGE = 200 // the first page, so the folder shows at once
+const MORE = 1000 // the rest of the folder loads by itself, in bigger pages
+const SHOW_STEP = 500 // rows put on the page at a time, as the user scrolls
 
 const route = useRoute()
 const router = useRouter()
@@ -69,7 +71,6 @@ const cleaning = ref<Entry | null>(null)
 const merging = ref<Entry[] | null>(null)
 const mergingLeftOut = ref(0)
 const pickingByType = ref(false)
-const loadingAll = ref(false)
 const pickTypesInitial = localStorage.getItem('dirhive.pickTypes') ?? 'txt'
 const packing = ref<Entry[] | null>(null)
 const adding = ref<Entry[] | null>(null)
@@ -96,58 +97,94 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const folderInput = ref<HTMLInputElement | null>(null)
 const observer = shallowRef<IntersectionObserver | null>(null)
 
+// The whole folder is loaded before anything can be ticked: a selection of part of it
+// would act on less than the user sees as "all".
+const restFailed = ref(false)
+const complete = computed(() => !cursor.value && !loading.value && !loadError.value)
+// Every entry is in memory; only the first rows are drawn, more as the user scrolls.
+const shown = ref(SHOW_STEP)
+const visible = computed(() => items.value.slice(0, shown.value))
+let rest: Promise<void> = Promise.resolve()
+
 const selectedEntries = computed(() => items.value.filter((e) => selected.value.has(e.path)))
 const single = computed(() => (selectedEntries.value.length === 1 ? selectedEntries.value[0] : null))
 const allSelected = computed(() => items.value.length > 0 && selected.value.size === items.value.length)
 
-async function load(more = false) {
-  const gen = more ? generation : ++generation
-  if (!more) {
-    cursor.value = null
-    loadError.value = null
-  }
+/** Load the folder: its first page, then (by itself) the rest. Resolves once all of it is in. */
+async function load() {
+  const gen = ++generation
+  cursor.value = null
+  loadError.value = null
+  restFailed.value = false
   loading.value = true
   try {
     const page = await api.get<Listing>(`/locations/${locationId.value}/entries`, {
-      path: path.value, sort: sort.value, order: order.value, limit: PAGE, cursor: more ? cursor.value : undefined,
+      path: path.value, sort: sort.value, order: order.value, limit: PAGE,
     })
     if (gen !== generation) return
     parent.value = page.parent
-    items.value = more ? [...items.value, ...page.items] : page.items
+    items.value = page.items
     cursor.value = page.next_cursor
-    if (!more) void reveal(gen)
   } catch (e) {
     if (gen !== generation) return
-    if (!more) {
-      items.value = []
-      parent.value = null
-    }
+    items.value = []
+    parent.value = null
     if (e instanceof ApiError) loadError.value = e
     else notifyError(e)
+    return
   } finally {
     if (gen === generation) loading.value = false
   }
+  rest = loadRest(gen)
+  void reveal(gen)
+  await rest
+}
+
+/** Fetch the pages after the first one, one after another, until the folder is complete. */
+async function loadRest(gen: number) {
+  restFailed.value = false
+  while (cursor.value && gen === generation) {
+    loading.value = true
+    try {
+      const page = await api.get<Listing>(`/locations/${locationId.value}/entries`, {
+        path: path.value, sort: sort.value, order: order.value, limit: MORE, cursor: cursor.value,
+      })
+      if (gen !== generation) return
+      items.value = items.value.concat(page.items)
+      cursor.value = page.next_cursor
+    } catch (e) {
+      if (gen !== generation) return
+      restFailed.value = true // the button below tries again
+      notifyError(e)
+      return
+    } finally {
+      if (gen === generation) loading.value = false
+    }
+    void fill()
+  }
+}
+
+function retryRest() {
+  rest = loadRest(generation)
 }
 
 /** Coming from search or the space page: select the named entry and scroll to it. */
 async function reveal(gen: number) {
   const name = typeof route.query.select === 'string' ? route.query.select : ''
   if (!name) return
-  for (let page = 0; page < 10 && gen === generation; page++) {
-    const found = items.value.find((e) => e.name === name)
-    if (found) {
-      selected.value = new Set([found.path])
-      await nextTick()
-      scroller.value?.querySelector(`[data-name="${CSS.escape(name)}"]`)?.scrollIntoView({ block: 'center' })
-      if (route.query.open === '1') {
-        // From the favourites or recent files: show the file, once.
-        router.replace({ query: { ...route.query, open: undefined } })
-        if (found.kind === 'file') show(found)
-      }
-      return
-    }
-    if (!cursor.value) return
-    await load(true)
+  await rest // the entry may be on any page; it is ticked once the whole folder is in
+  if (gen !== generation || route.query.select !== name) return
+  const index = items.value.findIndex((e) => e.name === name)
+  if (index < 0) return
+  const found = items.value[index]
+  if (index >= shown.value) shown.value = index + SHOW_STEP
+  selected.value = new Set([found.path])
+  await nextTick()
+  scroller.value?.querySelector(`[data-name="${CSS.escape(name)}"]`)?.scrollIntoView({ block: 'center' })
+  if (route.query.open === '1') {
+    // From the favourites or recent files: show the file, once.
+    router.replace({ query: { ...route.query, open: undefined } })
+    if (found.kind === 'file') show(found)
   }
 }
 
@@ -155,6 +192,7 @@ function reset() {
   selected.value = new Set()
   previewing.value = null
   lastClicked = -1
+  shown.value = SHOW_STEP
   scroller.value?.scrollTo({ top: 0 })
   void load()
 }
@@ -162,7 +200,7 @@ function reset() {
 watch([locationId, path], reset)
 // Already in the folder, and asked to show something in it (from favourites or recent files).
 watch(() => route.query.select, (name) => {
-  if (name && !loading.value) void reveal(generation)
+  if (name) void reveal(generation)
 })
 watch([sort, order], () => {
   localStorage.setItem('dirhive.sort', JSON.stringify({ sort: sort.value, order: order.value }))
@@ -220,6 +258,10 @@ async function refreshFolder() {
 // -- selection -------------------------------------------------------------------
 
 function toggle(entry: Entry, index: number, event: MouseEvent) {
+  if (!complete.value) {
+    event.preventDefault()
+    return
+  }
   const next = new Set(selected.value)
   if (event.shiftKey && lastClicked >= 0) {
     const [a, b] = [Math.min(lastClicked, index), Math.max(lastClicked, index)]
@@ -231,23 +273,17 @@ function toggle(entry: Entry, index: number, event: MouseEvent) {
 }
 
 function toggleAll() {
+  if (!complete.value) return
   selected.value = allSelected.value ? new Set() : new Set(items.value.map((e) => e.path))
 }
 
-const MAX_SELECT = 100_000
-
-/** Load the rest of the folder (the list shows it page by page), then select what matches. */
-async function selectEverything(match: (e: Entry) => boolean = () => true) {
-  loadingAll.value = true
-  try {
-    const gen = generation
-    while (cursor.value && items.value.length < MAX_SELECT && gen === generation) await load(true)
-    if (gen !== generation) return
-    selected.value = new Set(items.value.filter(match).map((e) => e.path))
-    if (!selected.value.size) notify(t('files.noneMatch'), 'info')
-  } finally {
-    loadingAll.value = false
-  }
+/** Select what matches in the folder, once all of it has loaded. */
+async function selectEverything(match: (e: Entry) => boolean) {
+  const gen = generation
+  await rest
+  if (gen !== generation || !complete.value) return
+  selected.value = new Set(items.value.filter(match).map((e) => e.path))
+  if (!selected.value.size) notify(t('files.noneMatch'), 'info')
 }
 
 async function selectByType(value: string) {
@@ -262,6 +298,8 @@ function onKey(event: KeyboardEvent) {
   // Typing in a text field is not a command; a ticked checkbox keeps focus, and that is fine.
   if (dialog.value || editing.value || previewing.value !== null || archiveOpen.value || extracting.value || cleaning.value || merging.value || packing.value || adding.value || converting.value || pickingByType.value || archiveRemove.value || archiveRename.value || target.closest('input:not([type=checkbox]), textarea, select, [contenteditable]')) return
   if (event.key === 'Escape') selected.value = new Set()
+  else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a' && items.value.length && !complete.value) event.preventDefault()
+  else if (!complete.value) return
   else if ((event.key === 'Delete' || event.key === 'Backspace') && selected.value.size && canWrite.value) dialog.value = 'trash'
   else if (event.key === 'F2' && single.value && canWrite.value) openRename()
   else if (event.key === 'F2' && selected.value.size > 1 && canWrite.value) dialog.value = 'batchRename'
@@ -584,6 +622,7 @@ const textItems = computed<ToolItem[]>(() => TEXT_TOOLS.map((tab) => ({
 const allTools = computed(() => [...textItems.value, ...archiveItems.value])
 
 function runTool(key: string) {
+  if (!complete.value) return
   const [kind, name] = key.split(':')
   if (kind === 'text') {
     textStart.value = name as TextTool
@@ -631,7 +670,7 @@ function dropPickedTool() {
 }
 
 function startPickedTool() {
-  if (!pickedTool.value || pickedBlocked.value) return
+  if (!pickedTool.value || pickedBlocked.value || !complete.value) return
   runTool(pickedTool.value)
   dropPickedTool()
 }
@@ -768,14 +807,25 @@ const stopUploads = onUploaded((locId, dir) => {
   reloadTimer = window.setTimeout(() => void afterChange(), 700)
 })
 
-// -- infinite scroll ----------------------------------------------------------------
+// -- drawing more rows as the user scrolls ----------------------------------------
+
+/** Draw more of the loaded rows while the end of the list is (nearly) in view. */
+async function fill() {
+  for (let i = 0; i < 400 && shown.value < items.value.length; i++) {
+    const end = sentinel.value?.getBoundingClientRect().top ?? Infinity
+    const bottom = scroller.value?.getBoundingClientRect().bottom ?? 0
+    if (end > bottom + 400) return
+    shown.value += SHOW_STEP
+    await nextTick()
+  }
+}
 
 onMounted(() => {
   document.addEventListener('keydown', onKey)
   if (folderInput.value) folderInput.value.webkitdirectory = true
   observer.value = new IntersectionObserver(
     (entries) => {
-      if (entries.some((e) => e.isIntersecting) && cursor.value && !loading.value) void load(true)
+      if (entries.some((e) => e.isIntersecting)) void fill()
     },
     { root: scroller.value, rootMargin: '400px' },
   )
@@ -828,10 +878,11 @@ function goUp() {
       <router-link class="btn icon-btn" :title="t('nav.space')" :to="{ name: 'space', params: { id: locationId, path: segments } }">
         <Icon name="pie" :size="17" />
       </router-link>
-      <button class="btn" :title="t('files.selectByType')" :disabled="!items.length" @click="pickingByType = true">
+      <button class="btn" :title="complete ? t('files.selectByType') : t('files.stillLoading')" :disabled="!items.length || !complete" @click="pickingByType = true">
         <Icon name="check" :size="17" />{{ t('files.selectByTypeShort') }}
       </button>
-      <ToolsMenu :label="t('tools.button')" icon="menu" :items="allTools" @pick="runTool" />
+      <ToolsMenu v-if="complete" :label="t('tools.button')" icon="menu" :items="allTools" @pick="runTool" />
+      <button v-else class="btn" disabled :title="t('files.stillLoading')"><Icon name="menu" :size="17" />{{ t('tools.button') }}</button>
       <button v-if="canRefresh" class="btn icon-btn" :title="t('files.refresh')" :disabled="!!job" @click="refreshFolder">
         <Icon name="refresh" :size="17" />
       </button>
@@ -890,11 +941,19 @@ function goUp() {
       </button>
     </div>
 
+    <div v-if="cursor && !loadError" class="notice">
+      <Icon name="refresh" :size="17" />
+      <div class="grow">
+        {{ t('files.loadingRest', { n: formatCount(items.length) }) }}
+      </div>
+      <button v-if="restFailed" class="btn btn-sm" @click="retryRest">{{ t('files.retryLoad') }}</button>
+    </div>
+
     <div v-if="selected.size" class="selection-bar">
       <strong>{{ t('files.selected', { n: selected.size }) }}</strong>
       <button class="btn btn-sm btn-ghost" @click="selected = new Set()">{{ t('files.clearSelection') }}</button>
-      <button v-if="allSelected && cursor" class="btn btn-sm btn-ghost" :disabled="loadingAll" @click="selectEverything()">{{ loadingAll ? t('common.loading') : t('files.selectWholeFolder') }}</button>
       <span class="grow" />
+      <fieldset class="bar-actions" :disabled="!complete">
       <ToolsMenu v-if="canWrite && archiveItems.some((i) => !i.disabled)" small icon="archive" :label="t('tools.archiveMenu')" :items="archiveItems" @pick="runTool" />
       <ToolsMenu v-if="canWrite && mergeable" small icon="file" :label="t('textTools.button')" :items="textItems" @pick="runTool" />
       <button v-if="single && single.preview === 'text' && canWrite" class="btn btn-sm" @click="edit(single)"><Icon name="edit" :size="15" />{{ t('editor.edit') }}</button>
@@ -913,13 +972,14 @@ function goUp() {
         <button class="btn btn-sm" @click="dialog = 'move'"><Icon name="move" :size="15" />{{ t('files.moveTo') }}</button>
         <button class="btn btn-sm btn-danger" @click="dialog = 'trash'"><Icon name="trash" :size="15" />{{ t('files.trash') }}</button>
       </template>
+      </fieldset>
     </div>
 
     <div v-if="pickedTool" class="tool-banner">
       <Icon name="menu" :size="16" />
       <span>{{ pickedText }}</span>
       <span class="grow" />
-      <button class="btn btn-sm btn-primary" :disabled="!!pickedBlocked" :title="pickedBlocked || undefined" @click="startPickedTool">{{ t('toolbox.start') }}</button>
+      <button class="btn btn-sm btn-primary" :disabled="!!pickedBlocked || !complete" :title="(complete ? pickedBlocked : t('files.stillLoading')) || undefined" @click="startPickedTool">{{ t('toolbox.start') }}</button>
       <button class="btn btn-sm btn-ghost" @click="dropPickedTool">{{ t('toolbox.cancel') }}</button>
     </div>
 
@@ -947,7 +1007,7 @@ function goUp() {
 
     <template v-else-if="items.length && view === 'grid'">
       <div class="grid-bar">
-        <label class="check"><input type="checkbox" :checked="allSelected" @change="toggleAll" />{{ t('files.selectAll') }}</label>
+        <label class="check"><input type="checkbox" :checked="allSelected" :disabled="!complete" @change="toggleAll" />{{ t('files.selectAll') }}</label>
         <span class="grow" />
         <select class="select" :value="sort" :aria-label="t('files.sortBy')" @change="setSort(($event.target as HTMLSelectElement).value as SortKey)">
           <option value="name">{{ t('common.name') }}</option>
@@ -960,14 +1020,14 @@ function goUp() {
       </div>
       <div class="tiles">
         <div
-          v-for="(entry, index) in items"
+          v-for="(entry, index) in visible"
           :key="entry.id"
           class="tile"
           :class="{ selected: selected.has(entry.path) }"
           :data-name="entry.name"
           @click="openTile($event, entry, index)"
         >
-          <input type="checkbox" class="tile-check" :checked="selected.has(entry.path)" :aria-label="entry.name" @click="toggle(entry, index, $event)" />
+          <input type="checkbox" class="tile-check" :checked="selected.has(entry.path)" :disabled="!complete" :aria-label="entry.name" @click="toggle(entry, index, $event)" />
           <div class="tile-art"><FileIcon :entry="entry" :location-id="locationId" :size="entry.thumb ? 150 : 44" /></div>
           <router-link v-if="entry.kind === 'dir'" class="tile-name" :to="folderRoute(entry)" :title="entry.name">{{ entry.name }}</router-link>
           <a v-else-if="entry.kind === 'file'" class="tile-name" :href="downloadUrl(locationId, entry.path)" :title="entry.name" @click="openFile($event, entry)">{{ entry.name }}</a>
@@ -984,7 +1044,7 @@ function goUp() {
       <table class="table">
         <thead>
           <tr>
-            <th class="col-check"><input type="checkbox" :checked="allSelected" :aria-label="t('files.selected', { n: items.length })" @change="toggleAll" /></th>
+            <th class="col-check"><input type="checkbox" :checked="allSelected" :disabled="!complete" :aria-label="t('files.selected', { n: items.length })" @change="toggleAll" /></th>
             <th class="sortable" @click="setSort('name')">
               {{ t('common.name') }} <Icon v-if="sort === 'name'" :name="order === 'asc' ? 'up' : 'down'" :size="13" />
             </th>
@@ -998,9 +1058,9 @@ function goUp() {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="(entry, index) in items" :key="entry.id" :class="{ selected: selected.has(entry.path) }" :data-name="entry.name">
+          <tr v-for="(entry, index) in visible" :key="entry.id" :class="{ selected: selected.has(entry.path) }" :data-name="entry.name">
             <td class="col-check">
-              <input type="checkbox" :checked="selected.has(entry.path)" :aria-label="entry.name" @click="toggle(entry, index, $event)" />
+              <input type="checkbox" :checked="selected.has(entry.path)" :disabled="!complete" :aria-label="entry.name" @click="toggle(entry, index, $event)" />
             </td>
             <td>
               <div class="name-cell">
@@ -1029,9 +1089,6 @@ function goUp() {
           </tr>
         </tbody>
       </table>
-    </div>
-    <div v-if="cursor" style="text-align: center; margin-top: 12px">
-      <button class="btn" :disabled="loading" @click="load(true)">{{ t('common.loadMore') }}</button>
     </div>
     <div ref="sentinel" style="height: 1px" />
   </section>
@@ -1199,6 +1256,9 @@ function goUp() {
 </template>
 
 <style scoped>
+.bar-actions {
+  display: contents;
+}
 .tool-banner {
   display: flex;
   flex-direction: row;
