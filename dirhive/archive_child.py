@@ -13,9 +13,10 @@ The archive is the open file FD. ``list`` prints one JSON object per entry, then
 regular files and folders below the folder DEST_FD (never links or special files, never
 outside it), printing {"files": n, "bytes": n} now and then and a final summary; with
 ONLY_FD (an open file holding a JSON list of entry paths, as ``list`` prints them) only
-those entries. With ``workers=N`` (zip only) the folders and files are first made in
-the archive's order, empty, then N processes forked from this one fill the files at once,
-each with the archive opened again. ``rewrite`` writes a copy of the archive to the open file OUT_FD without
+those entries. With ``workers=N`` (zip, and tar that is not compressed) the folders and
+files are first made in the archive's order, empty, then N processes forked from this one
+fill the files at once, each with the archive opened again (a tar member is read from where
+its data starts). ``rewrite`` writes a copy of the archive to the open file OUT_FD without
 the entries listed in DROP_FD (zip: entries keep their compression method, names are
 stored as UTF-8; tar: COMPRESSION is "", gz, bz2 or xz), printing progress the same way.
 ``edit`` does the same with a plan (an open file holding JSON): {"drop": [entry paths],
@@ -26,6 +27,7 @@ must be regular files. Encrypted entries are reported as such and never opened.
 
 from __future__ import annotations
 
+import contextlib
 import heapq
 import json
 import os
@@ -86,16 +88,18 @@ def _zip_kind(info: zipfile.ZipInfo) -> str:
 
 
 def _members(fmt: str, fd: int):
-    """(path, kind, size, mtime, encrypted, opener) for every member, in archive order."""
+    """(path, kind, size, mtime, encrypted, opener, where) for every member, in archive
+    order; ``where`` is how a worker finds the member's data: its index (zip), or the offset
+    of its data in the file (tar; None for a sparse member)."""
     source = os.fdopen(fd, "rb", closefd=False)
     if fmt == "zip":
         archive = zipfile.ZipFile(source)
-        for info in archive.infolist():
+        for index, info in enumerate(archive.infolist()):
             # Zip keeps the local time of whoever made it, without a zone: shown as it is,
             # and set on extracted files as local time, as unzip does.
             mtime = datetime(*info.date_time).isoformat() if info.date_time[0] >= 1980 else None
             yield (zip_name(info), _zip_kind(info), info.file_size, mtime, bool(info.flag_bits & 0x1),
-                   lambda info=info: archive.open(info))
+                   lambda info=info: archive.open(info), index)
     else:
         with tarfile.open(fileobj=source, mode="r:*") as archive:
             for member in archive:
@@ -103,12 +107,13 @@ def _members(fmt: str, fd: int):
                         else "link" if member.issym() or member.islnk() else "special")
                 mtime = datetime.fromtimestamp(member.mtime, UTC).isoformat() if member.mtime else None
                 yield (member.name, kind, member.size if kind == "file" else 0, mtime, False,
-                       lambda member=member: archive.extractfile(member))
+                       lambda member=member: archive.extractfile(member),
+                       None if member.issparse() else member.offset_data)
 
 
 def cmd_list(fmt: str, fd: int, max_entries: int) -> None:
     out = sys.stdout
-    for count, (name, kind, size, mtime, encrypted, _) in enumerate(_members(fmt, fd)):
+    for count, (name, kind, size, mtime, encrypted, _, _where) in enumerate(_members(fmt, fd)):
         if count >= max_entries:
             out.write(json.dumps({"end": True, "truncated": True}) + "\n")
             return
@@ -118,7 +123,7 @@ def cmd_list(fmt: str, fd: int, max_entries: int) -> None:
 
 
 def cmd_read(fmt: str, fd: int, entry: str, max_bytes: int, partial: bool) -> int:
-    for name, kind, size, _mtime, encrypted, opener in _members(fmt, fd):
+    for name, kind, size, _mtime, encrypted, opener, _where in _members(fmt, fd):
         if name != entry and clean_path(name) != entry:
             continue
         if kind != "file":
@@ -183,8 +188,9 @@ def cmd_extract(fmt: str, fd: int, dest: int, max_file: int, only: set[str] | No
     skipped: list[tuple[int, str, str]] = []  # (order in the archive, path, why)
     skipped_count = 0
     last = 0.0
-    later: list[tuple[int, str, int, str | None]] = []  # files the workers fill: (order, path, size, mtime)
-    parallel = workers > 1 and fmt == "zip"
+    # Files the workers fill: (order, path, size, mtime, where).
+    later: list[tuple[int, str, int, str | None, int]] = []
+    parallel = workers > 1 and (fmt == "zip" or (fmt == "tar" and not _compressed(fd)))
 
     def skip(order: int, name: str, why: str) -> None:
         nonlocal skipped_count
@@ -196,7 +202,7 @@ def cmd_extract(fmt: str, fd: int, dest: int, max_file: int, only: set[str] | No
         nonlocal total
         total += n
 
-    for order, (name, kind, size, mtime, encrypted, opener) in enumerate(_members(fmt, fd)):
+    for order, (name, kind, size, mtime, encrypted, opener, where) in enumerate(_members(fmt, fd)):
         if only is not None and name not in only:
             continue
         path = clean_path(name)
@@ -225,8 +231,8 @@ def cmd_extract(fmt: str, fd: int, dest: int, max_file: int, only: set[str] | No
                 skip(order, path, "the archive has this name twice")
                 continue
             try:
-                if parallel:
-                    later.append((order, path, size, mtime))
+                if parallel and where is not None:
+                    later.append((order, path, size, mtime, where))
                 else:
                     _write_member(opener, wfd, mtime, count)
             finally:
@@ -244,7 +250,9 @@ def cmd_extract(fmt: str, fd: int, dest: int, max_file: int, only: set[str] | No
         os.close(cached)
     cache.clear()
     if later:
-        failed, failed_count, total = _fill(fd, dest, later, min(workers, len(later)), files - len(later), out)
+        failed, failed_count, written = _fill(fmt, fd, dest, later, min(workers, len(later)),
+                                              files - len(later), out)
+        total += written
         files -= failed_count
         skipped_count += failed_count
         skipped = sorted(skipped + failed)[:50]
@@ -253,7 +261,13 @@ def cmd_extract(fmt: str, fd: int, dest: int, max_file: int, only: set[str] | No
                          ensure_ascii=False) + "\n")
 
 
-def _fill(fd: int, dest: int, later: list, workers: int, files_before: int, out):
+def _compressed(fd: int) -> bool:
+    """True when the tar file is gzip, bzip2 or xz (one stream, read only from the start)."""
+    head = os.pread(fd, 6, 0)
+    return head.startswith((b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00"))
+
+
+def _fill(fmt: str, fd: int, dest: int, later: list, workers: int, files_before: int, out):
     """Fills the files of ``later`` (made empty) with ``workers`` forked processes, each
     given about the same number of bytes: (the first 50 that failed, as (order, path, why);
     how many failed; bytes written)."""
@@ -273,7 +287,7 @@ def _fill(fd: int, dest: int, later: list, workers: int, files_before: int, out)
             os.close(read_end)
             code = 0
             try:
-                _fill_some(fd, dest, sorted(share), write_end)
+                _fill_some(fmt, fd, dest, sorted(share), write_end)
             except BaseException as exc:  # reported to the parent, which stops
                 with open(write_end, "w", closefd=False) as w:
                     w.write(json.dumps({"fatal": f"{type(exc).__name__}: {exc}"}) + "\n")
@@ -324,21 +338,43 @@ def _fill(fd: int, dest: int, later: list, workers: int, files_before: int, out)
     return sorted(failed)[:50], failed_count, total
 
 
-def _fill_some(fd: int, dest: int, share: list, write_end: int) -> None:
+def _fill_some(fmt: str, fd: int, dest: int, share: list, write_end: int) -> None:
     src = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_CLOEXEC)  # an offset of its own
     with open(write_end, "w", closefd=False) as w:
-        _fill_into(src, dest, share, w)
+        _fill_into(fmt, src, dest, share, w)
 
 
-def _fill_into(src: int, dest: int, share: list, w) -> None:
+class _Range:
+    """``size`` bytes of the file ``fd`` from ``offset``, read as a file (a tar member)."""
+
+    def __init__(self, fd: int, offset: int, size: int):
+        self.fd, self.offset, self.left = fd, offset, size
+
+    def read(self, n: int) -> bytes:
+        data = os.pread(self.fd, min(n, self.left), self.offset) if self.left > 0 else b""
+        if not data and self.left > 0:
+            raise tarfile.ReadError("unexpected end of data")
+        self.offset += len(data)
+        self.left -= len(data)
+        return data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+
+def _fill_into(fmt: str, src: int, dest: int, share: list, w) -> None:
     cache: dict[str, int] = {}
     failed: list = []
     failed_count = 0
     sent_files = sent_bytes = 0
     last = time.monotonic()
-    with os.fdopen(src, "rb") as source, zipfile.ZipFile(source) as archive:
-        infos = archive.infolist()
-        for order, path, _size, mtime in share:
+    with os.fdopen(src, "rb") as source, \
+            (zipfile.ZipFile(source) if fmt == "zip" else contextlib.nullcontext()) as archive:
+        infos = archive.infolist() if fmt == "zip" else []
+        for order, path, size, mtime, where in share:
             parts = path.split("/")
             try:
                 parent = _open_dirs(dest, parts[:-1], cache)
@@ -347,7 +383,9 @@ def _fill_into(src: int, dest: int, share: list, w) -> None:
                     def count(n: int) -> None:
                         nonlocal sent_bytes
                         sent_bytes += n
-                    _write_member(lambda i=infos[order]: archive.open(i), wfd, mtime, count)
+                    opener = (lambda i=infos[where]: archive.open(i)) if fmt == "zip" else \
+                        (lambda o=where, n=size: _Range(src, o, n))
+                    _write_member(opener, wfd, mtime, count)
                 finally:
                     os.close(wfd)
                 sent_files += 1

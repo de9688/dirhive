@@ -53,7 +53,10 @@ upgrades the database).
   folders and files are first made, empty, in the archive's order (so names that repeat or
   are unsafe are dealt with as before), then the processes each write a share of them
   (1.4 GB in 2,012 files: 7.6 s to 1.5 s, the same files). One very large file is still
-  read by one process. tar, 7z, RAR and encrypted zips are extracted as before.
+  read by one process. An uncompressed tar is extracted the same way, each member read
+  from where its data starts (1.4 GB: 3–4 s to 0.6 s). Compressed tars (.tar.gz, .tar.bz2,
+  .tar.xz) are one stream that can only be read from the start, and are extracted as
+  before; so are 7z, RAR and encrypted zips.
 - A **Toolbox** page in the left menu lists every text and archive tool with what it does
   and what it works on; picking one opens the file page with a banner saying what to tick,
   and starts the tool from there.

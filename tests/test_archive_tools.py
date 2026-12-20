@@ -232,11 +232,51 @@ def _tree(folder):
     return out
 
 
-@pytest.mark.filterwarnings("ignore:Duplicate name")
-def test_extract_zip_same_with_several_processes(client, db, settings, box, monkeypatch):
-    import dataclasses
+def _tricky(path, fmt: str) -> None:
+    """An archive of 60 files in 7 folders, an empty folder and file, a name twice, ``../``,
+    a file and a folder of one name, and a symbolic link."""
     import random
     import stat as st
+    import tarfile
+    import time
+    import io
+
+    rng = random.Random(3)
+    entries = [(f"d{i % 7}/f{i}.txt", rng.randbytes(rng.randint(0, 50000)) if i % 3
+                else b"line\n" * rng.randint(1, 9000), 1672628646 + i * 86400 * 30) for i in range(60)]
+    entries += [("empty/", None, 0), ("zero.txt", b"", 0), ("d1/f1.txt", b"the same name again", 0),
+                ("../escape.txt", b"no", 0), ("clash", b"a file", 0), ("clash/below.txt", b"under a file", 0)]
+    if fmt == "zip":
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, data, mtime in entries:
+                info = zipfile.ZipInfo(name, date_time=time.localtime(mtime or 1672628646)[:6])
+                info.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(info, data or b"")
+            link = zipfile.ZipInfo("link")
+            link.create_system = 3
+            link.external_attr = (st.S_IFLNK | 0o777) << 16
+            z.writestr(link, "/etc/passwd")
+        return
+    with tarfile.open(path, "w:gz" if fmt == "tar.gz" else "w") as t:
+        for name, data, mtime in entries:
+            info = tarfile.TarInfo(name.rstrip("/"))
+            info.mtime = mtime or 1672628646
+            if data is None:
+                info.type = tarfile.DIRTYPE
+                t.addfile(info)
+            else:
+                info.size = len(data)
+                t.addfile(info, io.BytesIO(data))
+        link = tarfile.TarInfo("link")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "/etc/passwd"
+        t.addfile(link)
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name")
+@pytest.mark.parametrize("fmt", ["zip", "tar", "tar.gz"])
+def test_extract_same_with_several_processes(client, db, settings, box, monkeypatch, fmt):
+    import dataclasses
 
     from dirhive import archives
 
@@ -248,29 +288,14 @@ def test_extract_zip_same_with_several_processes(client, db, settings, box, monk
         argvs.extend(argv)
         return real(argv, **kw)
     monkeypatch.setattr(archives.limits, "stream", stream)
-    rng = random.Random(3)
-    path = box / "many.zip"
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-        for i in range(60):
-            info = zipfile.ZipInfo(f"d{i % 7}/f{i}.txt", date_time=(2023, 1 + i % 12, 2, 3, 4, 6))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            z.writestr(info, rng.randbytes(rng.randint(0, 50000)) if i % 3 else b"line\n" * rng.randint(1, 9000))
-        z.writestr("empty/", b"")
-        z.writestr("zero.txt", b"")
-        z.writestr("d1/f1.txt", b"the same name again")
-        z.writestr("../escape.txt", b"no")
-        z.writestr("clash", b"a file")
-        z.writestr("clash/below.txt", b"cannot go under a file")
-        link = zipfile.ZipInfo("link")
-        link.create_system = 3
-        link.external_attr = (st.S_IFLNK | 0o777) << 16
-        z.writestr(link, "/etc/passwd")
+    name = f"many.{fmt}"
+    _tricky(box / name, fmt)
     c, loc = client
     c.post(f"/api/locations/{loc}/index")
     Worker(db, settings).run_until_idle()
     got = {}
     for workers in (1, 3):
-        r = c.post(f"/api/locations/{loc}/extract", json={"path": "many.zip", "into_folder": True})
+        r = c.post(f"/api/locations/{loc}/extract", json={"path": name, "into_folder": True})
         assert r.status_code == 202, r.text
         Worker(db, dataclasses.replace(settings, text_workers=workers)).run_until_idle()
         job = c.get(f"/api/jobs/{r.json()['id']}").json()
@@ -281,5 +306,6 @@ def test_extract_zip_same_with_several_processes(client, db, settings, box, monk
     for name in ("target", "created", "renamed"):  # the second goes next to the first
         one.pop(name), many.pop(name)
     assert one == many
-    assert [a for a in argvs if a.startswith("workers=")] == ["workers=3"]
+    # A compressed tar is one stream, read from the start: extracted as before.
+    assert [a for a in argvs if a.startswith("workers=")] == ([] if fmt == "tar.gz" else ["workers=3"])
     assert sorted(p for p, _ in one["skipped"]) == ["../escape.txt", "clash/below.txt", "d1/f1.txt", "link"]

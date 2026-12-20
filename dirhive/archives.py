@@ -806,7 +806,8 @@ def _extraction_problems(result: limits.Result, path: str, password: str | None)
             if line.strip().startswith("ERROR")][:20]
 
 
-PARALLEL_BYTES = 64 * 1024 * 1024  # zips with more than this to extract are filled by several processes
+# zips and plain tars with more than this to extract are filled by several processes
+PARALLEL_BYTES = 64 * 1024 * 1024
 
 
 def _run_extraction(ctx: JobContext, opened: _Opened, listing: Listing, out_fd: int, *, only: bool,
@@ -841,7 +842,8 @@ def _run_extraction(ctx: JobContext, opened: _Opened, listing: Listing, out_fd: 
         with _path_list(settings, wanted) as list_fd:
             if list_fd is not None:
                 argv.append(str(list_fd))
-            if archive.format == "zip" and total > PARALLEL_BYTES and len(files) > 1:
+            if total > PARALLEL_BYTES and len(files) > 1 and (
+                    archive.format == "zip" or (archive.format == "tar" and not tar_compression(archive.first))):
                 from .textparallel import workers_for
 
                 count = min(workers_for(settings), len(files))
