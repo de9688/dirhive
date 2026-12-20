@@ -41,6 +41,14 @@ upgrades the database).
   By a rule, a file of more than 64 MB is sorted into its groups by several processes
   (1 GB by first letter: 182 s to 11 s; by domain: 106 s to 8 s). The files made are the
   same as before.
+- Packing a zip archive of more than 64 MB is done by several processes: each file is cut
+  into 8 MB parts, deflated at the same time, and put together into one stream per file
+  (1.25 GB: 61 s to 4 s, the archive about 3% larger). A file that changes while it is
+  packed makes the job fail instead of giving a broken archive. Stored zips (level 0),
+  encrypted zips and 7z are made as before.
+- A duplicate scan with many files (or bytes) to read hashes them in several processes,
+  some files at a time (40,000 files, 8.9 GB read: 30 s to 9 s). The duplicates found
+  are the same.
 - A **Toolbox** page in the left menu lists every text and archive tool with what it does
   and what it works on; picking one opens the file page with a banner saying what to tick,
   and starts the tool from there.

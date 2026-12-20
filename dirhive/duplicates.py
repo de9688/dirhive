@@ -8,6 +8,10 @@ and only files whose quick hash matches another's are read completely. Hard link
 file count as one copy. Hashes are kept and reused while a file's size, modification
 time and inode stay the same, so a second scan reads only what changed.
 
+When there are many files (or bytes) to read in a location on this server, they are
+hashed by helper processes, as many as the text tools use (textparallel,
+``DIRHIVE_TEXT_WORKERS``), each given some files at a time.
+
 Removing duplicates compares the files byte by byte again first, then moves the extra
 copies to the trash, or replaces them with hard links to the copy that is kept.
 """
@@ -100,6 +104,111 @@ def full_hash(handle, check: Callable[[], None], count: Callable[[int], None]) -
     return digest.hexdigest()
 
 
+class _File:
+    __slots__ = ("inode", "mtime_ns", "path", "size")
+
+    def __init__(self, path: str, size: int, mtime_ns: int, inode: int):
+        self.path, self.size, self.mtime_ns, self.inode = path, size, mtime_ns, inode
+
+
+def _adder(box: list[int]) -> Callable[[int], None]:
+    def add(n: int) -> None:
+        box[0] += n
+    return add
+
+
+def hash_files(adapter: StorageAdapter, files: list, quick: bool,
+               check: Callable[[], None] = lambda: None) -> list[tuple[str, object, int]]:
+    """For each (path, size, mtime_ns, inode) of ``files``: ("ok", the quick and small hashes
+    or the full one, bytes read), or ("changed" | "unreadable", None, bytes read). Run here
+    or by a helper process (textparallel.task_hash)."""
+    out: list[tuple[str, object, int]] = []
+    for path, size, mtime_ns, inode in files:
+        read = [0]
+        count = _adder(read)
+        try:
+            with _open(adapter, _File(path, size, mtime_ns, inode)) as handle:
+                value = quick_and_small(handle, size, count) if quick else full_hash(handle, check, count)
+            out.append(("ok", value, read[0]))
+        except Changed:
+            out.append(("changed", None, read[0]))
+        except (OSError, StorageError):
+            out.append(("unreadable", None, read[0]))
+    return out
+
+
+BATCH_FILES = 256  # files a helper process hashes at a time
+BATCH_BYTES = 64 * 1024 * 1024  # or bytes
+PARALLEL_FILES = 64  # with fewer files (and bytes than BATCH_BYTES) to read, no helpers are used
+
+
+class _Hasher:
+    """Hashes files here or, for a location on this server with enough to read, by helper
+    processes (started once for the scan)."""
+
+    def __init__(self, ctx: JobContext, adapter: StorageAdapter, workers: int):
+        from .storage.local import LocalStorage
+
+        self.ctx = ctx
+        self.adapter = adapter
+        self.workers = workers
+        self.local = isinstance(adapter, LocalStorage) and workers > 1
+        self.helpers = None
+
+    def run(self, todo: list, quick: bool, stats: dict, on_each: Callable[[object], None]) -> dict:
+        """The hashes of each (key, row) of ``todo`` that could be read: {key: value}; the
+        others are counted in ``stats``. on_each(row) is called after each."""
+        out: dict = {}
+
+        def finished(key, row, result) -> None:
+            status, value, read = result
+            stats["read_bytes"] += read
+            if status == "ok":
+                out[key] = value
+            else:
+                stats[status] += 1
+            on_each(row)
+
+        def reads(row) -> int:
+            return min(row.size, SMALL + 1) if quick else row.size
+
+        files = [(row.path, row.size, row.mtime_ns, row.inode) for _key, row in todo]
+        if not self.local or len(todo) < 2 or (len(todo) < PARALLEL_FILES
+                                               and sum(reads(r) for _k, r in todo) < BATCH_BYTES):
+            for (key, row), one in zip(todo, files, strict=True):
+                self.ctx.check()
+                finished(key, row, hash_files(self.adapter, [one], quick, self.ctx.check)[0])
+            return out
+        if self.helpers is None:
+            from .textparallel import Helpers
+
+            self.helpers = Helpers(self.workers, self.ctx.check)
+
+        def batches():
+            first = 0
+            size = 0
+            for i, (_key, row) in enumerate(todo):
+                if i > first and (i - first >= BATCH_FILES or size + reads(row) > BATCH_BYTES):
+                    yield first, i
+                    first, size = i, 0
+                size += reads(row)
+            if first < len(todo):
+                yield first, len(todo)
+
+        def done(span, results) -> None:
+            for (key, row), result in zip(todo[span[0]:span[1]], results, strict=True):
+                finished(key, row, result)
+
+        self.helpers.run((("hash", {"root": self.adapter.root, "files": files[a:b], "quick": quick}, [], (a, b))
+                          for a, b in batches()), done)
+        return out
+
+    def close(self, kill: bool = False) -> None:
+        if self.helpers is not None:
+            self.helpers.close(kill=kill)
+            self.helpers = None
+
+
 @register(SCAN, resumable=True)
 def scan(ctx: JobContext, params: dict) -> dict:
     """Hash what is needed to find the duplicates in a location (or one folder of it).
@@ -119,12 +228,30 @@ def scan(ctx: JobContext, params: dict) -> dict:
                              Entry.size >= min_size, _subtree(path))
                       .group_by(Entry.size).having(func.count(func.distinct(Entry.inode)) > 1))
         sizes = [(size, n) for size, n in s.execute(candidates)]
+    from .textparallel import workers_for
+
+    hasher = _Hasher(ctx, adapter, workers_for(ctx.settings))
+    try:
+        return _scan(ctx, location_id, path, min_size, sizes, hasher)
+    except BaseException:
+        hasher.close(kill=True)
+        raise
+    finally:
+        hasher.close()
+
+
+def _scan(ctx: JobContext, location_id: int, path: str, min_size: int, sizes: list, hasher: _Hasher) -> dict:
     total = sum(n for _, n in sizes)
     stats = {"candidates": total, "hashed": 0, "reused": 0, "changed": 0, "unreadable": 0, "read_bytes": 0}
     seen = 0
+    progress = {"seen": 0}
 
-    def count(n: int) -> None:
-        stats["read_bytes"] += n
+    def quick_done(row) -> None:
+        progress["seen"] += 1
+        ctx.progress(done=min(progress["seen"], total), total=total, message=row.path)
+
+    def full_done(row) -> None:
+        ctx.progress(done=min(progress["seen"], total), total=total, message=row.path)
 
     for start in range(0, len(sizes), SIZES_PER_BATCH):
         batch = [size for size, _ in sizes[start:start + SIZES_PER_BATCH]]
@@ -140,62 +267,56 @@ def scan(ctx: JobContext, params: dict) -> dict:
         for row in rows:
             by_size.setdefault(row.size, []).append(row)
         new: dict[int, dict] = {}  # entry id -> hash row values
+        quick: dict[tuple[int, int, int], str] = {}  # by (size, dev, inode)
+        full: dict[tuple[int, int, int], str | None] = {}
+        copies: dict[tuple[int, int, int], list] = {}
+        todo = []
         for size, files in by_size.items():
-            ctx.check()
             # One representative per inode: hard links are one copy, hashed once.
-            copies: dict[tuple[int, int], list] = {}
+            mine: dict[tuple[int, int, int], list] = {}
             for row in files:
-                copies.setdefault((row.dev, row.inode), []).append(row)
-            if len(copies) < 2:
-                seen += len(files)
+                mine.setdefault((size, row.dev, row.inode), []).append(row)
+            if len(mine) < 2:
                 continue
-            quick: dict[tuple[int, int], str] = {}
-            full: dict[tuple[int, int], str | None] = {}
-            for key, links in copies.items():
+            copies.update(mine)
+            for key, links in mine.items():
                 known = next((r for r in links if r.quick), None)
                 if known is not None:
                     quick[key], full[key] = known.quick, known.full
                     stats["reused"] += 1
+                else:
+                    todo.append((key, links[0]))
+        progress["seen"] = seen
+
+        got = hasher.run(todo, True, stats, quick_done)
+        for key, (q, f) in got.items():
+            quick[key], full[key] = q, f
+        stats["hashed"] += len(got)
+        # Read whole only the files whose quick hash another copy of their size shares.
+        groups: dict[tuple[int, str], list] = {}
+        for key, value in quick.items():
+            groups.setdefault((key[0], value), []).append(key)
+        todo = [(key, copies[key][0]) for keys in groups.values() if len(keys) >= 2
+                for key in keys if not full.get(key)]
+
+        got = hasher.run(todo, False, stats, full_done)
+        for key, _row in todo:
+            if key in got:
+                full[key] = got[key]
+            else:
+                quick.pop(key, None)
+        for key, links in copies.items():
+            if key not in quick:
+                continue
+            for row in links:
+                if row.quick == quick[key] and row.full == full.get(key):
                     continue
-                try:
-                    with _open(adapter, links[0]) as handle:
-                        quick[key], full[key] = quick_and_small(handle, size, count)
-                    stats["hashed"] += 1
-                except Changed:
-                    stats["changed"] += 1
-                except (OSError, StorageError):
-                    stats["unreadable"] += 1
-            # Read whole only the files whose quick hash another copy shares.
-            groups: dict[str, list] = {}
-            for key, value in quick.items():
-                groups.setdefault(value, []).append(key)
-            for keys in groups.values():
-                if len(keys) < 2:
-                    continue
-                for key in keys:
-                    if full.get(key):
-                        continue
-                    try:
-                        with _open(adapter, copies[key][0]) as handle:
-                            full[key] = full_hash(handle, ctx.check, count)
-                    except Changed:
-                        stats["changed"] += 1
-                        quick.pop(key, None)
-                    except (OSError, StorageError):
-                        stats["unreadable"] += 1
-                        quick.pop(key, None)
-                    ctx.progress(done=seen, total=total, message=copies[key][0].path)
-            for key, links in copies.items():
-                if key not in quick:
-                    continue
-                for row in links:
-                    if row.quick == quick[key] and row.full == full.get(key):
-                        continue
-                    new[row.id] = {"entry_id": row.id, "location_id": location_id, "size": row.size,
-                                   "mtime_ns": row.mtime_ns, "inode": row.inode, "quick": quick[key],
-                                   "full": full.get(key), "hashed_at": utcnow()}
-            seen += len(files)
-            ctx.progress(done=seen, total=total, message=files[0].path)
+                new[row.id] = {"entry_id": row.id, "location_id": location_id, "size": row.size,
+                               "mtime_ns": row.mtime_ns, "inode": row.inode, "quick": quick[key],
+                               "full": full.get(key), "hashed_at": utcnow()}
+        seen += sum(len(files) for files in by_size.values())
+        ctx.check()
+        ctx.progress(done=min(seen, total), total=total, message=rows[-1].path if rows else "")
         if new:
             with ctx.sessions() as s:
                 ids = list(new)

@@ -6,6 +6,8 @@ processes give the same files and results as one process does."""
 import codecs
 import dataclasses
 import random
+import shutil
+import subprocess
 
 import pytest
 from fastapi.testclient import TestClient
@@ -318,3 +320,68 @@ def test_split_by_rule_too_many_groups(client, db, settings, box, monkeypatch):
         job = c.get(f"/api/jobs/{r.json()['id']}").json()
         assert job["state"] == "failed" and "too_many_files" in str(job), job
     assert not [p for p in box.iterdir() if "split" in p.name]
+
+
+# -- packing a zip archive ------------------------------------------------------------------
+
+
+def test_crc32_combine():
+    import zlib
+
+    from dirhive.archive_pack import crc32_combine
+
+    rng = random.Random(5)
+    for a, b in [(b"hello ", b"world"), (b"x", b""), (b"", b"abc"),
+                 (rng.randbytes(1000), rng.randbytes(70000)), (rng.randbytes(3), rng.randbytes(8 * 1024 * 1024))]:
+        assert crc32_combine(zlib.crc32(a), zlib.crc32(b), len(b)) == zlib.crc32(a + b)
+
+
+def test_pack_zip_same_with_helpers(client, db, settings, box, monkeypatch):
+    import zipfile
+
+    from dirhive import archive_pack
+
+    monkeypatch.setattr(archive_pack, "PART", 1000)
+    (box / "d" / "rand.bin").write_bytes(random.Random(9).randbytes(25000))
+    (box / "d" / "none").mkdir()
+    c, loc = client
+    started = _count_helpers(monkeypatch)
+    made = {}
+    for workers in (1, 3):
+        r = c.post(f"/api/locations/{loc}/archive/create",
+                   json={"paths": ["d"], "name": f"p{workers}.zip", "format": "zip", "level": 6})
+        assert r.status_code == 202, r.text
+        Worker(db, dataclasses.replace(settings, text_workers=workers)).run_until_idle()
+        job = c.get(f"/api/jobs/{r.json()['id']}").json()
+        assert job["state"] == "succeeded", job
+        made[workers] = box / job["result"]["path"]
+    assert started == [3]
+    with zipfile.ZipFile(made[1]) as one, zipfile.ZipFile(made[3]) as many:
+        assert many.testzip() is None
+        assert one.namelist() == many.namelist()
+        for a, b in zip(one.infolist(), many.infolist(), strict=True):
+            assert (a.filename, a.date_time, a.external_attr, a.file_size, a.CRC, a.compress_type) == \
+                (b.filename, b.date_time, b.external_attr, b.file_size, b.CRC, b.compress_type)
+            assert one.read(a) == many.read(b)
+        assert many.read("d/rand.bin") == (box / "d" / "rand.bin").read_bytes()
+        assert "d/none/" in many.namelist()
+    if shutil.which("7z"):
+        subprocess.run(["7z", "t", str(made[3])], check=True, capture_output=True)
+
+
+def test_pack_zip_changed_file(client, db, settings, box, monkeypatch):
+    from dirhive import archive_pack
+
+    monkeypatch.setattr(archive_pack, "PART", 1000)
+    real = archive_pack._write_zip_parallel
+
+    def shrink(ctx, adapter, members, *args):
+        (box / "d" / "sub" / "long.txt").write_bytes(b"short")  # after it was looked at
+        return real(ctx, adapter, members, *args)
+    monkeypatch.setattr(archive_pack, "_write_zip_parallel", shrink)
+    c, loc = client
+    r = c.post(f"/api/locations/{loc}/archive/create", json={"paths": ["d"], "name": "c.zip", "format": "zip"})
+    Worker(db, dataclasses.replace(settings, text_workers=3)).run_until_idle()
+    job = c.get(f"/api/jobs/{r.json()['id']}").json()
+    assert job["state"] == "failed" and "changed" in str(job), job
+    assert not list(box.glob("c*.zip"))

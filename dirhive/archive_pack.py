@@ -6,7 +6,10 @@ params: {"location_id", "paths": [...] (all in one folder), "dest": folder, "nam
          "format": "zip" | "7z", "level": 0-9, "secret": a password kept apart (jobsecrets)}
 
 zip is written by DirHive itself (ZIP64 where needed, names in UTF-8, symbolic links and
-special files left out and listed). 7z is written by 7-Zip, which reads the chosen names
+special files left out and listed); when there is a lot to compress, the files are cut into
+parts deflated by several helper processes at once (textparallel), each part starting from
+the 32 KiB before it, and put together into one deflate stream per file.
+7z is written by 7-Zip, which reads the chosen names
 from the folder they are in, handed to it as an open folder; symbolic links are stored as
 links, never followed. Either way the archive is written into a staging folder next to its
 destination, listed back and checked against what was packed, and only then given its name
@@ -26,6 +29,7 @@ import stat
 import tempfile
 import zipfile
 from datetime import datetime, UTC
+from functools import lru_cache
 
 from . import limits
 from .archives import (ArchiveError, MAX_ENTRIES, _files_of, _list_new, _password_input, _sevenzip,
@@ -80,11 +84,8 @@ def _write_zip(ctx: JobContext, adapter: StorageAdapter, members, out_fd: int, l
     with os.fdopen(os.dup(out_fd), "wb") as raw, \
             zipfile.ZipFile(raw, "w", compression=method, compresslevel=level or None, allowZip64=True) as z:
         for info, name in members:
-            entry = zipfile.ZipInfo(name + ("/" if info.kind == "dir" else ""), date_time=_date_time(info.mtime_ns))
-            kind_bits = stat.S_IFDIR if info.kind == "dir" else stat.S_IFREG
-            entry.external_attr = (stat.S_IMODE(info.mode) | kind_bits) << 16
+            entry = _entry(info, name)
             if info.kind == "dir":
-                entry.external_attr |= 0x10  # MS-DOS directory flag
                 z.writestr(entry, b"")
                 continue
             entry.compress_type = method
@@ -94,6 +95,210 @@ def _write_zip(ctx: JobContext, adapter: StorageAdapter, members, out_fd: int, l
                     done += len(chunk)
                     ctx.progress(done=done, total=max(total, done), message=name)
                     ctx.check()
+
+
+# -- a zip written with helper processes --------------------------------------------------
+
+PART = 8 * 1024 * 1024  # bytes of a file deflated by one helper at a time
+_CRC_POLY = 0xEDB88320
+
+
+def _gf2_times(mat: list[int], vec: int) -> int:
+    out = 0
+    i = 0
+    while vec:
+        if vec & 1:
+            out ^= mat[i]
+        vec >>= 1
+        i += 1
+    return out
+
+
+def _gf2_square(mat: list[int]) -> list[int]:
+    return [_gf2_times(mat, mat[n]) for n in range(32)]
+
+
+@lru_cache(maxsize=64)
+def _zeros(length: int) -> tuple[int, ...]:
+    """The CRC-32 register after ``length`` zero bytes, as a matrix (as in zlib)."""
+    odd = [_CRC_POLY] + [1 << n for n in range(31)]  # one zero bit
+    even = _gf2_square(odd)  # two
+    odd = _gf2_square(even)  # four
+    result = [1 << n for n in range(32)]
+    while True:
+        even = _gf2_square(odd)
+        if length & 1:
+            result = [_gf2_times(even, v) for v in result]
+        length >>= 1
+        if not length:
+            break
+        odd = _gf2_square(even)
+        if length & 1:
+            result = [_gf2_times(odd, v) for v in result]
+        length >>= 1
+        if not length:
+            break
+    return tuple(result)
+
+
+def crc32_combine(crc1: int, crc2: int, length2: int) -> int:
+    """The CRC-32 of two pieces of data put together, from theirs and the second's length."""
+    if length2 <= 0:
+        return crc1
+    return _gf2_times(list(_zeros(length2)), crc1) ^ crc2
+
+
+def _entry(info: EntryInfo, name: str) -> zipfile.ZipInfo:
+    entry = zipfile.ZipInfo(name + ("/" if info.kind == "dir" else ""), date_time=_date_time(info.mtime_ns))
+    kind_bits = stat.S_IFDIR if info.kind == "dir" else stat.S_IFREG
+    entry.external_attr = (stat.S_IMODE(info.mode) | kind_bits) << 16
+    if info.kind == "dir":
+        entry.external_attr |= 0x10  # MS-DOS directory flag
+    return entry
+
+
+def _zip64(size: int) -> bool:
+    return size > 0xFFFF0000 or size * 1.05 > zipfile.ZIP64_LIMIT
+
+
+class _Batch:
+    """The parts one helper deflates at a time: (index in fds, offset, length, last) and,
+    for each, (member, part, parts of that member)."""
+
+    def __init__(self):
+        self.parts: list[tuple[int, int, int, bool]] = []
+        self.fds: list[int] = []
+        self.tag: list[tuple[int, int, int]] = []
+        self.size = 0
+        self.ended: list = []  # handles of the files whose last part is in this batch
+
+    def add(self, handle, member: int, part: int, parts: int, offset: int, length: int) -> None:
+        fd = handle.fileno()
+        if not self.fds or self.fds[-1] != fd:
+            self.fds.append(fd)
+        self.parts.append((len(self.fds) - 1, offset, length, part == parts - 1))
+        self.tag.append((member, part, parts))
+        self.size += length
+        if part == parts - 1:
+            self.ended.append(handle)
+
+    def full(self) -> bool:
+        from .textparallel import MAX_FDS
+
+        return self.size >= PART or len(self.fds) >= MAX_FDS or len(self.parts) >= 4096
+
+
+def _write_zip_parallel(ctx: JobContext, adapter: StorageAdapter, members, out_fd: int, level: int,
+                        total: int, count: int) -> None:
+    """_write_zip with ``count`` helper processes deflating the files' parts; the job
+    writes them in order. The entries are made as ZipFile.open makes them."""
+    from .textparallel import Helpers
+
+    done = 0
+    pending: dict[int, tuple] = {}
+    ahead = 3 * count  # finished batches kept until it is their turn
+    opened: list = []
+    state = {"next": 0, "dirs": 0, "entry": None}
+
+    def tasks():
+        batch = _Batch()
+        seq = 0
+        for m, (info, _name) in enumerate(members):
+            if info.kind != "file":
+                continue
+            handle = adapter.open_read(info.path)
+            opened.append(handle)
+            parts = max(1, -(-info.size // PART))
+            for k in range(parts):
+                batch.add(handle, m, k, parts, k * PART, min(PART, info.size - k * PART))
+                if batch.full():
+                    yield ("deflate", {"parts": batch.parts, "level": level}, batch.fds, (seq, batch.tag))
+                    seq += 1
+                    for h in batch.ended:
+                        h.close()
+                        opened.remove(h)
+                    batch = _Batch()
+                    while len(pending) >= ahead:
+                        yield None
+        if batch.parts:
+            yield ("deflate", {"parts": batch.parts, "level": level}, batch.fds, (seq, batch.tag))
+
+    def dirs_until(z: zipfile.ZipFile, m: int) -> None:
+        for j in range(state["dirs"], m):
+            info, name = members[j]
+            if info.kind == "dir":
+                z.writestr(_entry(info, name), b"")
+        state["dirs"] = max(state["dirs"], m)
+
+    def write(z: zipfile.ZipFile, m: int, k: int, parts: int, result) -> None:
+        nonlocal done
+        crc, length, packed, before, tail = result
+        info, name = members[m]
+        if k == 0:
+            dirs_until(z, m)
+            entry = _entry(info, name)
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            entry.file_size = info.size
+            entry.compress_size = 0
+            entry.CRC = 0
+            entry.flag_bits = 0
+            z.fp.seek(z.start_dir)
+            entry.header_offset = z.fp.tell()
+            z._writecheck(entry)
+            z._didModify = True
+            zip64 = _zip64(info.size)
+            z.fp.write(entry.FileHeader(zip64))
+            state["entry"] = [entry, zip64, 0, 0, 0, tail]  # entry, zip64, crc, compressed, read, tail
+        else:
+            if before != state["entry"][5]:
+                raise ArchiveError(info.path, "the file changed while it was packed", "changed")
+            state["entry"][5] = tail
+        if length != min(PART, info.size - k * PART):
+            raise ArchiveError(info.path, "the file changed while it was packed", "changed")
+        cur = state["entry"]
+        cur[2] = crc32_combine(cur[2], crc, length) if k else crc
+        cur[3] += len(packed)
+        cur[4] += length
+        z.fp.write(packed)
+        done += length
+        ctx.progress(done=done, total=max(total, done), message=name)
+        if k == parts - 1:
+            entry, zip64 = cur[0], cur[1]
+            entry.CRC, entry.compress_size, entry.file_size = cur[2], cur[3], cur[4]
+            if not zip64 and max(cur[3], cur[4]) > zipfile.ZIP64_LIMIT:
+                raise ArchiveError(info.path, "the file came out too large for its entry", "pack_failed")
+            z.start_dir = z.fp.tell()
+            z.fp.seek(entry.header_offset)
+            z.fp.write(entry.FileHeader(zip64))
+            z.fp.seek(z.start_dir)
+            z.filelist.append(entry)
+            z.NameToInfo[entry.filename] = entry
+            state["dirs"] = m + 1
+            state["entry"] = None
+
+    helpers = Helpers(count, ctx.check)
+    try:
+        with os.fdopen(os.dup(out_fd), "wb") as raw, \
+                zipfile.ZipFile(raw, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=level,
+                                allowZip64=True) as z:
+
+            def on_done(tag, result) -> None:
+                pending[tag[0]] = (tag[1], result)
+                while state["next"] in pending:
+                    parts_of, results = pending.pop(state["next"])
+                    for (m, k, parts), one in zip(parts_of, results, strict=True):
+                        write(z, m, k, parts, one)
+                    state["next"] += 1
+
+            helpers.run(tasks(), on_done)
+            dirs_until(z, len(members))
+    except BaseException:
+        helpers.close(kill=True)
+        raise
+    finally:
+        helpers.close()
+        for h in opened:
+            h.close()
 
 
 def _write_7z(ctx: JobContext, adapter: StorageAdapter, parent: str, names: list[str], left_out: list[str],
@@ -180,7 +385,13 @@ def pack(ctx: JobContext, params: dict) -> dict:
         if fmt == "zip" and not password:
             out_fd = os.open(out_name, _NEW_FILE, 0o644, dir_fd=staging_fd)
             try:
-                _write_zip(ctx, adapter, members, out_fd, level, total)
+                from . import textparallel
+
+                if level and textparallel.can_run(ctx, adapter, total):
+                    _write_zip_parallel(ctx, adapter, members, out_fd, level, total,
+                                        textparallel.workers_for(ctx.settings))
+                else:
+                    _write_zip(ctx, adapter, members, out_fd, level, total)
             finally:
                 os.close(out_fd)
         else:

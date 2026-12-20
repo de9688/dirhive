@@ -25,6 +25,11 @@ the input's order. Counting uses the groups of its bucket files, so that ties co
 same. Splitting by a rule sorts each piece's lines into the rule's groups, and each group's
 file is then put together by one process from its lines in each piece, in order.
 
+Packing a zip archive (archive_pack) uses the helpers too: they deflate parts of the files,
+each part from the 32 KiB before it, and the job writes the parts in order. So does a
+duplicate scan (duplicates): each helper hashes some files at a time, opening them in the
+location itself.
+
 The helpers are this module run as ``python -m dirhive.textparallel``: they get only a
 socket to the job and the files sent over it, none of the server's settings.
 Settings: ``DIRHIVE_TEXT_WORKERS`` (helper processes for one job; 0, the default, is half
@@ -36,6 +41,7 @@ from __future__ import annotations
 import array
 import bisect
 import contextlib
+import hashlib
 import heapq
 import itertools
 import os
@@ -47,6 +53,7 @@ import struct
 import subprocess  # nosec B404 - starts this module as helper processes
 import sys
 import traceback
+import zlib
 
 from . import textmerge as tm
 
@@ -55,6 +62,7 @@ _LEN = struct.Struct("<Q")
 MAX_FDS = 200  # files sent with one task
 SAMPLE = 2000  # lines of each piece kept to find the ranges of a sort
 _UTF16_PIECE = 4  # a UTF-16 file is read as one piece; up to this many times BUCKET_BYTES
+_WINDOW = 32 * 1024  # the most a deflate stream looks back
 
 
 HELPER_MEMORY = 1024 * 1024 * 1024  # about the most one helper holds (a piece, its lines and keys)
@@ -623,11 +631,48 @@ def task_gather(fds, *, name, sources, workdir):
     return {}
 
 
+def task_deflate(fds, *, parts, level):
+    """Deflates parts of files for a zip archive (archive_pack): each part (index of its
+    file in ``fds``, offset, length, last) is compressed on its own, starting from the 32 KiB
+    before it, so that the parts of one file put together are one deflate stream. For each:
+    (CRC-32 of its bytes, bytes read, the compressed bytes, a hash of the 32 KiB it started
+    from and one of its last 32 KiB: the job checks that they agree, so that a file changed
+    meanwhile is noticed)."""
+    out = []
+    for index, offset, length, last in parts:
+        fd = fds[index]
+        start = max(0, offset - _WINDOW)
+        before = _read(fd, start, offset - start) if offset else b""
+        data = _read(fd, offset, length)
+        comp = zlib.compressobj(level, zlib.DEFLATED, -15, zdict=before) if before else \
+            zlib.compressobj(level, zlib.DEFLATED, -15)
+        packed = comp.compress(data) + comp.flush(zlib.Z_FINISH if last else zlib.Z_SYNC_FLUSH)
+        tail = (before + data)[-_WINDOW:]
+        out.append((zlib.crc32(data), len(data), packed, hashlib.blake2b(before, digest_size=16).digest(),
+                    hashlib.blake2b(tail, digest_size=16).digest()))
+    return out
+
+
+_STORAGES: dict = {}
+
+
+def task_hash(fds, *, root, files, quick):
+    """Hashes files for a duplicate scan (duplicates.hash_files), opened in the location
+    ``root`` the way the server opens them."""
+    from .duplicates import hash_files
+    from .storage.local import LocalStorage
+
+    if root not in _STORAGES:
+        _STORAGES[root] = LocalStorage(root)
+    return hash_files(_STORAGES[root], files, quick)
+
+
 TASKS = {"read": task_read, "repeats": task_repeats, "write": task_write, "route": task_route,
          "order": task_order, "keys": task_keys, "lines": task_lines, "against": task_against,
          "kept": task_kept, "table": task_table, "match": task_match, "joined": task_joined,
          "count": task_count, "tally": task_tally, "split": task_split,
-         "gather": task_gather}
+         "gather": task_gather, "deflate": task_deflate,
+         "hash": task_hash}
 
 
 # -- the helper processes ------------------------------------------------------------------
@@ -708,7 +753,8 @@ class Helpers:
 
     def run(self, tasks, on_done) -> None:
         """Runs ``tasks`` ((name, kwargs, fds, tag), as they come) and calls on_done(tag,
-        result) for each, in the order they finish."""
+        result) for each, in the order they finish. ``tasks`` may yield None for "nothing
+        more for now": it is asked again once a task has finished."""
         sel = selectors.DefaultSelector()
         idle = [sock for _, sock in self.procs]
         busy: dict[socket.socket, object] = {}
@@ -718,10 +764,15 @@ class Helpers:
             while True:
                 while idle and more:
                     try:
-                        name, kwargs, fds, tag = next(tasks)
+                        task = next(tasks)
                     except StopIteration:
                         more = False
                         break
+                    if task is None:
+                        if not busy:
+                            raise HelperError("nothing to run and nothing running")
+                        break
+                    name, kwargs, fds, tag = task
                     sock = idle.pop()
                     _send(sock, (name, kwargs), fds)
                     busy[sock] = tag
