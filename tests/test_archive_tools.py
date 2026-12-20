@@ -3,6 +3,7 @@
 """Extracting ticked entries, names that are taken, the archive to the trash; packing."""
 
 import os
+import shutil
 import subprocess
 import zipfile
 
@@ -311,10 +312,23 @@ def test_extract_same_with_several_processes(client, db, settings, box, monkeypa
     assert sorted(p for p, _ in one["skipped"]) == ["../escape.txt", "clash/below.txt", "d1/f1.txt", "link"]
 
 
-@needs_7z
-@pytest.mark.parametrize("solid", ["-ms=off", "-ms=4f", "-ms=on"])
+def _can_rar() -> bool:
+    """``rar`` to make RAR archives, and a 7-Zip that decodes them (Debian's needs 7zip-rar)."""
+    if not HAVE_7Z or shutil.which("rar") is None:
+        return False
+    codecs = subprocess.run(["7z", "i"], capture_output=True, text=True).stdout
+    return any(line.split()[-1:] == ["Rar5"] for line in codecs.split("Codecs:")[-1].splitlines())
+
+
+@pytest.mark.parametrize("solid", ["-ms=off", "-ms=4f", "-ms=on",
+                                   *(pytest.param(f"rar{k}", marks=pytest.mark.skipif(
+                                       not _can_rar(), reason="rar or 7-Zip's RAR decoder is missing"))
+                                     for k in ("", " -s", " -v30k"))])
 def test_extract_7z_blocks_with_several_processes(client, db, settings, box, tmp_path, monkeypatch, solid):
-    """Blocks of a 7z archive are shared among several 7-Zips; one block stays with one."""
+    """Blocks of a 7z or RAR archive are shared among several 7-Zips; one block (a solid RAR)
+    stays with one."""
+    if not HAVE_7Z:
+        pytest.skip("7-Zip is not installed")
     import dataclasses
     import random
 
@@ -339,15 +353,21 @@ def test_extract_7z_blocks_with_several_processes(client, db, settings, box, tmp
     (src / "zero.txt").write_bytes(b"")
     (src / "d0" / ".DS_Store").write_bytes(b"junk")
     (src / "link").symlink_to("/etc/passwd")
-    subprocess.run(["7z", "a", "-bd", "-snl", solid, str(box / "blocks.7z"), "."], cwd=src, check=True,
-                   capture_output=True)
+    if solid.startswith("rar"):
+        subprocess.run(["rar", "a", "-idq", "-r", "-ol", *solid.split()[1:], str(box / "blocks.rar"), "*"],
+                       cwd=src, check=True, capture_output=True)
+        name = min(p.name for p in box.glob("blocks*.rar"))  # blocks.part01.rar for volumes
+    else:
+        name = "blocks.7z"
+        subprocess.run(["7z", "a", "-bd", "-snl", solid, str(box / name), "."], cwd=src, check=True,
+                       capture_output=True)
     c, loc = client
     c.post(f"/api/locations/{loc}/index")
     Worker(db, settings).run_until_idle()
     got = {}
     for workers in (1, 3):
         runs.clear()
-        r = c.post(f"/api/locations/{loc}/extract", json={"path": "blocks.7z", "into_folder": True})
+        r = c.post(f"/api/locations/{loc}/extract", json={"path": name, "into_folder": True})
         assert r.status_code == 202, r.text
         Worker(db, dataclasses.replace(settings, text_workers=workers)).run_until_idle()
         job = c.get(f"/api/jobs/{r.json()['id']}").json()
@@ -359,4 +379,4 @@ def test_extract_7z_blocks_with_several_processes(client, db, settings, box, tmp
     for name in ("target", "created", "renamed"):
         one.pop(name), many.pop(name)
     assert one == many
-    assert runs1 == 1 and runs3 == (1 if solid == "-ms=on" else 3)
+    assert runs1 == 1 and runs3 == (1 if solid in ("-ms=on", "rar -s") else 3)
