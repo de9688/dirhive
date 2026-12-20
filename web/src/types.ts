@@ -393,6 +393,8 @@ export interface MergeResult {
   each?: boolean
   outputs?: [string, string, number, number][]
   trashed?: number
+  rest_path?: string // the lines of another length (length_rest)
+  rest_lines?: number
   error?: { code: string; message: string }
 }
 

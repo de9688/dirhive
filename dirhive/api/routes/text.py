@@ -88,6 +88,8 @@ class MergeIn(Sources):
     filter: FilterIn | None = None
     min_length: int | None = Field(default=None, ge=0, le=1_000_000)
     max_length: int | None = Field(default=None, ge=0, le=1_000_000)
+    # The lines dropped for their length go to this new file instead (one merged file only).
+    length_rest: str | None = Field(default=None, min_length=1, max_length=255)
     drop_empty: bool = False  # remove empty lines (also lines of only spaces)
     check: CheckIn | None = None  # keep the lines whose columns have a format (or the others)
     structure: StructureIn | None = None  # keep (or drop) the lines of exactly this structure
@@ -196,6 +198,8 @@ def start_merge(location_id: int, body: MergeIn, request: Request,
     dest = normalize(body.dest) if body.dest is not None else split(paths[0])[0]
     params = {"location_id": location.id, "paths": paths, "dest": dest, "name": _name(body.name),
               **body.model_dump(exclude={"paths", "dest", "name"})}
+    if body.length_rest is not None:
+        params["length_rest"] = _name(body.length_rest)
     try:
         check_steps(params)
     except ValueError as exc:

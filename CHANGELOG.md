@@ -35,6 +35,11 @@ upgrades the database).
 
 ### Archives and text files
 
+- Merging can keep the lines of another length instead of dropping them: with a shortest or
+  longest length set, "Save the lines of another length to a new file" (`length_rest` in
+  the API) writes them to a second new file, such as only 8-character lines in the merged
+  file and the longer ones in "merged (other lengths).txt". They go through the same steps
+  (repeats removed among them, sorting); the files are read twice for it.
 - Large merges (more than 64 MB of text, also removing the repeats of one file, sorting,
   shuffling and tidying each file on its own) run on several processes at once: the files
   are cut into pieces between lines, each piece is read and tidied by a helper process,

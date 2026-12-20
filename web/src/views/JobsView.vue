@@ -157,7 +157,8 @@ function summary(job: Job): string {
   if (job.kind === 'text_merge') {
     const m = job.result as MergeResult | null
     if (!m || job.state !== 'succeeded') return ''
-    return t('jobs.mergeSummary', { files: formatCount(m.files ?? 0), lines: formatCount(m.lines_out ?? 0), duplicates: formatCount(m.duplicates ?? 0) })
+    const text = t('jobs.mergeSummary', { files: formatCount(m.files ?? 0), lines: formatCount(m.lines_out ?? 0), duplicates: formatCount(m.duplicates ?? 0) })
+    return m.rest_path ? `${text} · ${t('merge.lengthRestDone', { path: m.rest_path, n: formatCount(m.rest_lines ?? 0) })}` : text
   }
   if (job.kind === 'archive_edit') {
     const r = job.result as EditResult | null
