@@ -57,7 +57,7 @@ is about 240 MB to download, 930 MB on disk; most of that is ffmpeg and the libr
 brings. Without video thumbnails it is about 75 MB to download, 300 MB on disk:
 
 ```bash
-docker build --build-arg TOOLS=7zip -t dirhive:latest .   # 7-Zip only
+docker build --build-arg TOOLS="7zip 7zip-rar" -t dirhive:latest .   # 7-Zip only
 docker build --build-arg TOOLS= -t dirhive:latest .       # neither
 ```
 
@@ -74,6 +74,7 @@ sudo useradd --system --home-dir /var/lib/dirhive --create-home dirhive
 sudo python3 -m venv /opt/dirhive
 sudo /opt/dirhive/bin/pip install 'dirhive[postgres]'    # or just dirhive for SQLite only
 sudo apt install ffmpeg 7zip                              # optional: video thumbnails, 7z/RAR
+sudo apt install 7zip-rar   # Debian (non-free) and Ubuntu (multiverse): RAR, which Debian's 7zip cannot extract
 
 sudo -u dirhive env DIRHIVE_DATA_DIR=/var/lib/dirhive /opt/dirhive/bin/dirhive migrate
 sudo -u dirhive env DIRHIVE_DATA_DIR=/var/lib/dirhive /opt/dirhive/bin/dirhive create-admin --username admin

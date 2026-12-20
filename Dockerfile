@@ -4,8 +4,10 @@
 ARG NODE_IMAGE=node:22-alpine
 ARG PYTHON_IMAGE=python:3.12-slim
 # Helper programs: ffmpeg makes video thumbnails, 7zip opens 7z and RAR archives.
-# Build with --build-arg TOOLS= for a smaller image without them.
-ARG TOOLS="ffmpeg 7zip"
+# Debian's 7zip cannot decode RAR: 7zip-rar adds it, from Debian's non-free section (the
+# unRAR licence lets anyone use it to extract, but is not an open source licence).
+# Build with --build-arg TOOLS= for a smaller image without them, or leave 7zip-rar out.
+ARG TOOLS="ffmpeg 7zip 7zip-rar"
 
 # The built pages are the same for every platform: build them natively, not under emulation.
 FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web
@@ -23,6 +25,9 @@ LABEL org.opencontainers.image.title="DirHive" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
       org.opencontainers.image.source="https://github.com/dirhive/dirhive"
 RUN if [ -n "$TOOLS" ]; then \
+      case " $TOOLS " in *" 7zip-rar "*) \
+        sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources ;; \
+      esac; \
       apt-get update && apt-get install -y --no-install-recommends $TOOLS && rm -rf /var/lib/apt/lists/*; \
     fi
 ENV PYTHONDONTWRITEBYTECODE=1 \

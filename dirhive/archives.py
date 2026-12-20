@@ -339,11 +339,14 @@ def _parse_slt(text: str, wall_clock: bool = False, blocks: dict[str, int] | Non
     """Entries from ``7z l -slt``: blocks of "Key = value" lines after the dashes.
     7-Zip prints times in this computer's zone; with ``wall_clock`` (zip, which keeps the
     maker's local time) they are kept as they are, otherwise made UTC. ``blocks`` is
-    filled with the compressed block of each file that says one (7z archives)."""
+    filled with the compressed block of each file: its "Block" in a 7z archive; in a RAR,
+    a run of entries each "Solid = +" (read only after the one before) after one that is
+    not, all made one block."""
     _, sep, body = text.partition("\n----------\n")
     if not sep:
         return []
     entries = []
+    run = -1  # RAR: the current solid run
     for block in body.split("\n\n"):
         fields = {}
         for line in block.splitlines():
@@ -372,7 +375,12 @@ def _parse_slt(text: str, wall_clock: bool = False, blocks: dict[str, int] | Non
         entries.append({"path": fields["Path"], "kind": kind,
                         "size": int(fields.get("Size") or 0) if kind == "file" else 0,
                         "mtime": mtime, "encrypted": fields.get("Encrypted") == "+"})
-        if blocks is not None and kind == "file" and fields.get("Block", "").strip().isdigit():
+        if blocks is not None and "Block" not in fields and "Solid" in fields:
+            if fields["Solid"].strip() != "+" or run < 0:
+                run += 1
+            if kind == "file":
+                blocks[fields["Path"]] = run
+        elif blocks is not None and kind == "file" and fields.get("Block", "").strip().isdigit():
             blocks[fields["Path"]] = int(fields["Block"])
     return entries
 
@@ -385,7 +393,7 @@ class Listing:
     truncated: bool
     encrypted: bool  # the whole listing is hidden behind a password
     key: tuple = ()  # the volumes it was read from (inode, size, mtime)
-    blocks: dict[str, int] = field(default_factory=dict)  # 7z: file path -> compressed block
+    blocks: dict[str, int] = field(default_factory=dict)  # 7z, RAR: file path -> compressed block
 
     def out(self) -> dict:
         files = [e for e in self.entries if e["kind"] == "file"]
@@ -453,7 +461,8 @@ def _read_list(opened: _Opened, settings, password: str | None = None) -> Listin
         raise ArchiveError(archive.path, f"this is not a {archive.format} archive"
                            + (f" (it is {found})" if found else ""), "archive_unreadable")
     blocks: dict[str, int] = {}
-    entries = _parse_slt(text, wall_clock=archive.format == "zip", blocks=blocks if archive.format == "7z" else None)
+    entries = _parse_slt(text, wall_clock=archive.format == "zip",
+                         blocks=blocks if archive.format in ("7z", "rar") else None)
     truncated = len(entries) > MAX_ENTRIES
     return Listing(archive.format, archive.volumes, entries[:MAX_ENTRIES], truncated, False,
                    blocks=blocks if not truncated else {})
@@ -816,7 +825,7 @@ def _extraction_problems(result: limits.Result, path: str, password: str | None)
             if line.strip().startswith("ERROR")][:20]
 
 
-# zips, plain tars and 7z archives of several blocks with more than this to extract are
+# zips, plain tars and 7z and RAR archives of several blocks with more than this to extract are
 # extracted by several processes
 PARALLEL_BYTES = 64 * 1024 * 1024
 
@@ -898,12 +907,13 @@ def _run_extraction(ctx: JobContext, opened: _Opened, listing: Listing, out_fd: 
 
 def _sevenzip_shares(ctx: JobContext, listing: Listing, files: list[dict], only: bool,
                      total: int) -> list[tuple[list[str], int]] | None:
-    """For a 7z archive whose files are in several compressed blocks, with enough to
+    """For a 7z or RAR archive whose files are in several compressed blocks, with enough to
     extract: whole blocks shared out among processes, as (paths, bytes) each, the biggest
-    first; None to extract it with one 7-Zip. 7-Zip decodes one block at a time (a big
-    block with several threads), so blocks packed one file each use one core. Folders
+    first; None to extract it with one 7-Zip. 7-Zip decodes one block at a time (a big 7z
+    block with several threads), so blocks packed one file each (a RAR that is not solid)
+    use one core. Folders
     with no file to extract below them go with the first share, so empty ones stay."""
-    if listing.format != "7z" or total <= PARALLEL_BYTES or len(files) < 2:
+    if listing.format not in ("7z", "rar") or total <= PARALLEL_BYTES or len(files) < 2:
         return None
     if any("\n" in e["path"] for e in files):
         return None

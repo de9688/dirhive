@@ -56,12 +56,19 @@ upgrades the database).
   read by one process. An uncompressed tar is extracted the same way, each member read
   from where its data starts (1.4 GB: 3–4 s to 0.6 s). Compressed tars (.tar.gz, .tar.bz2,
   .tar.xz) are one stream that can only be read from the start, and are extracted as
-  before; so are RAR and encrypted zips.
+  before; so are encrypted zips.
 - A 7z archive with more than 64 MB in it whose files are packed in several blocks (one
   block a file, when it is not solid) is extracted by several 7-Zips at once, each given
   whole blocks (2.0 GB in 2,000 files packed one a block: 52 s to 2.2 s, the same files).
   A solid archive of one block is still read by one 7-Zip, which decodes it with several
   threads itself. No more 7-Zips run than free memory holds at 3 GB each.
+- RAR archives that are not solid are extracted the same way, each file on its own (2.0 GB
+  in 2,000 files: 18 s to 1.1 s; split into volumes, 22 s to 1.2 s); in a solid RAR each
+  file needs the ones before it, and it is still read by one 7-Zip.
+- The Docker image can extract RAR archives: Debian's 7-Zip lists them but cannot decode
+  them, so every file failed with "Unsupported Method". The image now installs 7zip-rar,
+  from Debian's non-free section (the unRAR licence allows extracting; it is not an open
+  source licence); `--build-arg TOOLS="ffmpeg 7zip"` leaves it out.
 - A **Toolbox** page in the left menu lists every text and archive tool with what it does
   and what it works on; picking one opens the file page with a banner saying what to tick,
   and starts the tool from there.
