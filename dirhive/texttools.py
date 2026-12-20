@@ -136,9 +136,14 @@ def split_file(ctx: JobContext, params: dict) -> dict:
             raise tm.TextError(path, "this does not look like a text file", "binary_file")
         handle.seek(0)
         reader = tm.counted(handle, on_bytes)
-        if encoding == "utf-16":  # its line ends are two bytes: read it as text
-            reader = io.BufferedReader(_Utf8(io.TextIOWrapper(reader, encoding="utf-16", newline="")))
         part_bytes = -(-total // count) if by == "parts" else count
+        if encoding != "utf-16":
+            lines = _split_chunks(ctx, path, reader, by, count, part_bytes, folder, adapter, names, parts,
+                                  lambda: ctx.progress(done=done, total=max(total, done),
+                                                       message=f"{len(parts)} files"))
+            reader = iter(())
+        else:  # its line ends are two bytes: read it as text
+            reader = io.BufferedReader(_Utf8(io.TextIOWrapper(reader, encoding="utf-16", newline="")))
         pending = None
         in_part = 0  # lines or bytes in the current part
 
@@ -185,6 +190,103 @@ def split_file(ctx: JobContext, params: dict) -> dict:
     ctx.progress(done=total, total=total, message="done", force=True)
     return {"path": folder, "files": len(parts), "names": parts[:20], "lines": lines, "bytes": total,
             "encoding": encoding}
+
+
+_CHUNK = 8 * 1024 * 1024
+
+
+_BLOCK = 256 * 1024  # line ends are counted by blocks of a chunk, each once
+
+
+def _block_counts(chunk: bytes) -> list[int]:
+    return [chunk.count(b"\n", i, i + _BLOCK) for i in range(0, len(chunk), _BLOCK)]
+
+
+def _nth_line_end(chunk: bytes, blocks: list[int], start: int, n: int) -> tuple[int, int]:
+    """(the offset just after the ``n``th b"\\n" of ``chunk`` from ``start``, n) or, when
+    there are fewer, (-1, how many there are)."""
+    b = start // _BLOCK
+    seen = chunk.count(b"\n", start, (b + 1) * _BLOCK) if b < len(blocks) else 0
+    lo = start
+    if seen < n:
+        b += 1
+        while b < len(blocks) and seen + blocks[b] < n:
+            seen += blocks[b]
+            b += 1
+        if b >= len(blocks):
+            return -1, seen
+        lo, n = b * _BLOCK, n - seen
+    hi = min(len(chunk), (lo // _BLOCK + 1) * _BLOCK)
+    start = lo
+    while lo < hi:  # the smallest end with n line ends in chunk[start:end]
+        mid = (lo + hi) // 2
+        if chunk.count(b"\n", start, mid) >= n:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo, 0
+
+
+def _split_chunks(ctx, path, reader, by: str, count: int, part_bytes: int, folder: str, adapter, names,
+                  parts: list[str], progress) -> int:
+    """The parts of a split by lines, bytes or parts, copied in large chunks instead of line by
+    line (for any encoding whose line ends are one b"\\n" byte); the same files as
+    split_file's loop makes. The number of lines."""
+    pending = None
+    new_part = True  # the next byte starts a part
+    in_part = 0  # lines or bytes in the current part
+    lines = 0
+    last = b""
+    try:
+        while chunk := reader.read(_CHUNK):
+            blocks = _block_counts(chunk)
+            lines += sum(blocks)
+            last = chunk[-1:]
+            pos = 0
+            while pos < len(chunk):
+                if new_part:
+                    if pending is not None:
+                        pending.commit()
+                        pending = None
+                    if len(parts) >= MAX_PARTS:
+                        raise tm.TextError(path, f"this would make more than {MAX_PARTS} files",
+                                           "too_many_files", 413)
+                    name = next(names)
+                    pending = adapter.begin_write(join(folder, name))
+                    parts.append(name)
+                    in_part = 0
+                    new_part = False
+                    ctx.check()
+                    progress()
+                if by == "lines":
+                    end, seen = _nth_line_end(chunk, blocks, pos, count - in_part)
+                    if end < 0:
+                        in_part += seen
+                        end = len(chunk)
+                    else:
+                        new_part = True
+                elif by == "parts" and len(parts) >= count:
+                    end = len(chunk)  # the last part takes the rest
+                else:
+                    at = chunk.find(b"\n", max(pos, pos + part_bytes - in_part - 1))
+                    if at < 0:
+                        end = len(chunk)
+                        in_part += end - pos
+                    else:
+                        end = at + 1
+                        new_part = True
+                pending.write(chunk[pos:end])
+                pos = end
+            ctx.check()
+            progress()
+        if pending is not None:
+            pending.commit()
+            pending = None
+    except BaseException:
+        if pending is not None:
+            pending.abort()
+        raise
+    return lines + (1 if last and last != b"\n" else 0)
 
 
 def rule_key(params: dict):
@@ -276,33 +378,45 @@ def _split_by_rule(ctx: JobContext, location, adapter, info, params: dict) -> di
             handle.seek(0)
             reader = tm.counted(handle, on_bytes)
             decode = "utf-8" if encoding in ("utf-16", "utf-8-sig") else encoding
-            if encoding == "utf-16":
-                reader = io.BufferedReader(_Utf8(io.TextIOWrapper(reader, encoding="utf-16", newline="")))
-            buffers: dict[str, list[bytes]] = {}
-            buffered = 0
-            for raw in reader:
-                if lines == 0 and raw.startswith(b"\xef\xbb\xbf"):
-                    raw = raw[3:]
-                text = raw.decode(decode, errors="replace").rstrip("\r\n")
-                name = group_name(key_of(text), ext)
-                if name not in counts:
-                    if len(counts) >= MAX_GROUPS:
-                        raise tm.TextError(path, f"this would make more than {MAX_GROUPS} files", "too_many_files", 413)
-                    counts[name] = 0
-                    keys[name] = key_of(text) or ""
-                counts[name] += 1
-                buffers.setdefault(name, []).append(raw)
-                buffered += len(raw)
-                lines += 1
-                if buffered > 4 * 1024 * 1024:
-                    for n, chunk in buffers.items():
-                        write(n, b"".join(chunk))
-                    buffers.clear()
-                    buffered = 0
-                    ctx.check()
-                    ctx.progress(done=done, total=max(total, done), message=f"{len(counts)} files")
-            for n, chunk in buffers.items():
-                write(n, b"".join(chunk))
+            if encoding != "utf-16" and textparallel.can_run(ctx, adapter, total):
+                tm.tmp_space(ctx, dest, total)
+                workdir = tm.workdir_for(ctx, "split")
+                try:
+                    counts, lines = textparallel.split_by_rule(
+                        ctx, adapter, path, total, {"rule": params.get("rule"), "separator": params.get("separator"),
+                                                    "field": params.get("field"), "path": path},
+                        ext, decode, staging_fd, workdir, on_bytes, MAX_GROUPS)
+                finally:
+                    shutil.rmtree(workdir, ignore_errors=True)
+            else:
+                if encoding == "utf-16":
+                    reader = io.BufferedReader(_Utf8(io.TextIOWrapper(reader, encoding="utf-16", newline="")))
+                buffers: dict[str, list[bytes]] = {}
+                buffered = 0
+                for raw in reader:
+                    if lines == 0 and raw.startswith(b"\xef\xbb\xbf"):
+                        raw = raw[3:]
+                    text = raw.decode(decode, errors="replace").rstrip("\r\n")
+                    name = group_name(key_of(text), ext)
+                    if name not in counts:
+                        if len(counts) >= MAX_GROUPS:
+                            raise tm.TextError(path, f"this would make more than {MAX_GROUPS} files",
+                                               "too_many_files", 413)
+                        counts[name] = 0
+                        keys[name] = key_of(text) or ""
+                    counts[name] += 1
+                    buffers.setdefault(name, []).append(raw)
+                    buffered += len(raw)
+                    lines += 1
+                    if buffered > 4 * 1024 * 1024:
+                        for n, chunk in buffers.items():
+                            write(n, b"".join(chunk))
+                        buffers.clear()
+                        buffered = 0
+                        ctx.check()
+                        ctx.progress(done=done, total=max(total, done), message=f"{len(counts)} files")
+                for n, chunk in buffers.items():
+                    write(n, b"".join(chunk))
         finally:
             for fd in open_files.values():
                 os.close(fd)

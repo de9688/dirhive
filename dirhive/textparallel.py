@@ -22,7 +22,8 @@ Comparing, adding to a master file, joining and counting are spread the same way
 piece's lines are read, keyed and their keys sorted into groups; each group is matched (or
 counted) by one process, the pieces in their order; and the kept pieces are written out in
 the input's order. Counting uses the groups of its bucket files, so that ties come out the
-same.
+same. Splitting by a rule sorts each piece's lines into the rule's groups, and each group's
+file is then put together by one process from its lines in each piece, in order.
 
 The helpers are this module run as ``python -m dirhive.textparallel``: they get only a
 socket to the job and the files sent over it, none of the server's settings.
@@ -573,10 +574,60 @@ def task_tally(fds, *, group, pieces, workdir, keep_at, top, least, save):
     return result
 
 
+def task_split(fds, *, parts, rule, ext, decode, first, workdir, piece_id, max_groups):
+    """The lines of a piece sorted into the groups of a split by rule, in their order and as
+    they are in the file; the groups in the order they first come."""
+    from .texttools import group_name, rule_key
+
+    key_of = rule_key(rule)
+    groups: dict[str, list[bytes]] = {}
+    for fd, (offset, length, _encoding) in zip(fds, parts, strict=True):
+        data = _read(fd, offset, length)
+        if first and offset == 0 and data.startswith(b"\xef\xbb\xbf"):
+            data = data[3:]
+        raws = data.split(b"\n")
+        del data
+        last = raws.pop()
+        for raw in raws:
+            name = group_name(key_of(raw.decode(decode, errors="replace").rstrip("\r\n")), ext)
+            got = groups.get(name)
+            if got is None:
+                if len(groups) >= max_groups:
+                    return {"too_many": True}
+                got = groups[name] = []
+            got.append(raw + b"\n")
+        if last:
+            name = group_name(key_of(last.decode(decode, errors="replace").rstrip("\r\n")), ext)
+            if name not in groups and len(groups) >= max_groups:
+                return {"too_many": True}
+            groups.setdefault(name, []).append(last)
+    names = list(groups)
+    _write_blocks(os.path.join(workdir, f"p-{piece_id}"), [b"".join(groups[n]) for n in names],
+                  [len(groups[n]) for n in names])
+    return {"names": names, "counts": [len(groups[n]) for n in names]}
+
+
+def task_gather(fds, *, name, sources, workdir):
+    """One group's file of a split by rule, made in the folder sent (``fds[0]``) from its
+    lines in each piece, in order."""
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                 dir_fd=fds[0])
+    try:
+        for piece, index in sources:
+            data, _n = _read_block(os.path.join(workdir, f"p-{piece}"), index)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)
+    return {}
+
+
 TASKS = {"read": task_read, "repeats": task_repeats, "write": task_write, "route": task_route,
          "order": task_order, "keys": task_keys, "lines": task_lines, "against": task_against,
          "kept": task_kept, "table": task_table, "match": task_match, "joined": task_joined,
-         "count": task_count, "tally": task_tally}
+         "count": task_count, "tally": task_tally, "split": task_split,
+         "gather": task_gather}
 
 
 # -- the helper processes ------------------------------------------------------------------
@@ -1152,6 +1203,59 @@ def write_counts(workdir: str, groups: int, pending, check) -> None:
             if n:
                 pending.write(data)
                 check()
+
+
+def split_by_rule(ctx, adapter, path: str, size: int, rule: dict, ext: str, decode: str, staging_fd: int,
+                  workdir: str, on_bytes, max_groups: int) -> tuple[dict[str, int], int]:
+    """The split by rule of texttools._split_by_rule with helper processes: each group's
+    file made in the folder ``staging_fd``, the same as with one process. (lines in each
+    group, by file name in the order they first come; lines in all)."""
+    piece_bytes, count, _ = _layout(ctx, size)
+    os.makedirs(workdir, mode=0o700, exist_ok=True)
+    pieces: list[_Piece] = []
+    found: dict[int, dict] = {}
+    stats = tm.Stats()
+
+    def tasks():
+        for p in _plan(adapter, [(path, size)], stats, piece_bytes, False, pieces):
+            yield ("split", {"parts": p.parts, "rule": rule, "ext": ext, "decode": decode, "first": p.id == 0,
+                             "workdir": workdir, "piece_id": p.id, "max_groups": max_groups},
+                   [h.fileno() for h in p.handles], p)
+
+    def split_done(p: _Piece, result) -> None:
+        if result.get("too_many"):
+            raise tm.TextError(path, f"this would make more than {max_groups} files", "too_many_files", 413)
+        found[p.id] = result
+        p.handles = []
+        on_bytes(p.size)
+
+    def work(helpers: Helpers):
+        helpers.run(tasks(), split_done)
+        if stats.skipped:
+            raise tm.TextError(path, "the file could not be read", stats.skipped[0][1])
+        counts: dict[str, int] = {}
+        sources: dict[str, list[tuple[int, int]]] = {}
+        for p in pieces:
+            for index, (name, n) in enumerate(zip(found[p.id]["names"], found[p.id]["counts"], strict=True)):
+                if name not in counts:
+                    if len(counts) >= max_groups:
+                        raise tm.TextError(path, f"this would make more than {max_groups} files",
+                                           "too_many_files", 413)
+                    counts[name] = 0
+                    sources[name] = []
+                counts[name] += n
+                sources[name].append((p.id, index))
+        made = [0]
+
+        def gather_done(_name, _result) -> None:
+            made[0] += 1
+            ctx.progress(message=f"{made[0]}/{len(counts)} files")
+
+        helpers.run((("gather", {"name": name, "sources": src, "workdir": workdir}, [staging_fd], name)
+                     for name, src in sources.items()), gather_done)
+        return counts, sum(counts.values())
+
+    return _with_helpers(count, ctx.check, work)
 
 
 if __name__ == "__main__":
