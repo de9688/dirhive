@@ -72,6 +72,8 @@ curl -H "$H" -T notes.txt "$DIRHIVE/api/locations/1/upload?path=Docs/notes.txt"
 curl -H "$H" -H "Content-Type: application/json" -d '{"path": "Docs/2026"}' $DIRHIVE/api/locations/1/folders
 curl -H "$H" -H "Content-Type: application/json" -d '{"path": "Docs/2026", "name": "Archive 2026"}' $DIRHIVE/api/locations/1/rename
 curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["Docs/old.txt"]}' $DIRHIVE/api/locations/1/trash
+# Moving and trashing take up to 1,000 paths a request (they are done while it waits);
+# send more in several requests. Copying, a background job, takes up to 10,000.
 
 # Search a location by name: every word must be in the name (ignoring case)
 curl -H "$H" "$DIRHIVE/api/locations/1/search?q=invoice+2026"

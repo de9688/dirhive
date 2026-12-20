@@ -357,23 +357,48 @@ async function star(itemPath: string) {
   }
 }
 
+/** Moving and trashing are done while the request waits, at most BATCH items a request:
+ * a bigger selection is sent in parts, one after the other. */
+const BATCH = 1000
+/** Copying is a background job, of at most this many items. */
+const COPY_MAX = 10_000
+
+function inBatches<T>(items: T[]): T[][] {
+  const out: T[][] = []
+  for (let i = 0; i < items.length; i += BATCH) out.push(items.slice(i, i + BATCH))
+  return out
+}
+
 async function move(target: string, targetLocationId: number) {
   const paths = [...selected.value]
-  const result = await api.post<{ results: OpResult[]; job: Job | null }>(`/locations/${locationId.value}/move`, {
-    paths, target, target_location_id: targetLocationId,
-  })
-  if (result.job) {
-    trackTransfer(result.job)
-    notify(t('files.moveStarted', { n: result.job.params.paths?.length ?? paths.length }))
+  const results: OpResult[] = []
+  let queued = 0
+  try {
+    for (const part of inBatches(paths)) {
+      const result = await api.post<{ results: OpResult[]; job: Job | null }>(`/locations/${locationId.value}/move`, {
+        paths: part, target, target_location_id: targetLocationId,
+      })
+      if (result.job) {
+        trackTransfer(result.job)
+        queued += result.job.params.paths?.length ?? part.length
+      }
+      results.push(...result.results)
+    }
+  } finally {
+    if (queued) notify(t('files.moveStarted', { n: queued }))
+    const now = results.filter((r) => !r.queued)
+    if (now.length) report(now, 'files.moved')
+    else if (results.length) selected.value = new Set()
+    if (results.length) await afterChange()
   }
-  const now = result.results.filter((r) => !r.queued)
-  if (now.length) report(now, 'files.moved')
-  else selected.value = new Set()
-  await afterChange()
 }
 
 async function copy(target: string, targetLocationId: number, onConflict: Conflict) {
   const paths = [...selected.value]
+  if (paths.length > COPY_MAX) {
+    notify(t('files.copyTooMany', { n: COPY_MAX.toLocaleString() }), 'error', 8000)
+    return
+  }
   const result = await api.post<{ job: Job }>(`/locations/${locationId.value}/copy`, {
     paths, target, target_location_id: targetLocationId, on_conflict: onConflict,
   })
@@ -430,9 +455,19 @@ function downloadZip() {
 }
 
 async function trash() {
-  const result = await api.post<{ results: OpResult[] }>(`/locations/${locationId.value}/trash`, { paths: [...selected.value] })
-  report(result.results, 'files.trashed')
-  await afterChange()
+  const results: OpResult[] = []
+  try {
+    for (const part of inBatches([...selected.value])) {
+      const result = await api.post<{ results: OpResult[] }>(`/locations/${locationId.value}/trash`, { paths: part })
+      results.push(...result.results)
+    }
+  } finally {
+    // What was trashed before a part failed is reported (and gone from the list) all the same.
+    if (results.length) {
+      report(results, 'files.trashed')
+      await afterChange()
+    }
+  }
 }
 
 function download(entry: Entry) {

@@ -21,6 +21,13 @@ upgrades the database).
 - Administrators see `root_writable` for each location: `false` when DirHive cannot write
   to its folder.
 
+### Files
+
+- Moving or trashing more than 1,000 selected items in the web interface failed with
+  "a field is not filled in correctly" (the API takes 1,000 paths a request): the page now
+  sends them in parts of 1,000. Copying, a background job, takes up to 10,000 items, and a
+  bigger selection is told so.
+
 ### Archives and text files
 
 - Large merges (more than 64 MB of text, also removing the repeats of one file, sorting,

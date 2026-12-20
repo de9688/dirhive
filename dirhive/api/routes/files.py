@@ -71,6 +71,8 @@ class MoveIn(PathsIn):
 
 
 class CopyIn(MoveIn):
+    # A background job, unlike moving and trashing, which are done while the request waits.
+    paths: list[str] = Field(min_length=1, max_length=10_000)
     on_conflict: Literal["rename", "skip", "fail"] = "rename"
 
 
