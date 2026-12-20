@@ -55,7 +55,7 @@ server.
 | `DIRHIVE_WORKER_CONCURRENCY` | `index=1,transfer=2` | How many jobs of each kind one worker runs at once, as `kind=N,...`. Kinds not listed run one at a time; `0` turns a kind off for this worker. Kinds: `index`, `transfer`, `extract`, `duplicates`, `dedupe`, and those of plugins |
 | `DIRHIVE_JOB_LEASE_SECONDS` | `60` | A running job whose worker has been silent this long is given to another worker |
 | `DIRHIVE_FULL_INDEX_HOURS` | `24` | Scheduled index runs are quick, but a run is a full one when the last full run of the location is older than this |
-| `DIRHIVE_TEXT_WORKERS` | `0` | Helper processes one large merge, comparison, join, addition to a master file or count (more than 64 MB of text) runs on. `0` means half the processors, at most 64 and no more than one per GB of free memory; `1` does the work in the job's own process. Each helper holds up to about 1 GB. The result is the same whatever the number |
+| `DIRHIVE_TEXT_WORKERS` | `0` | Helper processes one large merge, comparison, join, addition to a master file, count or split by a rule (more than 64 MB of text) runs on. `0` means half the processors, at most 64 and no more than one per GB of free memory; `1` does the work in the job's own process. Each helper holds up to about 1 GB. The result is the same whatever the number |
 
 How often each location is indexed again is set per location, in the web interface
 (Administration, Locations) or with `index_every_minutes` in `PATCH /api/locations/{id}`.

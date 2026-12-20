@@ -623,8 +623,9 @@ address's host); then `top` holds the most common values, `no_value` the lines w
 one. `save` (a file name) also writes every value and its count, `value<TAB>count`, most
 common first, next to the first chosen file (`saved` in the result).
 
-Like a merge, `text/compare`, `text/join`, `text/append` and `text/stats` run on several
-helper processes when their files hold more than 64 MB together (`DIRHIVE_TEXT_WORKERS`),
+Like a merge, `text/compare`, `text/join`, `text/append`, `text/stats` and `text/split` by a
+rule run on several helper processes when their files hold more than 64 MB together
+(`DIRHIVE_TEXT_WORKERS`),
 with work files in the data folder; the file and result are the same as with one process.
 
 ### Finding the structure of lines

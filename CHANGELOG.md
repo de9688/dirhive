@@ -36,6 +36,11 @@ upgrades the database).
   On 1 GB against 0.5 GB of passwords (130 million lines), on 48 processes: comparing
   from 12 minutes to 30 seconds, joining from 17 minutes to 36 seconds, counting with
   every value saved from 13 minutes to 51 seconds.
+- Splitting is faster. By lines, size or number of parts, the file is copied in large
+  chunks instead of line by line (1 GB into 88 parts of a million lines: 68 s to 6 s).
+  By a rule, a file of more than 64 MB is sorted into its groups by several processes
+  (1 GB by first letter: 182 s to 11 s; by domain: 106 s to 8 s). The files made are the
+  same as before.
 - A **Toolbox** page in the left menu lists every text and archive tool with what it does
   and what it works on; picking one opens the file page with a banner saying what to tick,
   and starts the tool from there.

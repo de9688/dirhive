@@ -230,3 +230,91 @@ def test_pieces_end_after_a_line_end(tmp_path):
 def test_workers_setting(settings):
     assert textparallel.workers_for(dataclasses.replace(settings, text_workers=5)) == 5
     assert textparallel.workers_for(settings) >= 1
+
+
+# -- splitting -------------------------------------------------------------------------------
+
+
+def _split_files(box, folder: str) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in sorted((box / folder).iterdir())}
+
+
+def _old_split(data: bytes, by: str, count: int) -> list[bytes]:
+    """The parts the line-by-line loop made."""
+    import io
+
+    part_bytes = -(-len(data) // count) if by == "parts" else count
+    out: list[list[bytes]] = []
+    in_part = 0
+    for line in io.BytesIO(data):
+        full = (in_part >= count if by == "lines"
+                else in_part >= part_bytes and (by == "bytes" or len(out) < count))
+        if not out or full:
+            out.append([])
+            in_part = 0
+        out[-1].append(line)
+        in_part += 1 if by == "lines" else len(line)
+    return [b"".join(p) for p in out]
+
+
+SPLIT_FILES = {
+    "u8.txt": "d/u8.txt", "cr.txt": "d/cr.txt", "gb.txt": "d/gb.txt", "sig.txt": "d/sub/sig.txt",
+    "long.txt": "d/sub/long.txt", "crlf.txt": "d/crlf.txt",
+}
+
+
+@pytest.mark.parametrize("chunk", [5, 64, 8 * 1024 * 1024])
+@pytest.mark.parametrize(("by", "count"), [("lines", 1), ("lines", 7), ("lines", 400), ("bytes", 1), ("bytes", 33),
+                                           ("bytes", 2500), ("parts", 1), ("parts", 3), ("parts", 7000)])
+def test_split_in_chunks_same_parts(client, db, settings, box, monkeypatch, chunk, by, count):
+    from dirhive import texttools
+
+    c, loc = client
+    monkeypatch.setattr(texttools, "_CHUNK", chunk)
+    if chunk < 1000:  # several blocks of line ends in each chunk
+        monkeypatch.setattr(texttools, "_BLOCK", max(1, chunk // 4))
+    for name, src in SPLIT_FILES.items():
+        data = (box / src).read_bytes()
+        n = len(data.split(b"\n")) + 3 if by == "parts" and count > 1000 else count  # more parts than lines
+        result = _run(c, db, settings, loc, 1, {"path": src, "by": by, "count": n, "dest": "",
+                                                "name": f"{name}-{by}-{n}-{chunk}"}, "split")
+        parts = list(_split_files(box, result["path"]).values())
+        assert parts == _old_split(data, by, n), name
+        assert result["files"] == len(parts)
+        assert result["lines"] == data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+
+
+RULES = [{"rule": "first_char"}, {"rule": "domain"}, {"rule": "column", "separator": "|", "field": 2}]
+
+
+@pytest.mark.parametrize("rule", RULES, ids=[r["rule"] for r in RULES])
+def test_split_by_rule_same_with_helpers(client, db, settings, box, monkeypatch, rule):
+    c, loc = client
+    started = _count_helpers(monkeypatch)
+    big = box / "big.txt"
+    big.write_bytes(codecs.BOM_UTF8 + b"".join((box / src).read_bytes() for src in ("d/u8.txt", "d/crlf.txt",
+                                                                                     "d/cr.txt", "d/u8.txt"))
+                    + b"zz@last.com|tail")
+    for src in ("big.txt", "d/gb.txt", "d/sub/sig.txt", "d/u8.txt"):
+        body = {"path": src, "by": "rule", **rule, "dest": ""}
+        one = _run(c, db, settings, loc, 1, {**body, "name": f"one-{src.replace('/', '_')}"}, "split")
+        n = len(started)
+        many = _run(c, db, settings, loc, 3, {**body, "name": f"many-{src.replace('/', '_')}"}, "split")
+        assert started[n:] == [3]
+        assert _split_files(box, one.pop("path")) == _split_files(box, many.pop("path"))
+        assert one == many and one["files"] > 1
+    assert not list((settings.data_dir / "tmp").glob("split-*"))
+
+
+def test_split_by_rule_too_many_groups(client, db, settings, box, monkeypatch):
+    from dirhive import texttools
+
+    c, loc = client
+    monkeypatch.setattr(texttools, "MAX_GROUPS", 5)
+    for workers in (1, 3):
+        r = c.post(f"/api/locations/{loc}/text/split", json={"path": "d/u8.txt", "by": "rule", "rule": "column",
+                                                             "separator": "|", "field": 2, "dest": ""})
+        Worker(db, dataclasses.replace(settings, text_workers=workers)).run_until_idle()
+        job = c.get(f"/api/jobs/{r.json()['id']}").json()
+        assert job["state"] == "failed" and "too_many_files" in str(job), job
+    assert not [p for p in box.iterdir() if "split" in p.name]
