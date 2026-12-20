@@ -52,6 +52,7 @@ import re
 import shutil
 
 from . import textmerge as tm
+from . import textparallel
 from .jobs import JobContext, register
 from .paths import join, normalize, split
 from .storage.base import StorageError
@@ -454,6 +455,10 @@ class _Reading:
         self.done += n
         self.ctx.progress(done=self.done, total=max(self.total, self.done), message=f"{self.lines:,} lines")
 
+    def advance(self, n: int, lines: int) -> None:
+        self.lines += lines
+        self.on_bytes(n)
+
     def __call__(self, files, stats: tm.Stats):
         for line in _plain(tm._lines(self.adapter, files, stats, headers=False, on_bytes=self.on_bytes,
                                      check=self.ctx.check), self.trim):
@@ -493,7 +498,8 @@ def compare(ctx: JobContext, params: dict) -> dict:
                         else split(normalize(paths[0]))[0])
     tm.dest_space(adapter, dest, keep_total)
     big = look_total > tm.MEMORY_LIMIT
-    if big:
+    parallel = textparallel.can_run(ctx, adapter, keep_total + look_total)
+    if big or parallel:
         tm.tmp_space(ctx, dest, 2 * keep_total + look_total // 2)
     ignore_case, trim = bool(params.get("ignore_case")), bool(params.get("trim", True))
     stats_keep, stats_look = tm.Stats(), tm.Stats()
@@ -507,12 +513,18 @@ def compare(ctx: JobContext, params: dict) -> dict:
     workdir = tm.workdir_for(ctx, "compare")
     counter = {"duplicates": 0}
     try:
-        lines = _against(read(keep_files, stats_keep), read(look_files, stats_look), key_of, key_of,
-                         want_in=mode == "both", deduping=bool(params.get("dedupe", True)), big=big,
-                         workdir=workdir, count=tm.bucket_count(max(keep_total, look_total)),
-                         counter=counter, check=ctx.check)
         newline = "\r\n" if params.get("newline") == "crlf" else "\n"
-        lines_out = tm.write_lines(pending, lines, newline, ctx.check)
+        if parallel:
+            lines_out, counter["duplicates"] = textparallel.against(
+                ctx, adapter, keep_files, look_files, stats_keep, stats_look, pending,
+                key={"ignore_case": ignore_case, "dedupe_key": key_spec}, trim=trim, want_in=mode == "both",
+                deduping=bool(params.get("dedupe", True)), newline=newline, workdir=workdir, advance=read.advance)
+        else:
+            lines = _against(read(keep_files, stats_keep), read(look_files, stats_look), key_of, key_of,
+                             want_in=mode == "both", deduping=bool(params.get("dedupe", True)), big=big,
+                             workdir=workdir, count=tm.bucket_count(max(keep_total, look_total)),
+                             counter=counter, check=ctx.check)
+            lines_out = tm.write_lines(pending, lines, newline, ctx.check)
         info = pending.commit()
     except BaseException:
         pending.abort()
@@ -570,7 +582,8 @@ def join_files(ctx: JobContext, params: dict) -> dict:
                         else split(normalize((params.get("a") or [""])[0]))[0])
     tm.dest_space(adapter, dest, a_total + b_total)
     big = b_total > tm.MEMORY_LIMIT
-    if big:
+    parallel = textparallel.can_run(ctx, adapter, a_total + b_total)
+    if big or parallel:
         tm.tmp_space(ctx, dest, 2 * a_total + 2 * b_total)
     ignore_case, trim = bool(params.get("ignore_case")), bool(params.get("trim", True))
     stats_a, stats_b = tm.Stats(), tm.Stats()
@@ -647,7 +660,15 @@ def join_files(ctx: JobContext, params: dict) -> dict:
     workdir = tm.workdir_for(ctx, "join")
     try:
         newline = "\r\n" if params.get("newline") == "crlf" else "\n"
-        lines_out = tm.write_lines(pending, bucketed() if big else in_memory(), newline, ctx.check)
+        if parallel:
+            lines_out, counts["matched"], counts["unmatched"] = textparallel.join(
+                ctx, adapter, a_files, b_files, stats_a, stats_b, pending,
+                key_a={"ignore_case": ignore_case, "dedupe_key": key_a},
+                key_b={"ignore_case": ignore_case, "dedupe_key": key_b}, spec_b=key_b, take=take, joiner=joiner,
+                keep_unmatched=unmatched == "keep", trim=trim, newline=newline, workdir=workdir,
+                advance=read.advance)
+        else:
+            lines_out = tm.write_lines(pending, bucketed() if big else in_memory(), newline, ctx.check)
         info = pending.commit()
     except BaseException:
         pending.abort()
@@ -700,7 +721,8 @@ def append(ctx: JobContext, params: dict) -> dict:
     folder = split(target)[0]
     tm.dest_space(adapter, folder, before.size + src_total)
     big = before.size > tm.MEMORY_LIMIT
-    if big:
+    parallel = textparallel.can_run(ctx, adapter, before.size + src_total)
+    if big or parallel:
         tm.tmp_space(ctx, folder, 2 * src_total + before.size // 2)
     ignore_case, trim = bool(params.get("ignore_case")), bool(params.get("trim", True))
     stats_new, stats_master = tm.Stats(), tm.Stats()
@@ -729,10 +751,16 @@ def append(ctx: JobContext, params: dict) -> dict:
             tm.write_lines(pending, (line for _, line in tm._lines(adapter, master, copy_stats, headers=False,
                                                                      on_bytes=read.on_bytes, check=ctx.check)),
                            newline, ctx.check)
-        lines = _against(read(sources, stats_new), read(master, stats_master), key_of, key_of, want_in=False,
-                         deduping=True, big=big, workdir=workdir,
-                         count=tm.bucket_count(max(before.size, src_total)), counter=counter, check=ctx.check)
-        added = tm.write_lines(pending, lines, newline, ctx.check)
+        if parallel:
+            added, counter["duplicates"] = textparallel.against(
+                ctx, adapter, sources, master, stats_new, stats_master, pending,
+                key={"ignore_case": ignore_case, "dedupe_key": key_spec}, trim=trim, want_in=False, deduping=True,
+                newline=newline, workdir=workdir, advance=read.advance)
+        else:
+            lines = _against(read(sources, stats_new), read(master, stats_master), key_of, key_of, want_in=False,
+                             deduping=True, big=big, workdir=workdir,
+                             count=tm.bucket_count(max(before.size, src_total)), counter=counter, check=ctx.check)
+            added = tm.write_lines(pending, lines, newline, ctx.check)
         now = adapter.stat(target)
         if (now.size, now.mtime_ns) != (before.size, before.mtime_ns):
             raise tm.TextError(target, "the master file changed while it was read", "changed", 409)
@@ -899,6 +927,7 @@ def count_lines(ctx: JobContext, params: dict) -> dict:
     workdir = tm.workdir_for(ctx, "stats")
     saved = None
     table = None
+    groups = None  # set when helper processes did the counting, with this many groups
     try:
         if save:
             os.makedirs(workdir, mode=0o700)
@@ -913,6 +942,13 @@ def count_lines(ctx: JobContext, params: dict) -> dict:
             if table is not None:
                 for key, n in counts.items():
                     table.add(texts[key], n)
+        elif textparallel.can_run(ctx, adapter, total):
+            got = textparallel.count(
+                ctx, adapter, files, stats, what={"group": group, "column": params.get("column")}, trim=trim,
+                ignore_case=ignore_case, keep_at=1 if grouping or save else 2, top=top, least=least,
+                save=bool(save), workdir=workdir, advance=lambda n, _lines: on_bytes(n))
+            empty, longest, chars, no_value = got["empty"], got["longest"], got["chars"], got["no_value"]
+            distinct, repeated_lines, best, groups = got["distinct"], got["repeated"], got["best"], got["groups"]
         else:
             count = tm.bucket_count(total)
             os.makedirs(workdir, mode=0o700, exist_ok=True)
@@ -943,7 +979,10 @@ def count_lines(ctx: JobContext, params: dict) -> dict:
             name = free_name(adapter, dest, save, False)
             pending = adapter.begin_write(join(dest, name))
             try:
-                tm.write_lines(pending, (f"{text}\t{n}" for text, n in table.rows()), "\n", ctx.check)
+                if groups is not None:
+                    textparallel.write_counts(workdir, groups, pending, ctx.check)
+                else:
+                    tm.write_lines(pending, (f"{text}\t{n}" for text, n in table.rows()), "\n", ctx.check)
                 info = pending.commit()
             except BaseException:
                 pending.abort()
