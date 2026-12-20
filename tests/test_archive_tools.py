@@ -219,3 +219,67 @@ def test_pack_refusals(client, db, settings, box):
     assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_name"
     job = _pack(c, db, settings, loc, paths=["src/nothing"], name="x.zip")
     assert job["state"] == "failed"
+
+
+# -- several processes -------------------------------------------------------------------
+
+
+def _tree(folder):
+    out = {}
+    for p in sorted(folder.rglob("*")):
+        rel = str(p.relative_to(folder))
+        out[rel] = ("dir", None, None) if p.is_dir() else ("file", p.read_bytes(), int(p.stat().st_mtime))
+    return out
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name")
+def test_extract_zip_same_with_several_processes(client, db, settings, box, monkeypatch):
+    import dataclasses
+    import random
+    import stat as st
+
+    from dirhive import archives
+
+    monkeypatch.setattr(archives, "PARALLEL_BYTES", 0)
+    argvs = []
+    real = archives.limits.stream
+
+    def stream(argv, **kw):
+        argvs.extend(argv)
+        return real(argv, **kw)
+    monkeypatch.setattr(archives.limits, "stream", stream)
+    rng = random.Random(3)
+    path = box / "many.zip"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for i in range(60):
+            info = zipfile.ZipInfo(f"d{i % 7}/f{i}.txt", date_time=(2023, 1 + i % 12, 2, 3, 4, 6))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(info, rng.randbytes(rng.randint(0, 50000)) if i % 3 else b"line\n" * rng.randint(1, 9000))
+        z.writestr("empty/", b"")
+        z.writestr("zero.txt", b"")
+        z.writestr("d1/f1.txt", b"the same name again")
+        z.writestr("../escape.txt", b"no")
+        z.writestr("clash", b"a file")
+        z.writestr("clash/below.txt", b"cannot go under a file")
+        link = zipfile.ZipInfo("link")
+        link.create_system = 3
+        link.external_attr = (st.S_IFLNK | 0o777) << 16
+        z.writestr(link, "/etc/passwd")
+    c, loc = client
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    got = {}
+    for workers in (1, 3):
+        r = c.post(f"/api/locations/{loc}/extract", json={"path": "many.zip", "into_folder": True})
+        assert r.status_code == 202, r.text
+        Worker(db, dataclasses.replace(settings, text_workers=workers)).run_until_idle()
+        job = c.get(f"/api/jobs/{r.json()['id']}").json()
+        assert job["state"] == "succeeded", job
+        got[workers] = job["result"], _tree(box / job["result"]["target"])
+    (one, tree1), (many, tree3) = got[1], got[3]
+    assert tree1 == tree3 and len(tree1) > 60
+    for name in ("target", "created", "renamed"):  # the second goes next to the first
+        one.pop(name), many.pop(name)
+    assert one == many
+    assert [a for a in argvs if a.startswith("workers=")] == ["workers=3"]
+    assert sorted(p for p, _ in one["skipped"]) == ["../escape.txt", "clash/below.txt", "d1/f1.txt", "link"]

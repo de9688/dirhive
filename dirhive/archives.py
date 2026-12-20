@@ -806,6 +806,9 @@ def _extraction_problems(result: limits.Result, path: str, password: str | None)
             if line.strip().startswith("ERROR")][:20]
 
 
+PARALLEL_BYTES = 64 * 1024 * 1024  # zips with more than this to extract are filled by several processes
+
+
 def _run_extraction(ctx: JobContext, opened: _Opened, listing: Listing, out_fd: int, *, only: bool,
                     files: list[dict], junk: set[str], wanted: set[str] | None, biggest: int,
                     password: str | None, report) -> tuple[limits.Result, dict, list[list[str]]]:
@@ -838,6 +841,12 @@ def _run_extraction(ctx: JobContext, opened: _Opened, listing: Listing, out_fd: 
         with _path_list(settings, wanted) as list_fd:
             if list_fd is not None:
                 argv.append(str(list_fd))
+            if archive.format == "zip" and total > PARALLEL_BYTES and len(files) > 1:
+                from .textparallel import workers_for
+
+                count = min(workers_for(settings), len(files))
+                if count > 1:
+                    argv.append(f"workers={count}")
             result = limits.stream(argv, on_output=on_output, check=ctx.check,
                                    pass_fds=(*fds, *([list_fd] if list_fd is not None else [])), timeout=timeout)
         return result, child_result, left_out

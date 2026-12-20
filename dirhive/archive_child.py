@@ -4,7 +4,7 @@
 
     python -I -m dirhive.archive_child list    FORMAT FD MAX_ENTRIES
     python -I -m dirhive.archive_child read    FORMAT FD ENTRY MAX_BYTES [partial]
-    python -I -m dirhive.archive_child extract FORMAT FD DEST_FD MAX_FILE_BYTES [ONLY_FD]
+    python -I -m dirhive.archive_child extract FORMAT FD DEST_FD MAX_FILE_BYTES [ONLY_FD] [workers=N]
     python -I -m dirhive.archive_child rewrite FORMAT FD OUT_FD DROP_FD COMPRESSION MAX_OUT_BYTES
     python -I -m dirhive.archive_child edit    FORMAT FD OUT_FD PLAN_FD COMPRESSION MAX_OUT_BYTES [SRC_FD]
 
@@ -13,7 +13,9 @@ The archive is the open file FD. ``list`` prints one JSON object per entry, then
 regular files and folders below the folder DEST_FD (never links or special files, never
 outside it), printing {"files": n, "bytes": n} now and then and a final summary; with
 ONLY_FD (an open file holding a JSON list of entry paths, as ``list`` prints them) only
-those entries. ``rewrite`` writes a copy of the archive to the open file OUT_FD without
+those entries. With ``workers=N`` (zip only) the folders and files are first made in
+the archive's order, empty, then N processes forked from this one fill the files at once,
+each with the archive opened again. ``rewrite`` writes a copy of the archive to the open file OUT_FD without
 the entries listed in DROP_FD (zip: entries keep their compression method, names are
 stored as UTF-8; tar: COMPRESSION is "", gz, bz2 or xz), printing progress the same way.
 ``edit`` does the same with a plan (an open file holding JSON): {"drop": [entry paths],
@@ -24,8 +26,10 @@ must be regular files. Encrypted entries are reported as such and never opened.
 
 from __future__ import annotations
 
+import heapq
 import json
 import os
+import selectors
 import stat
 import sys
 import tarfile
@@ -38,6 +42,7 @@ from dirhive import limits
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _NEW = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 _CHUNK = 1024 * 1024
+_FILL = os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC  # a file made empty before
 
 
 def clean_path(name: str) -> str | None:
@@ -158,33 +163,52 @@ def _read_list(fd: int) -> set[str]:
         return set(json.loads(f.read().decode("utf-8")))
 
 
-def cmd_extract(fmt: str, fd: int, dest: int, max_file: int, only: set[str] | None = None) -> None:
+def _write_member(opener, wfd: int, mtime: str | None, count) -> None:
+    with opener() as src:
+        while chunk := src.read(_CHUNK):
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(wfd, view):]
+            count(len(chunk))
+    if mtime:
+        stamp = datetime.fromisoformat(mtime).timestamp()
+        os.utime(wfd, (stamp, stamp))
+
+
+def cmd_extract(fmt: str, fd: int, dest: int, max_file: int, only: set[str] | None = None,
+                workers: int = 1) -> None:
     out = sys.stdout
     cache: dict[str, int] = {}
     files = dirs = total = 0
-    skipped: list[list[str]] = []
+    skipped: list[tuple[int, str, str]] = []  # (order in the archive, path, why)
     skipped_count = 0
     last = 0.0
+    later: list[tuple[int, str, int, str | None]] = []  # files the workers fill: (order, path, size, mtime)
+    parallel = workers > 1 and fmt == "zip"
 
-    def skip(name: str, why: str) -> None:
+    def skip(order: int, name: str, why: str) -> None:
         nonlocal skipped_count
         skipped_count += 1
         if len(skipped) < 50:
-            skipped.append([name, why])
+            skipped.append((order, name, why))
 
-    for name, kind, size, mtime, encrypted, opener in _members(fmt, fd):
+    def count(n: int) -> None:
+        nonlocal total
+        total += n
+
+    for order, (name, kind, size, mtime, encrypted, opener) in enumerate(_members(fmt, fd)):
         if only is not None and name not in only:
             continue
         path = clean_path(name)
         if path is None:
-            skip(name, "unsafe path")
+            skip(order, name, "unsafe path")
             continue
         parts = path.split("/")
         if kind in ("link", "special"):
-            skip(path, "symbolic link" if kind == "link" else "special file")
+            skip(order, path, "symbolic link" if kind == "link" else "special file")
             continue
         if encrypted:
-            skip(path, "encrypted")
+            skip(order, path, "encrypted")
             continue
         try:
             if kind == "dir":
@@ -193,34 +217,153 @@ def cmd_extract(fmt: str, fd: int, dest: int, max_file: int, only: set[str] | No
                 continue
             parent = _open_dirs(dest, parts[:-1], cache)
             if size > max_file:
-                skip(path, "larger than the listed sizes")
+                skip(order, path, "larger than the listed sizes")
                 continue
             try:
                 wfd = os.open(parts[-1], _NEW, 0o644, dir_fd=parent)
             except FileExistsError:
-                skip(path, "the archive has this name twice")
+                skip(order, path, "the archive has this name twice")
                 continue
             try:
-                with opener() as src:
-                    while chunk := src.read(_CHUNK):
-                        os.write(wfd, chunk)
-                        total += len(chunk)
-                if mtime:
-                    stamp = datetime.fromisoformat(mtime).timestamp()
-                    os.utime(wfd, (stamp, stamp))
+                if parallel:
+                    later.append((order, path, size, mtime))
+                else:
+                    _write_member(opener, wfd, mtime, count)
             finally:
                 os.close(wfd)
             files += 1
         except OSError as exc:
-            skip(path, exc.strerror or str(exc))
+            skip(order, path, exc.strerror or str(exc))
             continue
         now = time.monotonic()
         if now - last > 0.5:
             out.write(json.dumps({"files": files, "bytes": total}) + "\n")
             out.flush()
             last = now
+    for cached in cache.values():
+        os.close(cached)
+    cache.clear()
+    if later:
+        failed, failed_count, total = _fill(fd, dest, later, min(workers, len(later)), files - len(later), out)
+        files -= failed_count
+        skipped_count += failed_count
+        skipped = sorted(skipped + failed)[:50]
     out.write(json.dumps({"end": True, "files": files, "dirs": dirs, "bytes": total,
-                          "skipped": skipped, "skipped_count": skipped_count}, ensure_ascii=False) + "\n")
+                          "skipped": [[p, why] for _o, p, why in skipped], "skipped_count": skipped_count},
+                         ensure_ascii=False) + "\n")
+
+
+def _fill(fd: int, dest: int, later: list, workers: int, files_before: int, out):
+    """Fills the files of ``later`` (made empty) with ``workers`` forked processes, each
+    given about the same number of bytes: (the first 50 that failed, as (order, path, why);
+    how many failed; bytes written)."""
+    shares: list[list] = [[] for _ in range(workers)]
+    loads = [(0, i) for i in range(workers)]
+    for item in sorted(later, key=lambda t: -t[2]):
+        load, i = heapq.heappop(loads)
+        shares[i].append(item)
+        heapq.heappush(loads, (load + item[2] + 4096, i))
+    pids: list[int] = []
+    sel = selectors.DefaultSelector()
+    out.flush()
+    for share in shares:
+        read_end, write_end = os.pipe()
+        pid = os.fork()
+        if pid == 0:  # the worker
+            os.close(read_end)
+            code = 0
+            try:
+                _fill_some(fd, dest, sorted(share), write_end)
+            except BaseException as exc:  # reported to the parent, which stops
+                with open(write_end, "w", closefd=False) as w:
+                    w.write(json.dumps({"fatal": f"{type(exc).__name__}: {exc}"}) + "\n")
+                code = 1
+            os._exit(code)
+        os.close(write_end)
+        pids.append(pid)
+        sel.register(read_end, selectors.EVENT_READ, bytearray())
+    done_files = files_before
+    total = 0
+    failed: list = []
+    failed_count = 0
+    fatal = None
+    last = 0.0
+    open_ends = len(pids)
+    while open_ends:
+        for key, _ in sel.select(timeout=1.0):
+            chunk = os.read(key.fd, 65536)
+            if not chunk:
+                sel.unregister(key.fd)
+                os.close(key.fd)
+                open_ends -= 1
+                continue
+            buffer = key.data
+            buffer.extend(chunk)
+            while b"\n" in buffer:
+                line, _, rest = bytes(buffer).partition(b"\n")
+                buffer[:] = rest
+                item = json.loads(line)
+                if "fatal" in item:
+                    fatal = fatal or item["fatal"]
+                elif "failed" in item:
+                    failed.extend(tuple(f) for f in item["failed"])
+                    failed_count += item["failed_count"]
+                else:
+                    total += item["bytes"]
+                    done_files += item["files"]
+        now = time.monotonic()
+        if now - last > 0.5:
+            out.write(json.dumps({"files": done_files, "bytes": total}) + "\n")
+            out.flush()
+            last = now
+    sel.close()
+    for pid in pids:
+        os.waitpid(pid, 0)
+    if fatal:
+        raise zipfile.BadZipFile(fatal)
+    return sorted(failed)[:50], failed_count, total
+
+
+def _fill_some(fd: int, dest: int, share: list, write_end: int) -> None:
+    src = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_CLOEXEC)  # an offset of its own
+    with open(write_end, "w", closefd=False) as w:
+        _fill_into(src, dest, share, w)
+
+
+def _fill_into(src: int, dest: int, share: list, w) -> None:
+    cache: dict[str, int] = {}
+    failed: list = []
+    failed_count = 0
+    sent_files = sent_bytes = 0
+    last = time.monotonic()
+    with os.fdopen(src, "rb") as source, zipfile.ZipFile(source) as archive:
+        infos = archive.infolist()
+        for order, path, _size, mtime in share:
+            parts = path.split("/")
+            try:
+                parent = _open_dirs(dest, parts[:-1], cache)
+                wfd = os.open(parts[-1], _FILL, dir_fd=parent)
+                try:
+                    def count(n: int) -> None:
+                        nonlocal sent_bytes
+                        sent_bytes += n
+                    _write_member(lambda i=infos[order]: archive.open(i), wfd, mtime, count)
+                finally:
+                    os.close(wfd)
+                sent_files += 1
+            except OSError as exc:
+                failed_count += 1
+                if len(failed) < 50:
+                    failed.append((order, path, exc.strerror or str(exc)))
+            now = time.monotonic()
+            if now - last > 0.3:
+                w.write(json.dumps({"files": sent_files, "bytes": sent_bytes}) + "\n")
+                w.flush()
+                sent_files = sent_bytes = 0
+                last = now
+    w.write(json.dumps({"files": sent_files, "bytes": sent_bytes}) + "\n")
+    w.write(json.dumps({"failed": failed, "failed_count": failed_count}) + "\n")
+    w.flush()
 
 
 def _progress(out, files: int, total: int, last: float) -> float:
@@ -377,9 +520,13 @@ def main() -> int:
         return cmd_read(fmt, fd, sys.argv[4], int(sys.argv[5]), sys.argv[6:7] == ["partial"])
     if command == "extract":
         max_file = int(sys.argv[5])
-        only = _read_list(int(sys.argv[6])) if len(sys.argv) > 6 else None
+        rest = sys.argv[6:]
+        workers = 1
+        if rest and rest[-1].startswith("workers="):
+            workers = max(1, min(64, int(rest.pop()[len("workers="):])))
+        only = _read_list(int(rest[0])) if rest else None
         limits.apply(1024, 6 * 3600, allow_files=True, max_file_bytes=max_file + 1024 * 1024)
-        cmd_extract(fmt, fd, int(sys.argv[4]), max_file, only)
+        cmd_extract(fmt, fd, int(sys.argv[4]), max_file, only, workers)
         return 0
     if command in ("rewrite", "edit"):
         if command == "edit":
