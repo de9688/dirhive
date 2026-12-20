@@ -2,6 +2,7 @@
 # Copyright (C) 2026 DirHive contributors
 """Finding duplicate files and removing the extra copies."""
 
+import dataclasses
 import os
 
 import pytest
@@ -65,11 +66,23 @@ def _groups(c, loc, **params):
     return c.get(f"/api/locations/{loc}/duplicates", params=params).json()
 
 
-def test_finds_duplicates(client, db, settings):
+@pytest.mark.parametrize("workers", [1, 3])  # hashed here, or by helper processes
+def test_finds_duplicates(client, db, settings, workers, monkeypatch):
+    from dirhive import duplicates, textparallel
+
+    monkeypatch.setattr(duplicates, "PARALLEL_FILES", 2)
+    monkeypatch.setattr(duplicates, "BATCH_FILES", 2)
+    started = []
+    real = textparallel.Helpers.__init__
+
+    def init(self, count, check):
+        started.append(count)
+        real(self, count, check)
+    monkeypatch.setattr(textparallel.Helpers, "__init__", init)
     c, loc = client
     before = _groups(c, loc)
     assert before["groups"] == 0 and before["last_scan"] is None
-    job = _scan(c, db, settings, loc)
+    job = _scan(c, db, dataclasses.replace(settings, text_workers=workers), loc)
     assert job["state"] == "succeeded", job
     r = job["result"]
     # one.bin, one-copy.bin, other.bin (one-link.bin is the same inode as one.bin), s1, s2, s3.
@@ -85,6 +98,7 @@ def test_finds_duplicates(client, db, settings):
     assert not any("empty" in i["path"] or "other" in i["path"] for g in listing["items"] for i in g["items"])
     # Only one folder: no group has two copies there.
     assert _groups(c, loc, path="a")["groups"] == 0
+    assert started == ([] if workers == 1 else [3])  # started once for the whole scan
 
 
 def test_second_scan_reads_nothing(client, db, settings):
