@@ -269,7 +269,11 @@ def _python_child(*args: str) -> list[str]:
     return [sys.executable, "-I", "-m", "dirhive.archive_child", *args]
 
 
-def _sevenzip(settings, *args: str, memory_mb: int = 3072, cpu: int = 600, files: int | None = None) -> list[str]:
+SEVENZIP_MEMORY_MB = 3072
+
+
+def _sevenzip(settings, *args: str, memory_mb: int = SEVENZIP_MEMORY_MB, cpu: int = 600,
+             files: int | None = None) -> list[str]:
     wrap = [sys.executable, "-I", "-m", "dirhive.limits", "--memory", str(memory_mb), "--cpu", str(cpu)]
     if files is not None:
         wrap += ["--allow-files", "--max-file-bytes", str(files)]
@@ -331,10 +335,11 @@ def _slt_type(text: str) -> str:
     return types[-1] if types else ""
 
 
-def _parse_slt(text: str, wall_clock: bool = False) -> list[dict]:
+def _parse_slt(text: str, wall_clock: bool = False, blocks: dict[str, int] | None = None) -> list[dict]:
     """Entries from ``7z l -slt``: blocks of "Key = value" lines after the dashes.
     7-Zip prints times in this computer's zone; with ``wall_clock`` (zip, which keeps the
-    maker's local time) they are kept as they are, otherwise made UTC."""
+    maker's local time) they are kept as they are, otherwise made UTC. ``blocks`` is
+    filled with the compressed block of each file that says one (7z archives)."""
     _, sep, body = text.partition("\n----------\n")
     if not sep:
         return []
@@ -367,6 +372,8 @@ def _parse_slt(text: str, wall_clock: bool = False) -> list[dict]:
         entries.append({"path": fields["Path"], "kind": kind,
                         "size": int(fields.get("Size") or 0) if kind == "file" else 0,
                         "mtime": mtime, "encrypted": fields.get("Encrypted") == "+"})
+        if blocks is not None and kind == "file" and fields.get("Block", "").strip().isdigit():
+            blocks[fields["Path"]] = int(fields["Block"])
     return entries
 
 
@@ -378,6 +385,7 @@ class Listing:
     truncated: bool
     encrypted: bool  # the whole listing is hidden behind a password
     key: tuple = ()  # the volumes it was read from (inode, size, mtime)
+    blocks: dict[str, int] = field(default_factory=dict)  # 7z: file path -> compressed block
 
     def out(self) -> dict:
         files = [e for e in self.entries if e["kind"] == "file"]
@@ -444,9 +452,11 @@ def _read_list(opened: _Opened, settings, password: str | None = None) -> Listin
     if found not in _TYPES[archive.format]:
         raise ArchiveError(archive.path, f"this is not a {archive.format} archive"
                            + (f" (it is {found})" if found else ""), "archive_unreadable")
-    entries = _parse_slt(text, wall_clock=archive.format == "zip")
+    blocks: dict[str, int] = {}
+    entries = _parse_slt(text, wall_clock=archive.format == "zip", blocks=blocks if archive.format == "7z" else None)
     truncated = len(entries) > MAX_ENTRIES
-    return Listing(archive.format, archive.volumes, entries[:MAX_ENTRIES], truncated, False)
+    return Listing(archive.format, archive.volumes, entries[:MAX_ENTRIES], truncated, False,
+                   blocks=blocks if not truncated else {})
 
 
 # Listings are kept for a few archives, so browsing one does not read it again each time.
@@ -806,7 +816,8 @@ def _extraction_problems(result: limits.Result, path: str, password: str | None)
             if line.strip().startswith("ERROR")][:20]
 
 
-# zips and plain tars with more than this to extract are filled by several processes
+# zips, plain tars and 7z archives of several blocks with more than this to extract are
+# extracted by several processes
 PARALLEL_BYTES = 64 * 1024 * 1024
 
 
@@ -872,6 +883,10 @@ def _run_extraction(ctx: JobContext, opened: _Opened, listing: Listing, out_fd: 
         # Folders come with the files below them; listing them would bring all of it.
         names = sorted(e["path"] for e in files if "\n" not in e["path"])
         include = [f"-i@{_write_list(opened.workdir, 'include', names)}"]
+    shares = _sevenzip_shares(ctx, listing, files, only, total)
+    if shares:
+        result = _sevenzip_parallel(ctx, opened, shares, exclude, out_fd, fds, timeout, biggest, password, report)
+        return result, child_result, left_out
     lists = ["-scsUTF-8", *exclude, *include] if exclude or include else []  # once only
     result = limits.stream(
         _sevenzip(settings, "x", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-y", *lists,
@@ -879,6 +894,113 @@ def _run_extraction(ctx: JobContext, opened: _Opened, listing: Listing, out_fd: 
         on_output=on_progress, check=ctx.check, pass_fds=fds, timeout=timeout, cwd=opened.workdir,
         stdin_data=_password_input(password))
     return result, child_result, left_out
+
+
+def _sevenzip_shares(ctx: JobContext, listing: Listing, files: list[dict], only: bool,
+                     total: int) -> list[tuple[list[str], int]] | None:
+    """For a 7z archive whose files are in several compressed blocks, with enough to
+    extract: whole blocks shared out among processes, as (paths, bytes) each, the biggest
+    first; None to extract it with one 7-Zip. 7-Zip decodes one block at a time (a big
+    block with several threads), so blocks packed one file each use one core. Folders
+    with no file to extract below them go with the first share, so empty ones stay."""
+    if listing.format != "7z" or total <= PARALLEL_BYTES or len(files) < 2:
+        return None
+    if any("\n" in e["path"] for e in files):
+        return None
+    groups: dict[int, list[dict]] = {}
+    for e in files:
+        groups.setdefault(listing.blocks.get(e["path"], -1), []).append(e)
+    if len([b for b in groups if b >= 0]) < 2:
+        return None
+    from .textparallel import _available_memory, workers_for
+
+    count = min(workers_for(ctx.settings), len(groups))
+    free = _available_memory()
+    if free is not None:  # each 7-Zip may take up to its limit (the dictionary, mostly)
+        count = min(count, free // (SEVENZIP_MEMORY_MB * 1024 * 1024))
+    if count < 2:
+        return None
+    import heapq
+
+    heap = [(0, n) for n in range(count)]
+    paths: list[list[str]] = [[] for _ in range(count)]
+    sizes = [0] * count
+    for group in sorted(groups.values(), key=lambda g: -sum(e["size"] for e in g)):
+        size, n = heapq.heappop(heap)
+        paths[n] += [e["path"] for e in group]
+        sizes[n] = size + sum(e["size"] for e in group)
+        heapq.heappush(heap, (sizes[n], n))
+    if not only:
+        above = {"/".join(e["path"].split("/")[:i]) for e in files for i in range(1, e["path"].count("/") + 1)}
+        paths[0] += [e["path"] for e in listing.entries
+                     if e["kind"] == "dir" and e["path"] not in above and "\n" not in e["path"]]
+    return sorted(((sorted(p), size) for p, size in zip(paths, sizes, strict=True) if p), key=lambda s: -s[1])
+
+
+def _sevenzip_parallel(ctx: JobContext, opened: _Opened, shares: list[tuple[list[str], int]], exclude: list[str],
+                       out_fd: int, fds: tuple[int, ...], timeout: int, biggest: int, password: str | None,
+                       report) -> limits.Result:
+    """Run one 7-Zip for each share at once, each told its files; one result for all:
+    the worst exit code and the errors of each. A cancelled job or a program over its
+    limits stops them all."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from .textparallel import workers_for
+
+    threads = max(1, workers_for(ctx.settings) // len(shares))
+    percent = re.compile(rb"(\d{1,3})%")
+    done = [0] * len(shares)
+    lock = threading.Lock()
+    stop = threading.Event()
+
+    def check() -> None:
+        if stop.is_set():
+            raise limits.LimitExceeded("stopped")
+        ctx.check()
+
+    def one(n: int) -> limits.Result:
+        names, size = shares[n]
+
+        def on_progress(chunk: bytes) -> None:
+            found = percent.findall(chunk)
+            if found:
+                with lock:
+                    done[n] = size * min(int(found[-1]), 100) // 100
+                    sofar, whole = sum(done), sum(s for _, s in shares)
+                report(sofar, f"{sofar * 100 // max(whole, 1)}%")
+
+        listfile = _write_list(opened.workdir, f"include-{n}", names)
+        try:
+            return limits.stream(
+                _sevenzip(settings_, "x", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-y", f"-mmt={threads}",
+                          "-scsUTF-8", *exclude, f"-i@{listfile}", f"-o/proc/self/fd/{out_fd}", "--",
+                          opened.archive.first, cpu=timeout, files=biggest + 1024 * 1024),
+                on_output=on_progress, check=check, pass_fds=fds, timeout=timeout, cwd=opened.workdir,
+                stdin_data=_password_input(password))
+        except BaseException:
+            stop.set()
+            raise
+
+    settings_ = ctx.settings
+    with ThreadPoolExecutor(len(shares)) as pool:
+        futures = [pool.submit(one, n) for n in range(len(shares))]
+        results, failure = [], None
+        for future in futures:
+            try:
+                results.append(future.result())
+            except limits.LimitExceeded as exc:
+                if str(exc) != "stopped" and failure is None:
+                    failure = exc
+            except BaseException as exc:  # a cancelled job, for one
+                if failure is None or isinstance(failure, limits.LimitExceeded):
+                    failure = exc
+    if failure is not None:
+        raise failure
+    if stop.is_set():
+        raise limits.LimitExceeded("time")
+    worst = max(results, key=lambda r: (r.returncode not in (0, 1, 2), r.returncode))
+    errors = b"".join(r.errors for r in results)[-64 * 1024:]
+    return limits.Result(worst.returncode, b"", errors)
 
 
 # -- archives inside the archive ----------------------------------------------------------

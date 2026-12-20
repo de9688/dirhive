@@ -309,3 +309,54 @@ def test_extract_same_with_several_processes(client, db, settings, box, monkeypa
     # A compressed tar is one stream, read from the start: extracted as before.
     assert [a for a in argvs if a.startswith("workers=")] == ([] if fmt == "tar.gz" else ["workers=3"])
     assert sorted(p for p, _ in one["skipped"]) == ["../escape.txt", "clash/below.txt", "d1/f1.txt", "link"]
+
+
+@needs_7z
+@pytest.mark.parametrize("solid", ["-ms=off", "-ms=4f", "-ms=on"])
+def test_extract_7z_blocks_with_several_processes(client, db, settings, box, tmp_path, monkeypatch, solid):
+    """Blocks of a 7z archive are shared among several 7-Zips; one block stays with one."""
+    import dataclasses
+    import random
+
+    from dirhive import archives
+
+    monkeypatch.setattr(archives, "PARALLEL_BYTES", 0)
+    runs = []
+    real = archives.limits.stream
+
+    def stream(argv, **kw):
+        if "x" in argv:
+            runs.append(argv)
+        return real(argv, **kw)
+    monkeypatch.setattr(archives.limits, "stream", stream)
+    src = tmp_path / "src"
+    rng = random.Random(5)
+    for i in range(40):
+        f = src / f"d{i % 5}" / ("sub" if i % 2 else "") / f"f{i}.txt"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(rng.randbytes(rng.randint(1, 40000)) if i % 3 else b"line\n" * rng.randint(1, 5000))
+    (src / "empty" / "deeper").mkdir(parents=True)
+    (src / "zero.txt").write_bytes(b"")
+    (src / "d0" / ".DS_Store").write_bytes(b"junk")
+    (src / "link").symlink_to("/etc/passwd")
+    subprocess.run(["7z", "a", "-bd", "-snl", solid, str(box / "blocks.7z"), "."], cwd=src, check=True,
+                   capture_output=True)
+    c, loc = client
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    got = {}
+    for workers in (1, 3):
+        runs.clear()
+        r = c.post(f"/api/locations/{loc}/extract", json={"path": "blocks.7z", "into_folder": True})
+        assert r.status_code == 202, r.text
+        Worker(db, dataclasses.replace(settings, text_workers=workers)).run_until_idle()
+        job = c.get(f"/api/jobs/{r.json()['id']}").json()
+        assert job["state"] == "succeeded", job
+        got[workers] = job["result"], _tree(box / job["result"]["target"]), len(runs)
+    (one, tree1, runs1), (many, tree3, runs3) = got[1], got[3]
+    assert tree1 == tree3 and len(tree1) > 40
+    assert "empty/deeper" in tree1 and "zero.txt" in tree1 and "d0/.DS_Store" not in tree1 and "link" not in tree1
+    for name in ("target", "created", "renamed"):
+        one.pop(name), many.pop(name)
+    assert one == many
+    assert runs1 == 1 and runs3 == (1 if solid == "-ms=on" else 3)
