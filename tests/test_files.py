@@ -176,3 +176,15 @@ def test_web_interface_is_served(db, settings, tmp_path):
     assert c.get("/favicon.svg").text == "<svg/>"
     assert c.get("/api/nope").json()["error"]["code"] == "not_found"
     assert c.get("/api/health").json()["status"] == "ok"
+
+
+def test_path_limits(db, setup):
+    """Moving and trashing take 1,000 paths a request; copying, a job, 10,000."""
+    c, loc, _ = setup
+    many = [f"x{i}" for i in range(1001)]
+    assert c.post(f"/api/locations/{loc}/trash", json={"paths": many}).status_code == 422
+    assert c.post(f"/api/locations/{loc}/move", json={"paths": many, "target": ""}).status_code == 422
+    r = c.post(f"/api/locations/{loc}/copy", json={"paths": [f"x{i}" for i in range(10_001)], "target": ""})
+    assert r.status_code == 422
+    r = c.post(f"/api/locations/{loc}/copy", json={"paths": many, "target": ""})
+    assert r.status_code != 422, r.text
