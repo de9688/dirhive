@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 DirHive contributors
-"""Large merges with helper processes write the same file as one process does."""
+"""Large merges, comparisons, joins, additions to a master file and counts with helper
+processes give the same files and results as one process does."""
 
 import codecs
 import dataclasses
@@ -68,8 +69,8 @@ def client(db, settings, box, monkeypatch):
         yield c, loc
 
 
-def _run(c, db, settings, loc, workers: int, body: dict) -> dict:
-    r = c.post(f"/api/locations/{loc}/text/merge", json=body)
+def _run(c, db, settings, loc, workers: int, body: dict, kind: str = "merge") -> dict:
+    r = c.post(f"/api/locations/{loc}/text/{kind}", json=body)
     assert r.status_code == 202, r.text
     Worker(db, dataclasses.replace(settings, text_workers=workers)).run_until_idle()
     job = c.get(f"/api/jobs/{r.json()['id']}").json()
@@ -131,6 +132,82 @@ def test_each_file_with_helpers(client, db, settings, box):
     for (_src, a, *_), (_src2, b, *_) in zip(one["outputs"], many["outputs"], strict=True):
         assert (box / a).read_bytes() == (box / b).read_bytes()
     assert one["lines_out"] == many["lines_out"] and one["duplicates"] == many["duplicates"]
+
+
+A = ["d/sub", "d/u8.txt", "d/cr.txt"]
+B = ["d/crlf.txt", "d/gb.txt", "d/sub/be.txt", "d/sub/s03.txt"]
+PIPE1, PIPE2 = {"separator": "|", "fields": "1"}, {"separator": "|", "fields": "2"}
+TOOL_CASES = [
+    ("compare", {"a": A, "b": B}),
+    ("compare", {"a": A, "b": B, "mode": "both", "ignore_case": True}),
+    ("compare", {"a": A, "b": B, "mode": "only_b", "dedupe": False, "newline": "crlf"}),
+    ("compare", {"a": A, "b": B, "key": PIPE2}),
+    ("compare", {"a": A, "b": B, "key": PIPE2, "mode": "both", "dedupe": False, "trim": False}),
+    ("join", {"a": A, "b": B, "key": PIPE2}),
+    ("join", {"a": A, "b": B, "key": PIPE1, "key_b": PIPE2, "take": "line", "unmatched": "drop",
+              "ignore_case": True}),
+    ("join", {"a": B, "b": A, "key": PIPE2, "trim": False, "newline": "crlf"}),
+    ("stats", {"paths": ["d"], "top": 7}),
+    ("stats", {"paths": ["d"], "top": 50, "ignore_case": True, "trim": True}),
+    ("stats", {"paths": ["d"], "save": "counts.txt"}),
+    ("stats", {"paths": ["d"], "group": "column", "column": PIPE2, "save": "cols.txt", "top": 3}),
+    ("stats", {"paths": ["d"], "group": "domain", "save": "domains.txt"}),
+]
+
+
+def _count_helpers(monkeypatch) -> list[int]:
+    started: list[int] = []
+    real = textparallel.Helpers.__init__
+
+    def init(self, count, check):
+        started.append(count)
+        real(self, count, check)
+    monkeypatch.setattr(textparallel.Helpers, "__init__", init)
+    return started
+
+
+def _same(box, one: dict, many: dict, *names: str) -> None:
+    for name in names:
+        if one.get(name):
+            assert (box / one[name]).read_bytes() == (box / many[name]).read_bytes()
+            assert one[name] != many[name]
+            one.pop(name), many.pop(name)
+    assert one == many
+
+
+@pytest.mark.parametrize(("kind", "body"), TOOL_CASES, ids=[f"{k}{i}" for i, (k, _) in enumerate(TOOL_CASES)])
+def test_tools_same_with_helpers(client, db, settings, box, monkeypatch, kind, body):
+    c, loc = client
+    started = _count_helpers(monkeypatch)
+    extra = {} if kind == "stats" else {"dest": "", "name": "out.txt"}
+    one = _run(c, db, settings, loc, 1, {**body, **extra}, kind)
+    assert started == []
+    many = _run(c, db, settings, loc, 3, {**body, **extra}, kind)
+    assert started == [3]
+    _same(box, one, many, "path", "saved")
+    if kind == "stats":
+        assert one["lines"] > 2000 and one["top"]
+    else:
+        assert one["lines_out"] > 100
+    for what in ("compare", "join", "stats"):
+        assert not list((settings.data_dir / "tmp").glob(f"{what}-*"))
+
+
+@pytest.mark.parametrize(("encoding", "extra"), [("utf-8", {}), ("utf-8", {"key": PIPE2, "ignore_case": True}),
+                                               ("gb18030", {"trim": False})])
+def test_append_same_with_helpers(client, db, settings, box, monkeypatch, encoding, extra):
+    c, loc = client
+    started = _count_helpers(monkeypatch)
+    text = (box / "d" / "u8.txt").read_text() + (box / "d" / "crlf.txt").read_text()
+    for name in ("m1.txt", "m3.txt"):
+        (box / name).write_bytes(text.encode(encoding))
+    body = {"paths": ["d/sub", "d/gb.txt", "d/cr.txt"], **extra}
+    one = _run(c, db, settings, loc, 1, {**body, "target": "m1.txt"}, "append")
+    many = _run(c, db, settings, loc, 3, {**body, "target": "m3.txt"}, "append")
+    assert (box / "m1.txt").read_bytes() == (box / "m3.txt").read_bytes()
+    assert one.pop("path") == "m1.txt" and many.pop("path") == "m3.txt"
+    assert one == many and one["added"] > 50 and started == [3]
+    assert not list((settings.data_dir / "tmp").glob("append-*"))
 
 
 def test_pieces_end_after_a_line_end(tmp_path):

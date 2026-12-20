@@ -18,6 +18,12 @@ byte for byte:
    sample), each range sorted on its own and the ranges written one after the other; when
    shuffling, to ranges picked at random, each shuffled.
 
+Comparing, adding to a master file, joining and counting are spread the same way: each
+piece's lines are read, keyed and their keys sorted into groups; each group is matched (or
+counted) by one process, the pieces in their order; and the kept pieces are written out in
+the input's order. Counting uses the groups of its bucket files, so that ties come out the
+same.
+
 The helpers are this module run as ``python -m dirhive.textparallel``: they get only a
 socket to the job and the files sent over it, none of the server's settings.
 Settings: ``DIRHIVE_TEXT_WORKERS`` (helper processes for one job; 0, the default, is half
@@ -29,6 +35,8 @@ from __future__ import annotations
 import array
 import bisect
 import contextlib
+import heapq
+import itertools
 import os
 import pickle  # nosec B403 - only between the job and its own helper processes
 import random
@@ -297,8 +305,278 @@ def task_order(fds, *, rng_id, pieces, workdir, params, newline, prefix, suffix,
                                                     prefix, suffix)}
 
 
+# -- compare, add to a master file, join, count: the helpers' side ---------------------------
+
+
+def _tool_lines(fds, parts, trim: bool) -> list[str]:
+    """The lines of a piece as the other text tools read them (ends removed, trimmed)."""
+    lines: list[str] = []
+    for fd, (offset, length, encoding) in zip(fds, parts, strict=True):
+        got = _split_lines(_read(fd, offset, length), encoding)
+        lines.extend([line.strip() for line in got] if trim else got)
+        del got
+    return lines
+
+
+def _group_of(key: bytes, groups: int) -> int:
+    return int.from_bytes(key[:4], "little") % groups
+
+
+def task_keys(fds, *, parts, trim, key, workdir, piece_id, groups):
+    """The keys of the lines looked in (the other side of a comparison), by group."""
+    lines = _tool_lines(fds, parts, trim)
+    key_of = tm.key_function(key)
+    keys: list[list[bytes]] = [[] for _ in range(groups)]
+    for line in lines:
+        k = key_of(line)
+        if k is not None:
+            keys[_group_of(k, groups)].append(k)
+    _write_blocks(os.path.join(workdir, f"s-{piece_id}"), [b"".join(g) for g in keys], [len(g) for g in keys])
+    return {"lines_in": len(lines)}
+
+
+def task_lines(fds, *, parts, trim, key, workdir, piece_id, groups):
+    """The lines kept from (or added to), with the key of each by group and the lines that
+    have no key."""
+    lines = _tool_lines(fds, parts, trim)
+    key_of = tm.key_function(key)
+    idx = [array.array("I") for _ in range(groups)]
+    keys: list[list[bytes]] = [[] for _ in range(groups)]
+    nokey = array.array("I")
+    for i, line in enumerate(lines):
+        k = key_of(line)
+        if k is None:
+            nokey.append(i)
+            continue
+        g = _group_of(k, groups)
+        idx[g].append(i)
+        keys[g].append(k)
+    _write_blocks(os.path.join(workdir, f"k-{piece_id}"),
+                  [idx[g].tobytes() + b"".join(keys[g]) for g in range(groups)], [len(i) for i in idx])
+    del idx, keys
+    with open(os.path.join(workdir, f"l-{piece_id}"), "wb") as f:
+        pickle.dump((lines, nokey.tobytes()), f, protocol=5)
+    return {"lines_in": len(lines)}
+
+
+def _keyed(workdir: str, piece: int, group: int):
+    """(line numbers, keys) of a piece's lines in one group, from task_lines."""
+    data, n = _read_block(os.path.join(workdir, f"k-{piece}"), group)
+    idx = array.array("I")
+    idx.frombytes(data[:4 * n])
+    return idx, data[4 * n:], n
+
+
+def task_against(fds, *, group, look, keep, workdir, want_in, deduping):
+    """One group: the lines of each kept piece left out, because their key is (not) among
+    those looked in or, with ``deduping``, repeats an earlier one."""
+    seen_look: set[bytes] = set()
+    for p in look:
+        data, n = _read_block(os.path.join(workdir, f"s-{p}"), group)
+        seen_look.update(data[16 * j:16 * j + 16] for j in range(n))
+    seen: set[bytes] = set()
+    duplicates = 0
+    blocks, counts = [], []
+    for p in keep:
+        idx, keys, n = _keyed(workdir, p, group)
+        out = array.array("I")
+        for j in range(n):
+            k = keys[16 * j:16 * j + 16]
+            if (k in seen_look) != want_in:
+                out.append(idx[j])
+            elif deduping:
+                if k in seen:
+                    out.append(idx[j])
+                    duplicates += 1
+                else:
+                    seen.add(k)
+        blocks.append(out.tobytes())
+        counts.append(len(out))
+    _write_blocks(os.path.join(workdir, f"d-{group}"), blocks, counts)
+    return {"duplicates": duplicates}
+
+
+def _load_keyed(workdir: str, piece_id: int) -> tuple[list[str], array.array]:
+    path = os.path.join(workdir, f"l-{piece_id}")
+    with open(path, "rb") as f:
+        lines, raw = pickle.load(f)  # nosec B301 - written by task_lines of this same job
+    os.unlink(path)
+    nokey = array.array("I")
+    nokey.frombytes(raw)
+    return lines, nokey
+
+
+def task_kept(fds, *, piece_id, position, groups, workdir, newline, drop_nokey):
+    """A kept piece written out without the lines task_against left out."""
+    lines, nokey = _load_keyed(workdir, piece_id)
+    drop: set[int] = set(nokey) if drop_nokey else set()
+    for g in range(groups):
+        data, n = _read_block(os.path.join(workdir, f"d-{g}"), position)
+        if n:
+            idx = array.array("I")
+            idx.frombytes(data)
+            drop.update(idx)
+    if drop:
+        lines = [line for i, line in enumerate(lines) if i not in drop]
+    return {"lines": len(lines), "bytes": _write_out(os.path.join(workdir, f"o-{piece_id}"), lines, newline, "", "")}
+
+
+def task_table(fds, *, parts, trim, key, spec, take, workdir, piece_id, groups):
+    """What each key of a piece adds to the lines it matches (its first line), by group."""
+    from .texttools import _payload_of
+
+    lines = _tool_lines(fds, parts, trim)
+    key_of = tm.key_function(key)
+    payload = _payload_of(spec, take)
+    seen: set[bytes] = set()
+    keys: list[list[bytes]] = [[] for _ in range(groups)]
+    pays: list[list[str]] = [[] for _ in range(groups)]
+    for line in lines:
+        k = key_of(line)
+        if k is None or k in seen:
+            continue
+        seen.add(k)
+        g = _group_of(k, groups)
+        keys[g].append(k)
+        pays[g].append(payload(line))
+    _write_blocks(os.path.join(workdir, f"t-{piece_id}"),
+                  [b"".join(keys[g]) + pickle.dumps(pays[g], protocol=5) if keys[g] else b"" for g in range(groups)],
+                  [len(k) for k in keys])
+    return {"lines_in": len(lines)}
+
+
+def task_match(fds, *, group, table, a, workdir):
+    """One group: what is added to each line of the joined pieces that has a match."""
+    found: dict[bytes, str] = {}
+    for p in table:
+        data, n = _read_block(os.path.join(workdir, f"t-{p}"), group)
+        if not n:
+            continue
+        pays = pickle.loads(data[16 * n:])  # nosec B301 - written by task_table of this same job
+        for j in range(n):
+            found.setdefault(data[16 * j:16 * j + 16], pays[j])
+    blocks, counts = [], []
+    for p in a:
+        idx, keys, n = _keyed(workdir, p, group)
+        hit = array.array("I")
+        extra: list[str] = []
+        for j in range(n):
+            x = found.get(keys[16 * j:16 * j + 16])
+            if x is not None:
+                hit.append(idx[j])
+                extra.append(x)
+        blocks.append(pickle.dumps((hit.tobytes(), extra), protocol=5) if hit else b"")
+        counts.append(len(hit))
+    _write_blocks(os.path.join(workdir, f"m-{group}"), blocks, counts)
+    return {}
+
+
+def task_joined(fds, *, piece_id, position, groups, workdir, newline, joiner, keep_unmatched):
+    """A joined piece written out: each line with what its match adds."""
+    lines, _nokey = _load_keyed(workdir, piece_id)
+    hits: dict[int, str] = {}
+    for g in range(groups):
+        data, n = _read_block(os.path.join(workdir, f"m-{g}"), position)
+        if n:
+            raw, extra = pickle.loads(data)  # nosec B301 - written by task_match of this same job
+            idx = array.array("I")
+            idx.frombytes(raw)
+            hits.update(zip(idx, extra, strict=True))
+    out: list[str] = []
+    for i, line in enumerate(lines):
+        x = hits.get(i)
+        if x is None:
+            if keep_unmatched:
+                out.append(line)
+        else:
+            out.append(f"{line}{joiner}{x}" if x else line)
+    return {"lines": len(out), "matched": len(hits), "unmatched": len(lines) - len(hits),
+            "bytes": _write_out(os.path.join(workdir, f"o-{piece_id}"), out, newline, "", "")}
+
+
+def task_count(fds, *, parts, trim, what, ignore_case, keep_at, workdir, piece_id, groups):
+    """The values of a piece counted, by group: each with its count here and the text of its
+    first (and, when ``keep_at`` is 2, second) time."""
+    from .texttools import _value_of
+
+    value_of = _value_of(what)
+    lines = _tool_lines(fds, parts, trim)
+    chars = longest = empty = no_value = 0
+    local: dict[bytes, list] = {}
+    for line in lines:
+        chars += len(line)
+        longest = max(longest, len(line))
+        if not line.strip():
+            empty += 1
+        value = value_of(line)
+        if value is None:
+            no_value += 1
+            continue
+        k = tm._key(value, ignore_case)
+        entry = local.get(k)
+        if entry is None:
+            local[k] = [1, value, None]
+        else:
+            entry[0] += 1
+            if entry[0] == 2 and keep_at == 2:
+                entry[2] = value
+    result = {"lines_in": len(lines), "chars": chars, "longest": longest, "empty": empty, "no_value": no_value}
+    del lines
+    keys: list[list[bytes]] = [[] for _ in range(groups)]
+    ns = [array.array("Q") for _ in range(groups)]
+    texts: list[list] = [[] for _ in range(groups)]
+    for k, (n, first, second) in local.items():
+        g = _group_of(k, groups)
+        keys[g].append(k)
+        ns[g].append(n)
+        texts[g].append(first if keep_at == 1 else (first, second))
+    del local
+    _write_blocks(os.path.join(workdir, f"c-{piece_id}"),
+                  [b"".join(keys[g]) + ns[g].tobytes() + pickle.dumps(texts[g], protocol=5) if keys[g] else b""
+                   for g in range(groups)], [len(k) for k in keys])
+    return result
+
+
+def task_tally(fds, *, group, pieces, workdir, keep_at, top, least, save):
+    """One group of values counted over every piece, in the input's order; with ``save``
+    its rows written out by count (as texttools._CountTable files them)."""
+    from .texttools import _EXACT, _top
+
+    counts: dict[bytes, int] = {}
+    texts: dict[bytes, str] = {}
+    for p in pieces:
+        data, n = _read_block(os.path.join(workdir, f"c-{p}"), group)
+        if not n:
+            continue
+        ns = array.array("Q")
+        ns.frombytes(data[16 * n:24 * n])
+        tx = pickle.loads(data[24 * n:])  # nosec B301 - written by task_count of this same job
+        for j in range(n):
+            k = data[16 * j:16 * j + 16]
+            before = counts.get(k, 0)
+            counts[k] = before + ns[j]
+            if before < keep_at <= before + ns[j]:
+                texts[k] = tx[j] if keep_at == 1 else tx[j][1 - before]  # (first, second)
+    result = {"distinct": len(counts), "repeated": sum(n - 1 for n in counts.values()),
+              "best": _top(counts, texts, top, least)}
+    if save:
+        big: list[tuple[str, int]] = []
+        slots: list[list[str]] = [[] for _ in range(_EXACT)]
+        for k, n in counts.items():
+            if n >= _EXACT:
+                big.append((texts[k], n))
+            else:
+                slots[n].append(f"{texts[k]}\t{n}")
+        blocks = [pickle.dumps(big, protocol=5)]
+        blocks += [("\n".join(s) + "\n").encode("utf-8", "replace") if s else b"" for s in slots[1:]]
+        _write_blocks(os.path.join(workdir, f"n-{group}"), blocks, [len(big)] + [len(s) for s in slots[1:]])
+    return result
+
+
 TASKS = {"read": task_read, "repeats": task_repeats, "write": task_write, "route": task_route,
-         "order": task_order}
+         "order": task_order, "keys": task_keys, "lines": task_lines, "against": task_against,
+         "kept": task_kept, "table": task_table, "match": task_match, "joined": task_joined,
+         "count": task_count, "tally": task_tally}
 
 
 # -- the helper processes ------------------------------------------------------------------
@@ -491,6 +769,66 @@ class _Piece:
         self.size = 0
 
 
+def _plan(adapter, files, stats: tm.Stats, piece_bytes: int, headers: bool, pieces: list):
+    """The pieces of ``files`` in order, each added to ``pieces`` and yielded with its files
+    open; a file is opened when it is reached and closed once its last piece has been sent
+    (the next one asked for). Small files share a piece unless each gets a header. Files
+    that cannot be read are noted in ``stats``, the rest counted there."""
+    current: _Piece | None = None
+    open_handles: list = []
+
+    def new_piece() -> _Piece:
+        p = _Piece(len(pieces))
+        pieces.append(p)
+        return p
+
+    try:
+        for path, _size in files:
+            try:
+                handle = adapter.open_read(path)
+            except tm.StorageError as exc:
+                stats.skip(path, exc.code or "unreadable")
+                continue
+            open_handles.append(handle)
+            fd = handle.fileno()
+            size = os.fstat(fd).st_size
+            sample = os.pread(fd, tm._SAMPLE, 0)
+            encoding = tm.detect_encoding(sample)
+            if encoding is None:
+                stats.skip(path, "binary")
+                open_handles.remove(handle)
+                handle.close()
+                continue
+            stats.files += 1
+            stats.encodings[encoding] = stats.encodings.get(encoding, 0) + 1
+            if encoding == "utf-16":
+                unit, later = _utf16(sample)
+            else:
+                unit, later = b"\n", ("utf-8" if encoding == "utf-8-sig" else encoding)
+            cuts = _cuts(fd, size, piece_bytes, unit)
+            if current is not None and (headers or (cuts and (current.size + cuts[0][1] > piece_bytes
+                                                              or len(current.parts) >= MAX_FDS))):
+                yield current
+                current = None
+                _close_sent(open_handles, handle)
+            if current is None:
+                current = new_piece()
+            current.first_of.append(path)
+            for i, (offset, length) in enumerate(cuts):
+                if i:
+                    yield current
+                    _close_sent(open_handles, handle)
+                    current = new_piece()
+                current.parts.append((offset, length, encoding if offset == 0 else later))
+                current.handles.append(handle)
+                current.size += length
+        if current is not None:
+            yield current
+    finally:
+        for h in open_handles:
+            h.close()
+
+
 def tidy(ctx, adapter, files, total: int, params: dict, stats: tm.Stats, out, workdir: str, on_bytes,
          headers: bool) -> int:
     """textmerge._tidy with helper processes: the same lines written to ``out``; the number
@@ -519,61 +857,8 @@ def tidy(ctx, adapter, files, total: int, params: dict, stats: tm.Stats, out, wo
                 [h.fileno() for h in p.handles], p)
 
     def read_tasks():
-        """The pieces in order, each file opened when it is reached and closed once its last
-        piece is sent; small files share a piece unless each gets a header."""
-        current: _Piece | None = None
-        open_handles: list = []
-
-        def new_piece() -> _Piece:
-            p = _Piece(len(pieces))
-            pieces.append(p)
-            return p
-
-        try:
-            for path, _size in files:
-                try:
-                    handle = adapter.open_read(path)
-                except tm.StorageError as exc:
-                    stats.skip(path, exc.code or "unreadable")
-                    continue
-                open_handles.append(handle)
-                fd = handle.fileno()
-                size = os.fstat(fd).st_size
-                sample = os.pread(fd, tm._SAMPLE, 0)
-                encoding = tm.detect_encoding(sample)
-                if encoding is None:
-                    stats.skip(path, "binary")
-                    open_handles.remove(handle)
-                    handle.close()
-                    continue
-                stats.files += 1
-                stats.encodings[encoding] = stats.encodings.get(encoding, 0) + 1
-                if encoding == "utf-16":
-                    unit, later = _utf16(sample)
-                else:
-                    unit, later = b"\n", ("utf-8" if encoding == "utf-8-sig" else encoding)
-                cuts = _cuts(fd, size, piece_bytes, unit)
-                if current is not None and (headers or (cuts and (current.size + cuts[0][1] > piece_bytes
-                                                                  or len(current.parts) >= MAX_FDS))):
-                    yield read_task(current)
-                    current = None
-                    _close_sent(open_handles, handle)
-                if current is None:
-                    current = new_piece()
-                current.first_of.append(path)
-                for i, (offset, length) in enumerate(cuts):
-                    if i:
-                        yield read_task(current)
-                        _close_sent(open_handles, handle)
-                        current = new_piece()
-                    current.parts.append((offset, length, encoding if offset == 0 else later))
-                    current.handles.append(handle)
-                    current.size += length
-            if current is not None:
-                yield read_task(current)
-        finally:
-            for h in open_handles:
-                h.close()
+        for p in _plan(adapter, files, stats, piece_bytes, headers, pieces):
+            yield read_task(p)
 
     def read_done(p: _Piece, result) -> None:
         for name in _COUNTS:
@@ -673,6 +958,200 @@ def _copy(path: str, out, check) -> None:
             out.write(data)
             check()
     os.unlink(path)
+
+
+# -- compare, add to a master file, join, count: the job's side ------------------------------
+
+
+def _layout(ctx, total: int) -> tuple[int, int, int]:
+    """Bytes per piece, helper processes and groups of keys for ``total`` bytes of input."""
+    piece_bytes = max(64, tm.BUCKET_BYTES)
+    count = workers_for(ctx.settings)
+    return piece_bytes, count, max(count, min(4096, -(-total // piece_bytes)))
+
+
+def _side(adapter, files, stats, piece_bytes, pieces, ids, name, kwargs):
+    """The read tasks of one side's pieces, their ids noted in ``ids``."""
+    for p in _plan(adapter, files, stats, piece_bytes, False, pieces):
+        ids.append(p.id)
+        yield name, {**kwargs, "parts": p.parts, "piece_id": p.id}, [h.fileno() for h in p.handles], (p, stats)
+
+
+def _read_done(advance):
+    def done(tag, result) -> None:
+        p, stats = tag
+        stats.lines_in += result["lines_in"]
+        p.handles = []
+        advance(p.size, result["lines_in"])
+    return done
+
+
+def _unlink(workdir: str, prefix: str, ids) -> None:
+    for i in ids:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(workdir, f"{prefix}-{i}"))
+
+
+def _with_helpers(count: int, check, work):
+    helpers = Helpers(count, check)
+    try:
+        return work(helpers)
+    except BaseException:
+        helpers.close(kill=True)
+        raise
+    finally:
+        helpers.close()
+
+
+def against(ctx, adapter, keep_files, look_files, stats_keep: tm.Stats, stats_look: tm.Stats, out, *, key: dict,
+            trim: bool, want_in: bool, deduping: bool, newline: str, workdir: str, advance) -> tuple[int, int]:
+    """texttools._against with helper processes, the lines written to ``out``: (lines
+    written, repeats left out). ``advance(bytes, lines)`` is called as pieces are read."""
+    total = sum(s for _, s in keep_files) + sum(s for _, s in look_files)
+    piece_bytes, count, groups = _layout(ctx, total)
+    os.makedirs(workdir, mode=0o700, exist_ok=True)
+    pieces: list[_Piece] = []
+    look_ids: list[int] = []
+    keep_ids: list[int] = []
+    common = {"trim": trim, "key": key, "workdir": workdir, "groups": groups}
+
+    def work(helpers: Helpers):
+        helpers.run(itertools.chain(_side(adapter, look_files, stats_look, piece_bytes, pieces, look_ids, "keys",
+                                          common),
+                                    _side(adapter, keep_files, stats_keep, piece_bytes, pieces, keep_ids, "lines",
+                                          common)),
+                    _read_done(advance))
+        found = [0, 0]
+
+        def against_done(_g, result) -> None:
+            found[0] += result["duplicates"]
+            found[1] += 1
+            ctx.progress(message=f"{stats_keep.lines_in + stats_look.lines_in:,} lines, matching {found[1]}/{groups}")
+
+        helpers.run((("against", {"group": g, "look": look_ids, "keep": keep_ids, "workdir": workdir,
+                                  "want_in": want_in, "deduping": deduping}, [], g) for g in range(groups)),
+                    against_done)
+        _unlink(workdir, "s", look_ids)
+        _unlink(workdir, "k", keep_ids)
+        lines = [0]
+        helpers.run((("kept", {"piece_id": pid, "position": i, "groups": groups, "workdir": workdir,
+                               "newline": newline, "drop_nokey": want_in}, [], pid)
+                     for i, pid in enumerate(keep_ids)),
+                    lambda _pid, result: lines.__setitem__(0, lines[0] + result["lines"]))
+        for pid in keep_ids:
+            _copy(os.path.join(workdir, f"o-{pid}"), out, ctx.check)
+        return lines[0], found[0]
+
+    return _with_helpers(count, ctx.check, work)
+
+
+def join(ctx, adapter, a_files, b_files, stats_a: tm.Stats, stats_b: tm.Stats, out, *, key_a: dict, key_b: dict,
+         spec_b: dict, take: str, joiner: str, keep_unmatched: bool, trim: bool, newline: str, workdir: str,
+         advance) -> tuple[int, int, int]:
+    """texttools.join_files with helper processes, the lines written to ``out``: (lines
+    written, matched, unmatched)."""
+    total = sum(s for _, s in a_files) + sum(s for _, s in b_files)
+    piece_bytes, count, groups = _layout(ctx, total)
+    os.makedirs(workdir, mode=0o700, exist_ok=True)
+    pieces: list[_Piece] = []
+    b_ids: list[int] = []
+    a_ids: list[int] = []
+    common = {"trim": trim, "workdir": workdir, "groups": groups}
+
+    def work(helpers: Helpers):
+        helpers.run(itertools.chain(_side(adapter, b_files, stats_b, piece_bytes, pieces, b_ids, "table",
+                                          {**common, "key": key_b, "spec": spec_b, "take": take}),
+                                    _side(adapter, a_files, stats_a, piece_bytes, pieces, a_ids, "lines",
+                                          {**common, "key": key_a})),
+                    _read_done(advance))
+        n = [0]
+
+        def match_done(_g, _result) -> None:
+            n[0] += 1
+            ctx.progress(message=f"{stats_a.lines_in + stats_b.lines_in:,} lines, matching {n[0]}/{groups}")
+
+        helpers.run((("match", {"group": g, "table": b_ids, "a": a_ids, "workdir": workdir}, [], g)
+                     for g in range(groups)), match_done)
+        _unlink(workdir, "t", b_ids)
+        _unlink(workdir, "k", a_ids)
+        sums = [0, 0, 0]
+
+        def joined_done(_pid, result) -> None:
+            sums[0] += result["lines"]
+            sums[1] += result["matched"]
+            sums[2] += result["unmatched"]
+
+        helpers.run((("joined", {"piece_id": pid, "position": i, "groups": groups, "workdir": workdir,
+                                 "newline": newline, "joiner": joiner, "keep_unmatched": keep_unmatched}, [], pid)
+                     for i, pid in enumerate(a_ids)), joined_done)
+        for pid in a_ids:
+            _copy(os.path.join(workdir, f"o-{pid}"), out, ctx.check)
+        return sums[0], sums[1], sums[2]
+
+    return _with_helpers(count, ctx.check, work)
+
+
+def count(ctx, adapter, files, stats: tm.Stats, *, what: dict, trim: bool, ignore_case: bool, keep_at: int,
+          top: int, least: int, save: bool, workdir: str, advance) -> dict:
+    """The counting of texttools.count_lines with helper processes, its values grouped as
+    its bucket files are, so that the result is the same. With ``save`` the rows are left
+    for write_counts."""
+    total = sum(s for _, s in files)
+    piece_bytes, workers, _ = _layout(ctx, total)
+    groups = tm.bucket_count(total)
+    os.makedirs(workdir, mode=0o700, exist_ok=True)
+    pieces: list[_Piece] = []
+    ids: list[int] = []
+    sums = {"chars": 0, "longest": 0, "empty": 0, "no_value": 0}
+
+    def count_done(tag, result) -> None:
+        for name in ("chars", "empty", "no_value"):
+            sums[name] += result[name]
+        sums["longest"] = max(sums["longest"], result["longest"])
+        read(tag, result)
+
+    read = _read_done(advance)
+
+    def work(helpers: Helpers):
+        helpers.run(_side(adapter, files, stats, piece_bytes, pieces, ids, "count",
+                          {"trim": trim, "what": what, "ignore_case": ignore_case, "keep_at": keep_at,
+                           "workdir": workdir, "groups": groups}), count_done)
+        tallies: dict[int, dict] = {}
+
+        def tally_done(g, result) -> None:
+            tallies[g] = result
+            ctx.progress(message=f"{stats.lines_in:,} lines, counting {len(tallies)}/{groups}")
+
+        helpers.run((("tally", {"group": g, "pieces": ids, "workdir": workdir, "keep_at": keep_at, "top": top,
+                                "least": least, "save": save}, [], g) for g in range(groups)), tally_done)
+        _unlink(workdir, "c", ids)
+        best: list = []
+        for g in range(groups):  # in the order of the buckets, for the same ties
+            best = heapq.nlargest(top, [*best, *tallies[g]["best"]], key=lambda x: x[0])
+        return {**sums, "distinct": sum(t["distinct"] for t in tallies.values()),
+                "repeated": sum(t["repeated"] for t in tallies.values()), "best": best, "groups": groups}
+
+    return _with_helpers(workers, ctx.check, work)
+
+
+def write_counts(workdir: str, groups: int, pending, check) -> None:
+    """The rows count() left, most common first, as texttools._CountTable gives them."""
+    from .texttools import _EXACT
+
+    big: list[tuple[str, int]] = []
+    for g in range(groups):
+        data, n = _read_block(os.path.join(workdir, f"n-{g}"), 0)
+        if n:
+            big.extend(pickle.loads(data))  # nosec B301 - written by task_tally of this same job
+    big.sort(key=lambda r: -r[1])
+    tm.write_lines(pending, (f"{text}\t{n}" for text, n in big), "\n", check)
+    del big
+    for slot in range(_EXACT - 1, 0, -1):
+        for g in range(groups):
+            data, n = _read_block(os.path.join(workdir, f"n-{g}"), slot)
+            if n:
+                pending.write(data)
+                check()
 
 
 if __name__ == "__main__":

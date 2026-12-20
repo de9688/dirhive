@@ -31,6 +31,11 @@ upgrades the database).
   processes (half the processors by default; `1` for the old way). On a 96-processor
   server, removing the repeats of 6.4 GB (530 million lines) went from about 40 minutes
   to under 2.
+- Comparing, joining, adding to a master file and counting run on several processes the
+  same way when their files hold more than 64 MB, with the same file and result as before.
+  On 1 GB against 0.5 GB of passwords (130 million lines), on 48 processes: comparing
+  from 12 minutes to 30 seconds, joining from 17 minutes to 36 seconds, counting with
+  every value saved from 13 minutes to 51 seconds.
 - A **Toolbox** page in the left menu lists every text and archive tool with what it does
   and what it works on; picking one opens the file page with a banner saying what to tick,
   and starts the tool from there.
