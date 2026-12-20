@@ -73,6 +73,36 @@ def test_merge_a_folder_removing_repeats(client, db, settings, box):
     assert entry["size"] == r["bytes_out"]
 
 
+
+def test_lines_of_another_length_to_a_second_file(client, db, settings, box):
+    c, loc = client
+    (box / "n.txt").write_text("12345678\n123456789\n1234\n123456789\n87654321\n1234567890\n")
+    job = _merge(c, db, settings, loc, paths=["n.txt"], name="eight.txt", min_length=8, max_length=8,
+                 length_rest="other.txt")
+    assert job["state"] == "succeeded", job
+    r = job["result"]
+    assert (box / "eight.txt").read_text() == "12345678\n87654321\n"
+    # Repeats are removed among them too, in the order read.
+    assert (box / "other.txt").read_text() == "123456789\n1234\n1234567890\n"
+    assert r["by_length"] == 4 and r["lines_out"] == 2
+    assert r["rest_path"] == "other.txt" and r["rest_lines"] == 3 and r["rest_duplicates"] == 1
+    assert c.get(f"/api/locations/{loc}/entry", params={"path": "other.txt"}).status_code == 200
+    # Only longer than 8: the short ones stay in the first file.
+    job = _merge(c, db, settings, loc, paths=["n.txt"], name="short.txt", max_length=8, length_rest="other.txt",
+                 sort="asc")
+    assert (box / "short.txt").read_text() == "1234\n12345678\n87654321\n"
+    assert job["result"]["rest_path"] not in ("other.txt", "short.txt")  # a taken name gets a number
+    assert (box / job["result"]["rest_path"]).read_text() == "123456789\n1234567890\n"
+
+
+def test_lines_of_another_length_need_a_length(client, db, settings, box):
+    c, loc = client
+    for body in ({"length_rest": "x.txt"},
+                 {"length_rest": "x.txt", "max_length": 8, "each": True},
+                 {"length_rest": "../x.txt", "max_length": 8}):
+        r = c.post(f"/api/locations/{loc}/text/merge", json={"paths": ["lists"], "name": "y.txt", **body})
+        assert r.status_code == 400, (body, r.text)
+
 def test_merge_options(client, db, settings, box):
     c, loc = client
     job = _merge(c, db, settings, loc, paths=["lists/a.txt", "lists/b.txt"], name="x.txt", dest="",

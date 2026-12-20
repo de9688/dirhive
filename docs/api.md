@@ -534,6 +534,11 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
 - `case`: `upper` or `lower`, after the replacements (so repeats are found and words
   matched in that case).
 - `min_length`, `max_length`: in characters, after the steps above (`by_length`).
+  `length_rest`: a file name; the lines dropped for their length are written to this
+  second new file in `dest` instead (a taken name gets a number), through the same
+  steps (repeats removed among them, sorted, and so on). The files are read a second
+  time for it. Needs `min_length` or `max_length`, and not `each`. The result adds
+  `rest_path`, `rest_lines` and `rest_duplicates`.
 - `sort`: `asc` or `desc`, after the repeats are removed; `sort_numeric` puts lines that
   start with a number first, by its value; `ignore_case` also applies. `shuffle` puts the
   lines in a random order instead. There are no `headers` when sorting or shuffling. Large

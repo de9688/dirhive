@@ -115,6 +115,19 @@ def test_same_file_with_helpers(client, db, settings, box, extra):
     assert not list((settings.data_dir / "tmp").glob("merge-*"))
 
 
+
+def test_length_rest_with_helpers(client, db, settings, box):
+    c, loc = client
+    body = {"paths": ["d"], "dest": "", "name": "out.txt", "min_length": 5, "max_length": 9,
+            "length_rest": "rest.txt", "trim": True}
+    one = _run(c, db, settings, loc, 1, body)
+    many = _run(c, db, settings, loc, 3, body)
+    for key in ("path", "rest_path"):
+        assert (box / one[key]).read_bytes() == (box / many[key]).read_bytes()
+        assert one.pop(key) != many.pop(key)
+    assert one == many
+    assert one["rest_lines"] > 0 and one["lines_out"] > 0 and one["by_length"] >= one["rest_lines"]
+
 def test_shuffle_with_helpers(client, db, settings, box):
     c, loc = client
     body = {"paths": ["d"], "dest": "", "name": "out.txt", "sort": "shuffle"}

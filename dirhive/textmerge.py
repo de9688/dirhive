@@ -7,7 +7,8 @@ params: {"location_id", "paths": [...], "dest": folder, "name": file name,
          "trim": bool, "column": {"separator", "fields"} | None,
          "replace": [{"find", "to", "regex", "ignore_case"}, ...],
          "filter": {"mode": "keep" | "drop", "words": [...], "regex", "ignore_case"} | None,
-         "min_length": int | None, "max_length": int | None, "drop_empty": bool,
+         "min_length": int | None, "max_length": int | None, "length_rest": file name | None,
+         "drop_empty": bool,
          "case": "none" | "upper" | "lower",
          "check": {"format", "pattern", "separator", "fields", "keep": "valid" | "invalid"} | None,
          "structure": {"separator", "columns", "mode": "keep" | "drop", "types": [format | None]} | None,
@@ -29,6 +30,10 @@ are, and is kept whole); at the end, if asked, everything is
 sorted or shuffled, and each line written gets ``prefix`` before it and ``suffix`` after
 it. With ``headers`` each file starts with a "==> path <==" line, which no step touches
 (there are none when sorting or shuffling).
+
+With ``length_rest`` the lines dropped for their length are not lost: a second pass over
+the files keeps only those (every other step the same: repeats removed among them, sorted,
+and so on) and writes them to a second new file of that name, next to the first.
 
 With ``each`` every file is tidied on its own instead: into a new file next to it named
 "stem" + ``name_suffix`` + ext ("each_mode": "new"), or in its place, the original going to
@@ -414,6 +419,11 @@ def check_steps(params: dict) -> None:
     low, high = params.get("min_length"), params.get("max_length")
     if low is not None and high is not None and low > high:
         raise ValueError("the shortest length is above the longest")
+    if params.get("length_rest") is not None:
+        if low is None and high is None:
+            raise ValueError("the lines of another length go to a file only with a shortest or longest length")
+        if params.get("each"):
+            raise ValueError("the lines of another length go to a file only when merging into one file")
     key = params.get("dedupe_key")
     if key:
         if not key.get("separator"):
@@ -474,6 +484,8 @@ def line_steps(params: dict, stats: Stats):
     replacements = compile_replacements(params.get("replace"))
     keep_drop = compile_filter(params.get("filter"))
     low, high = params.get("min_length"), params.get("max_length")
+    # The second pass of ``length_rest``: keep the lines of another length, drop the others.
+    outside = bool(params.get("length_outside"))
     case = {"upper": str.upper, "lower": str.lower}.get(params.get("case") or "none")
     passes = format_check(params.get("check"))
     shaped = structure_check(params.get("structure"))
@@ -511,7 +523,7 @@ def line_steps(params: dict, stats: Stats):
             if (rx.search(line) is not None) != keep:
                 stats.filtered += 1
                 return None
-        if (low is not None and len(line) < low) or (high is not None and len(line) > high):
+        if ((low is not None and len(line) < low) or (high is not None and len(line) > high)) != outside:
             stats.by_length += 1
             return None
         if drop_empty and not line.strip():
@@ -860,6 +872,8 @@ def merge(ctx: JobContext, params: dict) -> dict:
     if not files:
         raise TextError(dest, "no text file was found in what was chosen", "no_text_files")
     total = sum(size for _, size in files)
+    rest = params.get("length_rest")
+    passes = 2 if rest else 1  # the lines of another length are found by reading the files again
     dest_space(adapter, dest, total)
     sorting = params.get("sort") in ("asc", "desc", "shuffle")
     deduping = bool(params.get("dedupe", True))
@@ -875,7 +889,7 @@ def merge(ctx: JobContext, params: dict) -> dict:
     def on_bytes(n: int) -> None:
         nonlocal done
         done += n
-        ctx.progress(done=done, total=max(total, done), message=f"{stats.lines_in:,} lines")
+        ctx.progress(done=done, total=max(total * passes, done), message=f"{stats.lines_in:,} lines")
 
     name = free_name(adapter, dest, split(normalize(params["name"]))[1] or "merged.txt", False)
     pending = adapter.begin_write(join(dest, name))
@@ -890,13 +904,41 @@ def merge(ctx: JobContext, params: dict) -> dict:
         shutil.rmtree(workdir, ignore_errors=True)
     stats.bytes_in = done
     created(ctx, location, info)
-    ctx.progress(done=total, total=total, message="done", force=True)
+    extra: dict = {}
+    if rest:
+        extra = _length_rest(ctx, location, adapter, files, total, params, dest, rest, on_bytes, headers)
+    ctx.progress(done=total * passes, total=total * passes, message="done", force=True)
     return {
+        **extra,
         "path": info.path, "files": stats.files, "bytes_in": stats.bytes_in, "bytes_out": info.size,
         "lines_in": stats.lines_in, "lines_out": stats.lines_out - (stats.files if headers else 0),
         **_counts(stats), "encodings": stats.encodings, "skipped": stats.skipped,
         "skipped_count": stats.skipped_count,
     }
+
+
+def _length_rest(ctx: JobContext, location: Location, adapter: StorageAdapter, files: list[tuple[str, int]],
+                 total: int, params: dict, dest: str, rest: str, on_bytes, headers: bool) -> dict:
+    """The second pass of ``length_rest``: the lines of another length, into their own file."""
+    from .tasks import free_name
+
+    dest_space(adapter, dest, total)
+    stats = Stats()
+    name = free_name(adapter, dest, split(normalize(rest))[1], False)
+    pending = adapter.begin_write(join(dest, name))
+    workdir = workdir_for(ctx, "merge")
+    try:
+        lines = _tidy(ctx, adapter, files, total, {**params, "length_outside": True}, stats, pending, workdir,
+                      on_bytes, headers)
+        info = pending.commit()
+    except BaseException:
+        pending.abort()
+        raise
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    created(ctx, location, info)
+    return {"rest_path": info.path, "rest_lines": lines - (stats.files if headers else 0),
+            "rest_duplicates": stats.duplicates}
 
 
 class _FdOut:

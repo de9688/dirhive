@@ -85,6 +85,8 @@ const merge = reactive({
   filterIgnoreCase: true,
   minLength: '' as string | number,
   maxLength: '' as string | number,
+  lengthRest: false, // the lines of another length go to a second new file
+  lengthRestName: '',
   replace: [] as { find: string; to: string; regex: boolean }[],
   checkFormat: 'off' as string,
   checkPattern: '',
@@ -97,6 +99,16 @@ const SEPARATORS = [':', '----', '\t', ',', ';', '|', ' ']
 const separatorLabel = (s: string) => (s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
 const separator = computed(() => (merge.separator === 'custom' ? merge.customSeparator : merge.separator))
 const lengthOf = (v: string | number) => (v === '' || v === null ? null : Number(v))
+const hasLength = computed(() => lengthOf(merge.minLength) !== null || lengthOf(merge.maxLength) !== null)
+/** The second file's name, unless one is typed: "<merged name> (other lengths).txt". */
+const lengthRestDefault = computed(() => {
+  const name = merge.name.trim()
+  const dot = name.lastIndexOf('.')
+  const [base, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, '.txt']
+  return `${base}${t('merge.lengthRestSuffix')}${ext}`
+})
+const lengthRestName = computed(() => merge.lengthRestName.trim() || lengthRestDefault.value)
+const lengthRestOn = computed(() => merge.lengthRest && hasLength.value && merge.output === 'one')
 
 function mergeBody(): Record<string, unknown> {
   const exts = words(merge.extText)
@@ -112,6 +124,7 @@ function mergeBody(): Record<string, unknown> {
   if (merge.column && separator.value) body.column = { separator: separator.value, fields: merge.fields.trim() || '1' }
   if (merge.dedupe && merge.byKey) body.dedupe_key = { separator: merge.keySeparator, fields: merge.keyFields.trim() || '1' }
   body.keep = merge.keep
+  if (lengthRestOn.value) body.length_rest = lengthRestName.value
   if (merge.output !== 'one') Object.assign(body, { each: true, each_mode: merge.output, name_suffix: t('merge.eachSuffix') })
   if (merge.checkFormat !== 'off') {
     body.check = {
@@ -267,6 +280,7 @@ const canStart = computed(() => {
     return !detecting.value && !!detected.value?.found && (structure.output !== 'one' || !badName(structure.name))
   }
   if (tool.value === 'merge' && merge.checkFormat === 'regex' && !merge.checkPattern) return false
+  if (tool.value === 'merge' && lengthRestOn.value && (badName(lengthRestName.value) || lengthRestName.value === merge.name.trim())) return false
   if (tool.value === 'merge') return (merge.output !== 'one' || !badName(merge.name)) && (!merge.column || !!separator.value)
   if (tool.value === 'split') {
     if (badName(split.name)) return false
@@ -580,6 +594,11 @@ const title = computed(() => {
                 <input v-model="merge.maxLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.max')" />
                 <span class="muted">{{ t('textTools.chars') }}</span>
               </div>
+              <div v-if="hasLength && merge.output === 'one'" class="tt-row">
+                <label class="option-row"><input v-model="merge.lengthRest" type="checkbox" />{{ t('merge.lengthRest') }}</label>
+                <input v-if="merge.lengthRest" v-model="merge.lengthRestName" class="input" style="width: 240px" :placeholder="lengthRestDefault" :aria-label="t('merge.name')" autocomplete="off" spellcheck="false" />
+              </div>
+              <span v-if="lengthRestOn" class="hint-text">{{ t('merge.lengthRestHint') }}</span>
 
               <div class="tt-row">
                 <label class="label" for="tt-case">{{ t('textTools.case') }}</label>
