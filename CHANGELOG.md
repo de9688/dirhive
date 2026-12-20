@@ -49,6 +49,11 @@ upgrades the database).
 - A duplicate scan with many files (or bytes) to read hashes them in several processes,
   some files at a time (40,000 files, 8.9 GB read: 30 s to 9 s). The duplicates found
   are the same.
+- Extracting a zip with more than 64 MB in it fills its files with several processes: the
+  folders and files are first made, empty, in the archive's order (so names that repeat or
+  are unsafe are dealt with as before), then the processes each write a share of them
+  (1.4 GB in 2,012 files: 7.6 s to 1.5 s, the same files). One very large file is still
+  read by one process. tar, 7z, RAR and encrypted zips are extracted as before.
 - A **Toolbox** page in the left menu lists every text and archive tool with what it does
   and what it works on; picking one opens the file page with a banner saying what to tick,
   and starts the tool from there.
