@@ -41,6 +41,7 @@ from __future__ import annotations
 import array
 import bisect
 import contextlib
+import errno
 import hashlib
 import heapq
 import itertools
@@ -52,6 +53,7 @@ import socket
 import struct
 import subprocess  # nosec B404 - starts this module as helper processes
 import sys
+import time
 import traceback
 import zlib
 
@@ -60,6 +62,7 @@ from . import textmerge as tm
 _HEADER = struct.Struct("<QQ")  # length of a block, number of items in it
 _LEN = struct.Struct("<Q")
 MAX_FDS = 200  # files sent with one task
+SEND_WAIT = 120  # seconds to wait for the helpers to take the files already sent
 SAMPLE = 2000  # lines of each piece kept to find the ranges of a sort
 _UTF16_PIECE = 4  # a UTF-16 file is read as one piece; up to this many times BUCKET_BYTES
 _WINDOW = 32 * 1024  # the most a deflate stream looks back
@@ -751,6 +754,21 @@ class Helpers:
             self.close()
             raise
 
+    def _give(self, sock: socket.socket, task, fds) -> None:
+        """Sends a task. The system limits the files sent and not yet taken (to the open file
+        limit, usually 1024, unless privileged): many small files reach it while the helpers
+        are starting. Nothing is sent then, so wait until they have taken some."""
+        until = time.monotonic() + SEND_WAIT
+        while True:
+            try:
+                return _send(sock, task, fds)
+            except OSError as exc:
+                # Raised only by the first step of _send, before any of the task has gone.
+                if exc.errno != errno.ETOOMANYREFS or time.monotonic() > until:
+                    raise
+            self.check()
+            time.sleep(0.01)
+
     def run(self, tasks, on_done) -> None:
         """Runs ``tasks`` ((name, kwargs, fds, tag), as they come) and calls on_done(tag,
         result) for each, in the order they finish. ``tasks`` may yield None for "nothing
@@ -774,7 +792,7 @@ class Helpers:
                         break
                     name, kwargs, fds, tag = task
                     sock = idle.pop()
-                    _send(sock, (name, kwargs), fds)
+                    self._give(sock, (name, kwargs), fds)
                     busy[sock] = tag
                     sel.register(sock, selectors.EVENT_READ)
                 if not busy:
