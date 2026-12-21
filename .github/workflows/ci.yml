@@ -1,11 +1,23 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Checks for every push to main and every pull request.
+# Checks for every pull request, on one Python version to save Actions minutes.
+# A release runs them on every supported version (release.yml calls this file), and
+# "Run workflow" on the Actions page does the same for any branch.
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      python:
+        description: Python versions to test, as a JSON list
+        type: string
+        default: '["3.12"]'
+  workflow_dispatch:
+    inputs:
+      python:
+        description: Python versions to test, as a JSON list
+        type: string
+        default: '["3.11", "3.12", "3.13"]'
 
 permissions:
   contents: read
@@ -33,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.12", "3.13"]
+        python: ${{ fromJSON(inputs.python || '["3.12"]') }}
     services:
       postgres:
         image: postgres:17-alpine
