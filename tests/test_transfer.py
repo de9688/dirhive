@@ -5,6 +5,7 @@
 import dataclasses
 import io
 import os
+import time
 import zipfile
 from datetime import timedelta
 
@@ -12,9 +13,9 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 
-from dirhive import maintenance
+from dirhive import maintenance, tasks
 from dirhive.api import create_app
-from dirhive.jobs import Worker
+from dirhive.jobs import Queue, Worker
 from dirhive.models import Job, TrashItem, UploadSession
 from dirhive.paths import PathError, is_temp_name, new_temp_name, normalize
 from dirhive.storage.base import StorageError
@@ -277,6 +278,221 @@ def test_retry_resumes_where_the_transfer_stopped(db, two, tree):
     worker.run_until_idle()
     assert job_of(admin, new["id"])["state"] == "succeeded"
     assert (tree / "d" / "one.bin").exists() and not (tree / "d" / "top.txt").exists()
+
+
+class Crash(BaseException):
+    """The worker process dies: nothing gets to clean up or save."""
+
+
+def make_files(folder, n):
+    folder.mkdir()
+    for i in range(n):
+        (folder / f"{i:03}.txt").write_text(f"file {i}")
+        os.utime(folder / f"{i:03}.txt", ns=(10**18 + i, 10**18 + i))
+    return [f"{folder.name}/{i:03}.txt" for i in range(n)]
+
+
+def index(admin, worker, loc):
+    admin.post(f"/api/locations/{loc}/index")
+    worker.run_until_idle()
+
+
+def crash_on(monkeypatch, owner, name, nth, *, before=False):
+    """The process dies in the nth call of ``owner.name``: after it did its work, or before."""
+    real, calls = getattr(owner, name), []
+
+    def wrapper(*args, **kwargs):
+        calls.append(args)
+        if before and len(calls) == nth:
+            raise Crash
+        result = real(*args, **kwargs)
+        if len(calls) == nth:
+            raise Crash
+        return result
+
+    monkeypatch.setattr(owner, name, wrapper)
+    return lambda: monkeypatch.setattr(owner, name, real)
+
+
+def crash_then_rerun(db, settings, worker, undo, between=lambda: None):
+    with pytest.raises(Crash):
+        worker.run_until_idle()
+    undo()
+    between()
+    with db.sessions() as s:  # the lease of the dead worker runs out
+        s.execute(update(Job).where(Job.state == "running").values(
+            lease_expires_at=utcnow() - timedelta(seconds=1)))
+        s.commit()
+    Worker(db, settings).run_until_idle()
+
+
+@pytest.fixture
+def slow_saves(monkeypatch):
+    """Only the saves that cannot wait are made, so a crash loses as much as it ever can."""
+    monkeypatch.setattr(tasks, "SAVE_SECONDS", 3600.0)
+
+
+@pytest.mark.parametrize("on_conflict", ["rename", "fail"])
+def test_big_transfers_save_the_item_list_rarely(db, two, tree, monkeypatch, on_conflict):
+    admin, loc, _, _, worker, _ = two
+    paths = make_files(tree / "many", 60)
+    (tree / "d" / "007.txt").write_text("in the way")
+    index(admin, worker, loc)
+    monkeypatch.setattr(tasks, "PLAN_AHEAD", 25)
+    monkeypatch.setattr(tasks, "SAVE_SECONDS", 3600.0)
+    saves, real = [], Queue.checkpoint
+    monkeypatch.setattr(Queue, "checkpoint", lambda self, *a: (saves.append(a), real(self, *a)))
+    r = admin.post(f"/api/locations/{loc}/copy",
+                   json={"paths": paths, "target": "d", "on_conflict": on_conflict}).json()
+    worker.run_until_idle()
+    result = job_of(admin, r["job"]["id"])["result"]
+    assert len(saves) == 3  # once per 25 items, not once per item
+    failed = int(on_conflict == "fail")
+    assert (result["done"], result["failed"]) == (60 - failed, failed)
+    assert result["items"][7]["to"] == ("d/007.txt" if failed else "d/007 (2).txt")
+    totals_match_a_full_reindex(db, loc, tree)
+
+
+def test_finished_items_are_saved_during_a_long_copy(db, two, tree, monkeypatch):
+    admin, loc, _, _, worker, _ = two
+    paths = make_files(tree / "many", 2)
+    monkeypatch.setattr(tasks, "SAVE_SECONDS", 0.2)
+    real, seen = LocalStorage.copy_to, []
+
+    def copy_to(self, src, dest, dst, *, on_bytes, **kwargs):
+        if src == paths[1]:
+            time.sleep(0.3)
+            on_bytes(1)
+            with db.sessions() as s:
+                job = s.scalars(select(Job).where(Job.kind == "transfer")).one()
+                seen.extend(i["state"] for i in job.result["items"])
+        return real(self, src, dest, dst, on_bytes=on_bytes, **kwargs)
+
+    monkeypatch.setattr(LocalStorage, "copy_to", copy_to)
+    admin.post(f"/api/locations/{loc}/copy", json={"paths": paths, "target": "d"})
+    worker.run_until_idle()
+    assert seen == ["done", "pending"]
+
+
+@pytest.mark.parametrize("on_conflict", ["rename", "fail", "skip"])
+def test_a_crash_does_not_copy_finished_items_twice(db, settings, two, tree, monkeypatch, slow_saves, on_conflict):
+    admin, loc, _, _, worker, _ = two
+    paths = make_files(tree / "many", 8)
+    os.symlink("nowhere", tree / "many" / "link")
+    paths[2:2] = ["a", "many/link"]
+    if on_conflict == "rename":
+        (tree / "d" / "001.txt").write_text("in the way")
+        make_files(tree / "more", 2)  # the same names again, from another folder
+        paths[4:4] = ["more/000.txt", "more/001.txt"]
+    index(admin, worker, loc)
+    # The 7th item is in place, but neither the index nor the job knows it yet.
+    undo = crash_on(monkeypatch, tasks, "_record_new", 7, before=True)
+    r = admin.post(f"/api/locations/{loc}/copy",
+                   json={"paths": paths, "target": "d", "on_conflict": on_conflict}).json()
+    crash_then_rerun(db, settings, worker, undo)
+    result = job_of(admin, r["job"]["id"])["result"]
+    assert (result["done"], result["failed"], result["skipped"]) == (len(paths), 0, 0), result
+    expected = {"four.TXT", "a", "link"} | {f"{i:03}.txt" for i in range(8)}
+    if on_conflict == "rename":
+        expected |= {"000 (2).txt", "001 (2).txt", "001 (3).txt"}
+        assert (tree / "d" / "001.txt").read_text() == "in the way"
+    assert set(os.listdir(tree / "d")) == expected
+    assert {i["to"].split("/")[1] for i in result["items"]} == expected - {"four.TXT"} - (
+        {"001.txt"} if on_conflict == "rename" else set())
+    totals_match_a_full_reindex(db, loc, tree)
+
+
+def test_a_crash_does_not_take_another_file_for_the_copy(db, settings, two, tree, monkeypatch, slow_saves):
+    admin, loc, _, _, worker, _ = two
+    paths = make_files(tree / "many", 4)
+    undo = crash_on(monkeypatch, tasks, "_record_new", 2)
+
+    def between():  # someone else uses the name planned for an item that was not copied yet
+        (tree / "d" / "003.txt").write_text("file X")
+
+    r = admin.post(f"/api/locations/{loc}/copy", json={"paths": paths, "target": "d"}).json()
+    crash_then_rerun(db, settings, worker, undo, between)
+    result = job_of(admin, r["job"]["id"])["result"]
+    assert result["done"] == 4 and result["items"][3]["to"] == "d/003 (2).txt"
+    assert (tree / "d" / "003.txt").read_text() == "file X"
+    assert (tree / "d" / "003 (2).txt").read_text() == "file 3"
+    assert not (tree / "d" / "000 (2).txt").exists() and not (tree / "d" / "001 (2).txt").exists()
+
+
+def test_a_crash_does_not_lose_track_of_moved_items(db, settings, two, tree, monkeypatch, slow_saves):
+    admin, loc, loc2, other, worker, _ = two
+    paths = ["a", *make_files(tree / "many", 5)]
+    index(admin, worker, loc)
+    undo = crash_on(monkeypatch, LocalStorage, "move_to", 4)
+    r = admin.post(f"/api/locations/{loc}/move",
+                   json={"paths": paths, "target": "", "target_location_id": loc2}).json()
+    crash_then_rerun(db, settings, worker, undo)
+    result = job_of(admin, r["job"]["id"])["result"]
+    assert result["done"] == 6 and result["failed"] == 0, result
+    assert sorted(os.listdir(other)) == [*(f"{i:03}.txt" for i in range(5)), "a"]
+    assert not (tree / "a").exists() and not os.listdir(tree / "many")
+    totals_match_a_full_reindex(db, loc, tree)
+    totals_match_a_full_reindex(db, loc2, other)
+
+
+def test_a_move_between_disks_saves_before_and_after_deleting(db, settings, two, tree, monkeypatch, slow_saves):
+    admin, loc, loc2, other, worker, _ = two
+    paths = make_files(tree / "many", 3)
+
+    def move_to(self, src, dest, dst):
+        raise StorageError(src, "on another disk", code="cross_device", status=409)
+
+    monkeypatch.setattr(LocalStorage, "move_to", move_to)
+
+    def states():
+        with db.sessions() as s:
+            return [i["state"] for i in s.scalars(select(Job).order_by(Job.id.desc())).first().result["items"]]
+
+    seen, remove = [], LocalStorage.remove
+    monkeypatch.setattr(LocalStorage, "remove", lambda self, path: (seen.append(states()), remove(self, path)))
+    undo = crash_on(monkeypatch, tasks, "_record_new", 3, before=True)
+
+    def between():
+        assert states() == ["done", "done", "pending"]
+        (tree / "many" / "000.txt").write_text("new, not part of the move")
+
+    r = admin.post(f"/api/locations/{loc}/move",
+                   json={"paths": paths, "target": "", "target_location_id": loc2}).json()
+    crash_then_rerun(db, settings, worker, undo, between)
+    assert seen == [["copied", "pending", "pending"], ["done", "copied", "pending"]]
+    result = job_of(admin, r["job"]["id"])["result"]
+    # The third was copied but not saved as such, so its original is kept and it says why.
+    assert result["done"] == 2 and result["items"][2]["error"]["code"] == "already_exists"
+    assert (tree / "many" / "000.txt").exists() and (tree / "many" / "002.txt").exists()
+    assert (other / "002.txt").read_text() == "file 2"
+
+
+def test_a_stopped_transfer_keeps_no_planned_names(db, two, tree, monkeypatch, slow_saves):
+    admin, loc, _, _, worker, _ = two
+    paths = make_files(tree / "many", 4)
+    real, calls = tasks._record_new, []
+
+    def record(ctx, *args):
+        real(ctx, *args)
+        calls.append(1)
+        if len(calls) == 2:
+            ctx.cancelled.set()
+
+    monkeypatch.setattr(tasks, "_record_new", record)
+    r = admin.post(f"/api/locations/{loc}/copy", json={"paths": paths, "target": "d"}).json()
+    worker.run_until_idle()
+    job = job_of(admin, r["job"]["id"])
+    assert job["state"] == "cancelled"
+    assert [(i["state"], "to" in i) for i in job["result"]["items"]] == [
+        ("done", True), ("done", True), ("pending", False), ("pending", False)]
+    # Copied again by hand meanwhile: the retry makes a second copy, as it was asked to.
+    admin.post(f"/api/locations/{loc}/copy", json={"paths": paths[3:], "target": "d"})
+    worker.run_until_idle()
+    new = admin.post(f"/api/jobs/{r['job']['id']}/retry").json()
+    worker.run_until_idle()
+    assert job_of(admin, new["id"])["result"]["done"] == 4
+    assert sorted(n for n in os.listdir(tree / "d") if n.startswith("00")) == [
+        "000.txt", "001.txt", "002.txt", "003 (2).txt", "003.txt"]
 
 
 def test_cross_location_needs_write_on_both(db, two):

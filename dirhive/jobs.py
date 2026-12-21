@@ -410,6 +410,7 @@ class JobContext:
         self.cancelled = threading.Event()
         self.lost = threading.Event()
         self._last_progress = 0.0
+        self._last_checkpoint = float("-inf")
 
     def check(self) -> None:
         """Call this often. Raises when the job should stop."""
@@ -431,8 +432,14 @@ class JobContext:
     def log(self, message: str, level: str = "info", data: dict | None = None) -> None:
         self.worker.queue.log(self.job_id, message, level, data)
 
-    def checkpoint(self, data: dict) -> None:
+    def checkpoint(self, data: dict, *, every: float = 0.0) -> bool:
+        """Save how far the job got; with ``every``, only when the last save was that many
+        seconds ago (each one writes all of ``data``). Returns whether it was saved."""
+        if time.monotonic() - self._last_checkpoint < every:
+            return False
         self.worker.queue.checkpoint(self.job_id, self.worker.worker_id, data)
+        self._last_checkpoint = time.monotonic()
+        return True
 
 
 class Worker:
