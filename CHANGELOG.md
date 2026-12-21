@@ -35,6 +35,9 @@ upgrades the database).
 
 ### Archives and text files
 
+- Merging (and comparing, counting, packing) more than about a thousand small files could fail
+  at once with "Too many references: cannot splice": more open files were handed to the
+  helper processes than the system lets wait. The job now waits for them to take some.
 - By structure: the columns to keep are ticked above the sample lines, or chosen from
   drop-downs in the order they are written (they could only be typed as numbers).
 - Merging can keep the lines of another length instead of dropping them: with a shortest or

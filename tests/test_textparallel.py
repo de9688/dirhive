@@ -5,6 +5,7 @@ processes give the same files and results as one process does."""
 
 import codecs
 import dataclasses
+import errno
 import random
 import shutil
 import subprocess
@@ -398,3 +399,35 @@ def test_pack_zip_changed_file(client, db, settings, box, monkeypatch):
     job = c.get(f"/api/jobs/{r.json()['id']}").json()
     assert job["state"] == "failed" and "changed" in str(job), job
     assert not list(box.glob("c*.zip"))
+
+
+def test_waits_when_too_many_files_are_on_their_way(client, db, settings, box, monkeypatch):
+    c, loc = client
+    body = {"paths": ["d"], "dest": "", "name": "out.txt"}
+    one = _run(c, db, settings, loc, 1, body)
+    real, refused = textparallel.socket.send_fds, []
+
+    def send_fds(sock, buffers, fds, *args):
+        if fds and len(refused) < 5:
+            refused.append(len(fds))
+            raise OSError(errno.ETOOMANYREFS, "Too many references: cannot splice")
+        return real(sock, buffers, fds, *args)
+
+    monkeypatch.setattr(textparallel.socket, "send_fds", send_fds)
+    many = _run(c, db, settings, loc, 3, body)
+    assert len(refused) == 5
+    assert (box / one["path"]).read_bytes() == (box / many["path"]).read_bytes()
+
+
+def test_gives_up_waiting_after_a_while(monkeypatch):
+    def send_fds(*_args):
+        raise OSError(errno.ETOOMANYREFS, "Too many references: cannot splice")
+
+    monkeypatch.setattr(textparallel.socket, "send_fds", send_fds)
+    monkeypatch.setattr(textparallel, "SEND_WAIT", 0.05)
+    helpers = textparallel.Helpers(1, lambda: None)
+    try:
+        with pytest.raises(OSError, match="Too many references"):
+            helpers.run([("hash", {}, [], 0)], lambda *_a: None)
+    finally:
+        helpers.close()
