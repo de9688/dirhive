@@ -183,7 +183,10 @@ async function detect() {
       paths: props.entries.map((e) => e.path), recursive: merge.recursive, extensions: exts.length ? exts : ['txt'],
       ...(sep === 'auto' ? {} : { separator: sep }),
     })
-    if (run === detectRun) detected.value = result
+    if (run !== detectRun) return
+    detected.value = result
+    // Picked columns stay (they may come from a saved setting) unless this structure has none of them.
+    if (result.found && !outColumns.value.length) structure.outCols = ''
   } catch (e) {
     if (run === detectRun) { detected.value = null; detectError.value = errorText(e) }
   } finally {
@@ -193,6 +196,32 @@ async function detect() {
 watch(() => [tool.value, structure.sepChoice], () => { if (tool.value === 'structure') void detect() }, { immediate: true })
 const pct = (share: number) => `${Math.round(share * 1000) / 10}%`
 const sepName = (s: string | null) => (s === null ? '' : s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
+
+/** The columns written, in order, as the field says ("2,3", "2-4", "3-"; empty: all). */
+const outColumns = computed<number[]>(() => {
+  const count = detected.value?.columns ?? 0
+  const all = Array.from({ length: count }, (_, i) => i + 1)
+  const parts = structure.outCols.split(',').map((x) => x.trim()).filter(Boolean)
+  if (!parts.length) return all
+  return parts.flatMap((part) => {
+    const m = /^(\d+)(?:\s*(-)\s*(\d*))?$/.exec(part)
+    if (!m) return []
+    const first = Number(m[1])
+    const last = !m[2] ? first : m[3] ? Number(m[3]) : count
+    return all.filter((n) => n >= first && n <= last)
+  })
+})
+const pickColumns = computed(() => !!detected.value?.found && structure.mode === 'keep')
+/** Tick or untick a column of the samples: writes the field, which can also be typed in. */
+function toggleColumn(n: number) {
+  const now = outColumns.value
+  const sorted = now.every((x, i) => !i || x > now[i - 1])
+  let next = now.includes(n) ? now.filter((x) => x !== n) : [...now, n]
+  if (sorted) next = next.sort((a, b) => a - b) // an order typed by hand stays
+  if (!next.length) return
+  const all = next.length === detected.value?.columns && next.every((x, i) => x === i + 1)
+  structure.outCols = all ? '' : next.join(',')
+}
 
 function structureBody(): Record<string, unknown> {
   const d = detected.value!
@@ -650,10 +679,16 @@ const title = computed(() => {
             </p>
             <div v-if="detected.samples.length" class="table-wrap">
               <table class="table tt-sample">
-                <thead><tr><th v-for="(type, i) in detected.types" :key="i">{{ t('structure.column', { n: i + 1 }) }} · {{ t(`structure.type.${type}` as Key) }}</th></tr></thead>
-                <tbody><tr v-for="(row, r) in detected.samples" :key="r"><td v-for="(cell, i) in row" :key="i" class="ellipsis">{{ cell }}</td></tr></tbody>
+                <thead><tr><th v-for="(type, i) in detected.types" :key="i">
+                  <label v-if="pickColumns" class="tt-pick">
+                    <input type="checkbox" :checked="outColumns.includes(i + 1)" :disabled="outColumns.length === 1 && outColumns[0] === i + 1" @change="toggleColumn(i + 1)" />{{ t('structure.column', { n: i + 1 }) }} · {{ t(`structure.type.${type}` as Key) }}
+                  </label>
+                  <template v-else>{{ t('structure.column', { n: i + 1 }) }} · {{ t(`structure.type.${type}` as Key) }}</template>
+                </th></tr></thead>
+                <tbody><tr v-for="(row, r) in detected.samples" :key="r"><td v-for="(cell, i) in row" :key="i" class="ellipsis" :class="{ 'tt-off': pickColumns && !outColumns.includes(i + 1) }">{{ cell }}</td></tr></tbody>
               </table>
             </div>
+            <span v-if="pickColumns" class="hint-text">{{ t('structure.pickHint') }}</span>
           </div>
           <template v-if="detected?.found">
             <fieldset class="choice">
