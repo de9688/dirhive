@@ -10,7 +10,7 @@ from typing import Literal
 import json
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -20,8 +20,8 @@ from ...types import utcnow
 from ...paths import normalize, split
 from ...storage import adapter_for
 from ...textmerge import TEXT_MERGE, _wanted, check_steps, extensions_of
-from ...texttools import (MAX_PARTS, MAX_TOP, TEXT_APPEND, TEXT_COMPARE, TEXT_JOIN, TEXT_SPLIT, TEXT_STATS, check_key,
-                          detect_structure)
+from ...texttools import (EACH_FILES, MAX_PARTS, MAX_TOP, TEXT_APPEND, TEXT_COMPARE, TEXT_JOIN, TEXT_SPLIT, TEXT_STATS,
+                          check_key, detect_each, detect_structure)
 from ..deps import Principal, audit, db_session, load_location, principal
 from ..errors import ApiError
 from ..out import job_out
@@ -67,10 +67,23 @@ ColumnType = Literal["text", "email", "phone", "mobile_cn", "integer", "number",
 
 
 class StructureIn(BaseModel):
-    separator: str = Field(min_length=1, max_length=20)
-    columns: int = Field(ge=2, le=1000)  # a line has the structure with exactly this many columns
+    # each: every file is checked against a structure of its own, found when the job runs (then
+    # separator, if given, is the only one tried, and columns and types are not given)
+    each: bool = False
+    separator: str | None = Field(default=None, min_length=1, max_length=20)
+    columns: int | None = Field(default=None, ge=2, le=1000)  # exactly this many columns
     mode: Literal["keep", "drop"] = "keep"  # keep only those lines, or remove them
     types: list[ColumnType | None] = Field(default_factory=list, max_length=1000)  # each column's format
+    typed: bool = False  # each: every file's columns of the formats found in it
+    out: str | None = Field(default=None, min_length=1, max_length=20)  # the columns kept joined by this
+
+    @model_validator(mode="after")
+    def _shape(self):
+        if not self.each and (self.separator is None or self.columns is None):
+            raise ValueError("give the separator and the number of columns, or each")
+        if self.each and (self.columns is not None or self.types):
+            raise ValueError("with each, every file's columns are found when the job runs")
+        return self
 
 
 class Sources(BaseModel):
@@ -221,6 +234,7 @@ def start_merge(location_id: int, body: MergeIn, request: Request,
 class DetectIn(Sources):
     paths: list[str] = Field(min_length=1, max_length=10_000)
     separator: str | None = Field(default=None, min_length=1, max_length=20)  # try only this one
+    each: bool = False  # the structure of each file on its own, put together by structure
 
 
 @router.post("/{location_id}/text/detect")
@@ -231,6 +245,8 @@ def detect(location_id: int, body: DetectIn, p: Principal = Depends(principal), 
     location, _ = load_location(s, p, location_id, "read")
     adapter = adapter_for(location)
     extensions = extensions_of(body.model_dump())
+    if body.each:
+        return _detect_each(adapter, body, extensions)
     files: list[tuple[str, int]] = []
     for path in _paths(body.paths):  # a sample is enough: stop at the first files found
         info = adapter.stat(path)
@@ -248,6 +264,34 @@ def detect(location_id: int, body: DetectIn, p: Principal = Depends(principal), 
     if not files:
         raise ApiError(400, "no_text_files", "no text file was found in what was chosen")
     return detect_structure(adapter, files, body.separator)
+
+
+def _detect_each(adapter, body: DetectIn, extensions: list[str]) -> dict:
+    """detect with each: the first EACH_FILES files, each on its own (texttools.detect_each)."""
+    files: list[tuple[str, int]] = []
+    more = False
+
+    def add(path: str, size: int) -> bool:
+        nonlocal more
+        if len(files) >= EACH_FILES:
+            more = True
+            return False
+        files.append((path, size))
+        return True
+
+    for path in _paths(body.paths):
+        info = adapter.stat(path)
+        if info.kind == "file":
+            if not add(info.path, info.size):
+                break
+        elif info.kind == "dir":
+            below = adapter.walk(path, skipped=[]) if body.recursive else adapter.list_dir(path)
+            if not all(add(item.path, item.size) for item in below
+                       if item.kind == "file" and _wanted(item.name, extensions)):
+                break
+    if not files:
+        raise ApiError(400, "no_text_files", "no text file was found in what was chosen")
+    return detect_each(adapter, files, body.separator, more)
 
 
 @router.post("/{location_id}/text/split", status_code=202)

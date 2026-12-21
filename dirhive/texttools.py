@@ -1160,7 +1160,8 @@ def _shape(lines: list[str], separator: str) -> dict:
             "share": round(matching / len(lines), 4) if lines else 0.0}
 
 
-def detect_structure(adapter, files: list[tuple[str, int]], separator: str | None = None) -> dict:
+def detect_structure(adapter, files: list[tuple[str, int]], separator: str | None = None, *,
+                     max_lines: int = DETECT_LINES, max_bytes: int = DETECT_BYTES) -> dict:
     """The separator and number of columns most of the first lines of ``files`` have, how
     many lines have them, some of them split up and a guess of each column's type. With
     ``separator`` only that one is tried. ``found`` is False when too few lines fit, and
@@ -1177,7 +1178,7 @@ def detect_structure(adapter, files: list[tuple[str, int]], separator: str | Non
         line = line.strip()
         if line:
             lines.append(line)
-        if len(lines) >= DETECT_LINES or read >= DETECT_BYTES:
+        if len(lines) >= max_lines or read >= max_bytes:
             break
     tried = [_shape(lines, sep) for sep in ((separator,) if separator else DETECT_SEPARATORS)]
     tried = [t for t in tried if t["matching"]]
@@ -1203,3 +1204,48 @@ def detect_structure(adapter, files: list[tuple[str, int]], separator: str | Non
     out.update(best, found=found, unsure=enough and not found, types=types,
                samples=[[part[:200] for part in row] for row in fitting[:5]])
     return out
+
+
+EACH_LINES = 500  # lines read of each file to find its own structure
+EACH_BYTES = 256 * 1024
+EACH_FILES = 300  # files whose structures are shown before a job (the job finds them all)
+
+
+def detect_one(adapter, path: str, size: int, separator: str | None = None) -> dict:
+    """detect_structure of one file, from its first lines only: what a job checks it against
+    when every file has a structure of its own."""
+    return detect_structure(adapter, [(path, size)], separator, max_lines=EACH_LINES, max_bytes=EACH_BYTES)
+
+
+def detect_each(adapter, files: list[tuple[str, int]], separator: str | None = None, more: bool = False) -> dict:
+    """The structure of each of ``files`` (detect_one), put together: the files of each
+    separator and number of columns (most files first), some of their lines split up, and the
+    files where none was found. ``more``: there are more files than these."""
+    groups: dict[tuple[str, int], dict] = {}
+    none: list[str] = []
+    skipped: list[list[str]] = []
+    for path, size in files:
+        try:
+            found = detect_one(adapter, path, size, separator)
+        except tm.StorageError as exc:
+            skipped.append([path, exc.code or "unreadable"])
+            continue
+        if found["skipped"] and not found["files"]:
+            skipped.extend([p, why] for p, why in found["skipped"])
+            continue
+        if not found["found"]:
+            none.append(path)
+            continue
+        group = groups.setdefault((found["separator"], found["columns"]), {
+            "separator": found["separator"], "columns": found["columns"], "files": 0, "lines": 0, "matching": 0,
+            "types": found["types"], "samples": found["samples"][:3], "names": []})
+        group["files"] += 1
+        group["lines"] += found["lines"]
+        group["matching"] += found["matching"]
+        if len(group["names"]) < 3:
+            group["names"].append(path)
+    shown = sorted(groups.values(), key=lambda g: (-g["files"], -g["matching"]))
+    for g in shown:
+        g["share"] = round(g["matching"] / g["lines"], 4) if g["lines"] else 0.0
+    return {"each": True, "found": bool(shown), "groups": shown, "checked": len(files), "more": more,
+            "none": len(none), "none_names": none[:5], "skipped": skipped[:20]}

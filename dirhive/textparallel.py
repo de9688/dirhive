@@ -158,14 +158,21 @@ def _read_block(path: str, index: int) -> tuple[bytes, int]:
 
 
 def task_read(fds, *, pieces, params, workdir, piece_id, groups, deduping, direct, newline,
-              prefix, suffix, sample):
-    """Step 1 for one piece (or several small files, one after the other)."""
+              prefix, suffix, sample, structures=None):
+    """Step 1 for one piece (or several small files, one after the other). ``structures``:
+    the structure of each part's file, when every file has one of its own."""
     stats = tm.Stats()
     lines: list[str] = []
     lines_in = 0
     plain = _plain(params)
     step = None if plain else tm.line_steps(params, stats)
-    for fd, (offset, length, encoding) in zip(fds, pieces, strict=True):
+    steps: dict = {}
+    for n, (fd, (offset, length, encoding)) in enumerate(zip(fds, pieces, strict=True)):
+        if structures is not None:
+            key = repr(structures[n])
+            if key not in steps:
+                steps[key] = tm.line_steps({**params, "structure": structures[n]}, stats)
+            plain, step = False, steps[key]
         got = _split_lines(_read(fd, offset, length), encoding)
         lines_in += len(got)
         if plain:
@@ -879,12 +886,13 @@ def can_run(ctx, adapter, total: int) -> bool:
 
 
 class _Piece:
-    __slots__ = ("first_of", "handles", "id", "parts", "size")
+    __slots__ = ("first_of", "handles", "id", "parts", "paths", "size")
 
     def __init__(self, pid: int):
         self.id = pid
         self.parts: list[tuple[int, int, str]] = []  # (offset, length, encoding)
         self.handles: list = []  # one per part, the same handle for parts of one file
+        self.paths: list[str] = []  # the file of each part
         self.first_of: list[str] = []  # the files that start in this piece (for headers)
         self.size = 0
 
@@ -941,6 +949,7 @@ def _plan(adapter, files, stats: tm.Stats, piece_bytes: int, headers: bool, piec
                     current = new_piece()
                 current.parts.append((offset, length, encoding if offset == 0 else later))
                 current.handles.append(handle)
+                current.paths.append(path)
                 current.size += length
         if current is not None:
             yield current
@@ -969,11 +978,15 @@ def tidy(ctx, adapter, files, total: int, params: dict, stats: tm.Stats, out, wo
     kept: dict[int, int] = {}
     samples: list = []
 
+    shapes = params.get("structures")  # each file's structure: sent with its parts only
+    sent = {k: v for k, v in params.items() if k != "structures"}
+
     def read_task(p: _Piece):
-        return ("read", {"pieces": p.parts, "params": params, "workdir": workdir, "piece_id": p.id,
+        return ("read", {"pieces": p.parts, "params": sent, "workdir": workdir, "piece_id": p.id,
                          "groups": groups, "deduping": deduping, "direct": direct, "newline": newline,
                          "prefix": prefix, "suffix": suffix,
-                         "sample": SAMPLE if sorting and sort != "shuffle" else 0},
+                         "sample": SAMPLE if sorting and sort != "shuffle" else 0,
+                         **({"structures": [shapes[path] for path in p.paths]} if shapes is not None else {})},
                 [h.fileno() for h in p.handles], p)
 
     def read_tasks():

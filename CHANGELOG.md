@@ -40,6 +40,17 @@ upgrades the database).
 
 ### Archives and text files
 
+- By structure with several files: each file is now checked against a structure of its own
+  (`structure: {"each": true}`), the default when more than one file or a folder is chosen.
+  Before, all the files were checked against one structure found in their first 5000 lines
+  together, so files of different formats chosen together had none found, or only that of
+  the first file and the others' lines were all dropped. The dialog shows the structures
+  found by separator and number of columns, with some lines and files of each, and the
+  files where none was found: those are skipped and left as they are. The lines kept can be
+  written with one separator for all (`out`), for one merged file of one format; "the types
+  found" checks each file's columns against the types found in it. One structure for all
+  the files is still there, to pick the columns written. Detect with `each: true` returns
+  the structures of the first 300 files.
 - Full-width punctuation now works as a column separator, like its ASCII twin: a
   full-width colon (`：`), semicolon (`；`) and comma (`，`), common in Chinese text,
   are tried when a structure is detected and offered in the separator drop-downs. Before
