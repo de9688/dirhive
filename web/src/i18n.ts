@@ -279,7 +279,7 @@ const en = {
   'merge.newline': 'Line endings',
   'merge.lf': 'Linux and macOS (LF)',
   'merge.crlf': 'Windows (CRLF)',
-  'merge.hint': 'The result is a new UTF-8 file in this folder; the files read are not changed. GB18030 and UTF-16 files are read correctly.',
+  'merge.hint': 'The result is a new UTF-8 file in this folder; the contents of the files read are not changed. GB18030 and UTF-16 files are read correctly.',
   'merge.start': 'Start',
   'merge.started': 'Merging in the background',
   'merge.running': 'Merging into',
