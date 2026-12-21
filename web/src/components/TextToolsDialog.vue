@@ -87,6 +87,7 @@ const merge = reactive({
   maxLength: '' as string | number,
   lengthRest: false, // the lines of another length go to a second new file
   lengthRestName: '',
+  trashSources: false, // never ticked by itself, except by a saved setting
   replace: [] as { find: string; to: string; regex: boolean }[],
   checkFormat: 'off' as string,
   checkPattern: '',
@@ -124,6 +125,7 @@ function mergeBody(): Record<string, unknown> {
   if (merge.column && separator.value) body.column = { separator: separator.value, fields: merge.fields.trim() || '1' }
   if (merge.dedupe && merge.byKey) body.dedupe_key = { separator: merge.keySeparator, fields: merge.keyFields.trim() || '1' }
   body.keep = merge.keep
+  if (merge.output === 'one' && merge.trashSources) body.trash_sources = true
   if (lengthRestOn.value) body.length_rest = lengthRestName.value
   if (merge.output !== 'one') Object.assign(body, { each: true, each_mode: merge.output, name_suffix: t('merge.eachSuffix') })
   if (merge.checkFormat !== 'off') {
@@ -161,7 +163,7 @@ interface Detected {
   samples: string[][]; types: string[]; candidates: { separator: string; columns: number; share: number }[]
 }
 const structure = reactive({
-  sepChoice: 'auto', customSep: '', mode: 'keep' as 'keep' | 'drop', outCols: '', typed: false, dedupe: false,
+  sepChoice: 'auto', customSep: '', mode: 'keep' as 'keep' | 'drop', outCols: '', trashSources: false, typed: false, dedupe: false,
   output: 'one' as 'one' | 'new' | 'replace',
   name: single.value ? t('structure.nameOne', { name: stem(single.value.name) }) : t('structure.name'),
 })
@@ -249,6 +251,7 @@ function structureBody(): Record<string, unknown> {
     structure: { separator: d.separator, columns: d.columns, mode: structure.mode, types: structure.typed ? d.types : [] },
   }
   if (structure.mode === 'keep' && structure.outCols.trim()) body.column = { separator: d.separator, fields: structure.outCols.trim() }
+  if (structure.output === 'one' && structure.trashSources) body.trash_sources = true
   if (structure.output !== 'one') Object.assign(body, { each: true, each_mode: structure.output, name_suffix: t('structure.suffix') })
   return body
 }
@@ -529,6 +532,8 @@ const title = computed(() => {
             <input id="tt-name" v-model="merge.name" class="input" autocomplete="off" spellcheck="false" />
           </div>
           <p v-else class="hint-text">{{ t(merge.output === 'new' ? 'merge.eachHint' : 'merge.replaceHint', { suffix: t('merge.eachSuffix') }) }}</p>
+          <label v-if="merge.output === 'one'" class="option-row"><input v-model="merge.trashSources" type="checkbox" />{{ t('merge.trashSources') }}</label>
+          <span v-if="merge.output === 'one' && merge.trashSources" class="hint-text">{{ t('merge.trashSourcesHint') }}</span>
           <label class="option-row"><input v-model="merge.dedupe" type="checkbox" />{{ t('merge.dedupe') }}</label>
           <div v-if="merge.dedupe" class="tt-row" style="padding-left: 24px">
             <label class="option-row"><input v-model="merge.byKey" type="checkbox" />{{ t('merge.byKey') }}</label>
@@ -740,6 +745,8 @@ const title = computed(() => {
               <input id="tt-st-name" v-model="structure.name" class="input" autocomplete="off" spellcheck="false" />
             </div>
             <p v-else class="hint-text">{{ t(structure.output === 'new' ? 'merge.eachHint' : 'merge.replaceHint', { suffix: t('structure.suffix') }) }}</p>
+            <label v-if="structure.output === 'one'" class="option-row"><input v-model="structure.trashSources" type="checkbox" />{{ t('merge.trashSources') }}</label>
+            <span v-if="structure.output === 'one' && structure.trashSources" class="hint-text">{{ t('merge.trashSourcesHint') }}</span>
           </template>
           <p class="hint-text">{{ t('structure.hint') }}</p>
         </template>

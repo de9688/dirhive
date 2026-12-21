@@ -35,6 +35,9 @@ upgrades the database).
 
 ### Archives and text files
 
+- Merging, and extracting by structure into one file, can move the original files to the
+  trash afterwards (`trash_sources`). Files that could not be read or changed meanwhile
+  stay, and nothing is moved when no line was written.
 - Merging (and comparing, counting, packing) more than about a thousand small files could fail
   at once with "Too many references: cannot splice": more open files were handed to the
   helper processes than the system lets wait. The job now waits for them to take some.

@@ -150,3 +150,60 @@ def test_merge_refusals(client, db, settings, box):
     assert bad.status_code == 400 and bad.json()["error"]["code"] == "invalid_name"
     job = _merge(c, db, settings, loc, paths=["lists/more"], name="all.txt", extensions=["*"])
     assert job["state"] == "succeeded" and job["result"]["files"] == 2
+
+
+def test_originals_to_the_trash_afterwards(client, db, settings, box):
+    c, loc = client
+    job = _merge(c, db, settings, loc, paths=["lists"], name="all.txt", trash_sources=True)
+    assert job["state"] == "succeeded", job
+    r = job["result"]
+    assert (r["files"], r["trashed"], r["trash_left"]) == (3, 3, 1)
+    assert (box / "all.txt").read_text("utf-8").startswith("apple\nbanana\n")
+    left = sorted(p.name for p in (box / "lists").rglob("*") if p.is_file())
+    assert left == ["image.txt", "skip.csv"]  # the unreadable one and the one not taken
+    items = c.get(f"/api/locations/{loc}/trash").json()["items"]
+    assert sorted(i["original_path"] for i in items) == ["lists/a.txt", "lists/b.txt", "lists/more/c.TXT"]
+    assert c.get(f"/api/locations/{loc}/entry", params={"path": "lists/a.txt"}).status_code == 404
+    item = next(i for i in items if i["original_path"] == "lists/a.txt")
+    assert c.post(f"/api/locations/{loc}/trash/{item['id']}/restore").status_code == 200
+    assert (box / "lists" / "a.txt").read_bytes() == b"apple\nbanana\r\napple\n\ncherry"
+
+
+def test_originals_stay_when_nothing_was_written_or_they_changed(client, db, settings, box, monkeypatch):
+    c, loc = client
+    body = {"paths": ["lists/a.txt", "lists/b.txt"], "trash_sources": True}
+    r = _merge(c, db, settings, loc, name="none.txt", min_length=500, **body)["result"]
+    assert (r["lines_out"], r["trashed"], r["trash_left"]) == (0, 0, 2)
+    real = textmerge._tidy
+
+    def tidy(*args, **kwargs):
+        n = real(*args, **kwargs)
+        with open(box / "lists" / "a.txt", "ab") as f:
+            f.write(b"\nadded meanwhile")
+        return n
+
+    monkeypatch.setattr(textmerge, "_tidy", tidy)
+    r = _merge(c, db, settings, loc, name="some.txt", **body)["result"]
+    assert (r["trashed"], r["trash_left"]) == (1, 1)
+    assert (box / "lists" / "a.txt").exists() and not (box / "lists" / "b.txt").exists()
+    # Not asked for: nothing moves. Not with "each".
+    r = _merge(c, db, settings, loc, paths=["lists/a.txt"], name="kept.txt")["result"]
+    assert "trashed" not in r and (box / "lists" / "a.txt").exists()
+    r = c.post(f"/api/locations/{loc}/text/merge", json={"name": "x.txt", "each": True, **body})
+    assert r.status_code == 400
+
+
+def test_a_merge_written_before_the_worker_stopped_is_not_done_again(client, db, settings, box, monkeypatch):
+    c, loc = client
+    calls = []
+
+    def record(ctx, location, items):
+        calls.append(items)
+        raise RuntimeError("the worker stopped here")
+
+    monkeypatch.setattr("dirhive.archives.record_trashed", record)
+    job = _merge(c, db, settings, loc, paths=["lists/a.txt", "lists/b.txt"], name="m.txt", trash_sources=True)
+    assert job["state"] == "failed" and len(calls) == 1
+    ctx = type("Ctx", (), {"resume": job["result"]})()
+    assert textmerge.merge(ctx, {})["path"] == "lists/m.txt"
+    assert [p.name for p in (box / "lists").glob("m*.txt")] == ["m.txt"]

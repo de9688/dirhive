@@ -8,7 +8,7 @@ params: {"location_id", "paths": [...], "dest": folder, "name": file name,
          "replace": [{"find", "to", "regex", "ignore_case"}, ...],
          "filter": {"mode": "keep" | "drop", "words": [...], "regex", "ignore_case"} | None,
          "min_length": int | None, "max_length": int | None, "length_rest": file name | None,
-         "drop_empty": bool,
+         "drop_empty": bool, "trash_sources": bool,
          "case": "none" | "upper" | "lower",
          "check": {"format", "pattern", "separator", "fields", "keep": "valid" | "invalid"} | None,
          "structure": {"separator", "columns", "mode": "keep" | "drop", "types": [format | None]} | None,
@@ -34,6 +34,10 @@ it. With ``headers`` each file starts with a "==> path <==" line, which no step 
 With ``length_rest`` the lines dropped for their length are not lost: a second pass over
 the files keeps only those (every other step the same: repeats removed among them, sorted,
 and so on) and writes them to a second new file of that name, next to the first.
+
+With ``trash_sources`` the files merged go to the trash once the new file (or both) is
+written. A file that could not be read, or that changed meanwhile, stays where it is; and
+all of them stay when not one line was written.
 
 With ``each`` every file is tidied on its own instead: into a new file next to it named
 "stem" + ``name_suffix`` + ext ("each_mode": "new"), or in its place, the original going to
@@ -66,11 +70,11 @@ import uuid
 from dataclasses import dataclass, field
 
 from . import events, index_ops
-from .jobs import JobContext, register
+from .jobs import JobCancelled, JobContext, JobInterrupted, register
 from .models import Location
 from .paths import join, normalize, split
 from .storage import adapter_for
-from .storage.base import StorageAdapter, StorageError
+from .storage.base import EntryInfo, StorageAdapter, StorageError
 
 log = logging.getLogger("dirhive.textmerge")
 
@@ -129,9 +133,11 @@ class Stats:
     skipped: list[list[str]] = field(default_factory=list)
     skipped_count: int = 0
     encodings: dict[str, int] = field(default_factory=dict)
+    unread: set[str] = field(default_factory=set)  # every path skipped, not only the first 50
 
     def skip(self, path: str, why: str) -> None:
         self.skipped_count += 1
+        self.unread.add(path)
         if len(self.skipped) < 50:
             self.skipped.append([path, why])
 
@@ -456,6 +462,8 @@ def check_steps(params: dict) -> None:
         types = structure.get("types") or []
         if len(types) > int(structure["columns"]) or any(t not in (None, "text", *FORMATS) for t in types):
             raise ValueError("unknown column type")
+    if params.get("trash_sources") and params.get("each"):
+        raise ValueError("the files read go to the trash only when merging into one file")
     if (params.get("keep") or "first") not in ("first", "last"):
         raise ValueError("keep is first or last")
     if params.get("each_mode", "new") not in ("new", "replace"):
@@ -861,6 +869,8 @@ def _counts(stats: Stats) -> dict:
 def merge(ctx: JobContext, params: dict) -> dict:
     from .tasks import free_name
 
+    if ctx.resume.get("merged"):
+        return ctx.resume["merged"]  # written before the worker stopped; do not merge what is left again
     location, adapter = open_location(ctx, params)
     walk_skipped: list[tuple[str, str]] = []
     files = gather(adapter, params.get("paths") or [], extensions_of(params), bool(params.get("recursive", True)),
@@ -885,6 +895,11 @@ def merge(ctx: JobContext, params: dict) -> dict:
     for path, why in walk_skipped:
         stats.skip(path, why)
     done = 0
+    before: dict[str, EntryInfo] = {}  # as the files were before they were read
+    if params.get("trash_sources"):
+        for path, _size in files:
+            with contextlib.suppress(StorageError):
+                before[path] = adapter.stat(path)
 
     def on_bytes(n: int) -> None:
         nonlocal done
@@ -906,19 +921,55 @@ def merge(ctx: JobContext, params: dict) -> dict:
     created(ctx, location, info)
     extra: dict = {}
     if rest:
-        extra = _length_rest(ctx, location, adapter, files, total, params, dest, rest, on_bytes, headers)
+        extra = _length_rest(ctx, location, adapter, files, total, params, dest, rest, on_bytes, headers, stats.unread)
     ctx.progress(done=total * passes, total=total * passes, message="done", force=True)
-    return {
+    result = {
         **extra,
         "path": info.path, "files": stats.files, "bytes_in": stats.bytes_in, "bytes_out": info.size,
         "lines_in": stats.lines_in, "lines_out": stats.lines_out - (stats.files if headers else 0),
         **_counts(stats), "encodings": stats.encodings, "skipped": stats.skipped,
         "skipped_count": stats.skipped_count,
     }
+    if params.get("trash_sources"):
+        if not result["lines_out"] and not result.get("rest_lines"):
+            stats.unread.update(path for path, _ in files)  # nothing came out: keep them all
+        _trash_sources(ctx, location, adapter, files, before, stats.unread, result)
+    return result
+
+
+def _trash_sources(ctx: JobContext, location: Location, adapter: StorageAdapter, files: list[tuple[str, int]],
+                   before: dict[str, EntryInfo], unread: set[str], result: dict) -> None:
+    """Moves the files merged to the trash, except ``unread`` ones and those that are not as
+    they were ``before``; counted in ``result`` (``trashed``, and ``trash_left`` still there)."""
+    from .archives import record_trashed
+
+    result.update(trashed=0, trash_left=len(files))
+    for n, (path, _size) in enumerate(files):
+        if n % 200 == 0:
+            ctx.checkpoint({"merged": result})
+        try:
+            ctx.check()
+        except (JobCancelled, JobInterrupted):
+            return  # the merge itself is done; the rest of the files stay
+        was = before.get(path)
+        if was is None or path in unread:
+            continue
+        try:
+            now = adapter.stat(path)
+            if (now.size, now.mtime_ns, now.inode) != (was.size, was.mtime_ns, was.inode):
+                continue
+            trash_path = adapter.move_to_trash(path)
+        except StorageError as exc:
+            log.warning("could not move %s to the trash after merging it: %s", path, exc)
+            continue
+        record_trashed(ctx, location, [(path, trash_path, was)])
+        result["trashed"] += 1
+        result["trash_left"] -= 1
+        ctx.progress(message=f"to the trash {n + 1:,}/{len(files):,}")
 
 
 def _length_rest(ctx: JobContext, location: Location, adapter: StorageAdapter, files: list[tuple[str, int]],
-                 total: int, params: dict, dest: str, rest: str, on_bytes, headers: bool) -> dict:
+                 total: int, params: dict, dest: str, rest: str, on_bytes, headers: bool, unread: set[str]) -> dict:
     """The second pass of ``length_rest``: the lines of another length, into their own file."""
     from .tasks import free_name
 
@@ -937,6 +988,7 @@ def _length_rest(ctx: JobContext, location: Location, adapter: StorageAdapter, f
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     created(ctx, location, info)
+    unread |= stats.unread
     return {"rest_path": info.path, "rest_lines": lines - (stats.files if headers else 0),
             "rest_duplicates": stats.duplicates}
 
