@@ -48,8 +48,9 @@ all of them stay when not one line was written.
 
 With ``each`` every file is tidied on its own instead: into a new file next to it named
 "stem" + ``name_suffix`` + ext ("each_mode": "new"), or in its place, the original going to
-the trash ("replace"; the new file is written out of sight first). A file that cannot be
-read is skipped and listed; the others go on.
+the trash ("replace"; the new file is written out of sight first). A file that cannot be read, or
+that has no line left (none fit), is skipped and listed with its original untouched; the
+others go on.
 
 Small inputs are deduplicated and sorted in memory. Larger ones are spread over bucket
 files by a hash of each line, each bucket is deduplicated on its own and the buckets are
@@ -1118,7 +1119,10 @@ _NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
 def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: list[tuple[str, int]],
           walk_skipped: list[tuple[str, str]], params: dict) -> dict:
-    """Every file tidied on its own, into a new file next to it or in its place."""
+    """Every file tidied on its own, into a new file next to it or in its place. A file that
+    cannot be read, or that has no line left once the steps are done (none fit the structure,
+    say), is skipped and listed: its original is kept as it is, never replaced by or written
+    as an empty file. The others go on."""
     from .archives import record_trashed
     from .tasks import free_name
 
@@ -1199,6 +1203,8 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
                     sfd = -1
                     if stats.files == 0:
                         raise TextError(path, stats.skipped[0][1] if stats.skipped else "unreadable", "skipped")
+                    if stats.lines_out == 0:
+                        raise TextError(path, "empty", "skipped")  # no line fit; keep the original
                     now = adapter.stat(path)
                     if (now.size, now.mtime_ns) != (before.size, before.mtime_ns):
                         raise TextError(path, "the file changed while it was read", "changed", 409)
@@ -1225,6 +1231,8 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
                                             on_bytes, False)
                     if stats.files == 0:
                         raise TextError(path, stats.skipped[0][1] if stats.skipped else "unreadable", "skipped")
+                    if stats.lines_out == 0:
+                        raise TextError(path, "empty", "skipped")  # no line fit; write no empty file
                     info = pending.commit()
                 except BaseException:
                     pending.abort()
