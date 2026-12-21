@@ -85,6 +85,25 @@ from .storage.base import EntryInfo, StorageAdapter, StorageError
 
 log = logging.getLogger("dirhive.textmerge")
 
+# A web address at the very start of a line. Kept whole when a line is split by ":", so the
+# scheme's "://" and a ":port" are not taken as separators — credential dumps are usually
+# "url:user:password", and about half the URLs carry a scheme or a port.
+_URL_PREFIX = re.compile(r"[a-z][a-z0-9+.\-]*://[^\s:/?#]+(?::\d+)?", re.I)
+
+
+def split_fields(line: str, separator: str) -> list[str]:
+    """``line`` split by ``separator`` into columns. With ":" a leading web address keeps its
+    own colons: "https://a.com:8443/p:user:pw" becomes ["https://a.com:8443/p", "user", "pw"].
+    The address runs to the first ":" after it (its path is kept, a path with a ":" is rare)."""
+    if separator != ":" or "://" not in line:
+        return line.split(separator)
+    m = _URL_PREFIX.match(line)
+    if m is None:
+        return line.split(":")
+    head, found, tail = line[m.end():].partition(":")
+    url = line[:m.end()] + head
+    return [url, *tail.split(":")] if found else [url]
+
 TEXT_MERGE = "text_merge"
 MAX_FILES = 100_000
 MAX_LENGTHS = 200  # files of one length each made from one result (by_length)
@@ -328,7 +347,7 @@ def structure_check(spec):
     checks = [(i, fmt, FORMATS[fmt]) for i, fmt in enumerate(spec.get("types") or []) if fmt and fmt != "text"]
 
     def fits(line: str) -> bool:
-        parts = line.split(separator)
+        parts = split_fields(line, separator)
         if len(parts) != columns:
             return False
         return all(_value_ok(parts[i].strip(), fmt, rx) for i, fmt, rx in checks)
@@ -352,7 +371,7 @@ def format_check(spec):
         if ranges is None:
             values = [line.strip()]
         else:
-            parts = line.split(separator)
+            parts = split_fields(line, separator)
             if any(len(parts) < (last or first) for first, last in ranges):
                 return False  # a column asked for is missing
             values = [part.strip() for first, last in ranges for part in parts[first - 1:last]]
@@ -529,7 +548,7 @@ def line_steps(params: dict, stats: Stats):
             stats.invalid += 1
             return None
         if column:
-            parts = line.split(separator)
+            parts = split_fields(line, separator)
             if len(parts) < widest and all(len(parts) < first for first, _ in ranges):
                 stats.no_column += 1
                 return None
@@ -592,7 +611,7 @@ def key_function(params: dict):
     widest = max(last or first for first, last in ranges)
 
     def key(line: str) -> bytes | None:
-        parts = line.split(separator)
+        parts = split_fields(line, separator)
         if len(parts) < widest and all(len(parts) < first for first, _ in ranges):
             return None
         picked: list[str] = []

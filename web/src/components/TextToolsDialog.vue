@@ -776,6 +776,7 @@ const title = computed(() => {
                 </table>
               </div>
               <p v-if="pickColumns" class="tt-note">{{ t('structure.pickHint') }}</p>
+              <p v-if="detected.separator === ':'" class="tt-note">{{ t('structure.colonUrl') }}</p>
             </template>
           </section>
           <template v-if="detected?.found">
