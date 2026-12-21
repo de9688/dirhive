@@ -40,6 +40,8 @@ upgrades the database).
 
 ### Archives and text files
 
+- Copy with more than 10,000 items ticked: sent as several copy jobs of 10,000 each, with the
+  same result as fewer, where before it said to select fewer.
 - Pack and add to archive with more than 10,000 items ticked: greyed, saying how many they
   take and to pack the folder instead, where before the request failed with "a field is not
   right".
