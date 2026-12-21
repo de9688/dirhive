@@ -124,7 +124,9 @@ function announceMerge(job: Job): void {
     return
   }
   const counts = { path: r?.path ?? '', n: formatCount(r?.files ?? 0), lines: formatCount(r?.lines_out ?? 0), duplicates: formatCount(r?.duplicates ?? 0) }
-  notify(t(r?.each ? 'merge.doneEach' : 'merge.done', counts), 'success', 8000)
+  const made = formatCount(r?.length_files ?? r?.lengths?.length ?? 0)
+  if (job.params.by_length) notify(t(r?.each ? 'merge.doneEachLengths' : 'merge.doneLengths', { ...counts, made }), 'success', 8000)
+  else notify(t(r?.each ? 'merge.doneEach' : 'merge.done', counts), 'success', 8000)
   if (job.params.trash_sources && r) {
     if (r.trashed) notify(t('merge.trashed', { n: formatCount(r.trashed) }), 'success', 8000)
     if (r.trash_left) notify(t('merge.trashLeft', { n: formatCount(r.trash_left) }), 'info', 9000)

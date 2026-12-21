@@ -1327,5 +1327,55 @@ def split_by_rule(ctx, adapter, path: str, size: int, rule: dict, ext: str, deco
     return _with_helpers(count, ctx.check, work)
 
 
+def split_by_length(ctx, path: str, rule: dict, staging_fd: int, workdir: str, parallel: bool,
+                    most: int) -> dict[str, int]:
+    """Sorts the lines of ``path``, a UTF-8 work file of the job, into a file per length made
+    in the folder ``staging_fd`` ("8", "9", ... and "other"): the lines in each, by name. Only
+    the ``most`` lengths with the most lines get a file; the others go to "other" too. The
+    same steps with helper processes (``parallel``) or without."""
+    found: dict[int, dict] = {}
+    os.makedirs(workdir, mode=0o700, exist_ok=True)
+    count = workers_for(ctx.settings) if parallel else 0
+    with open(path, "rb", buffering=0) as f:
+        cuts = _cuts(f.fileno(), os.fstat(f.fileno()).st_size, max(64, tm.BUCKET_BYTES), b"\n")
+
+        def tasks():
+            for i, (offset, length) in enumerate(cuts):
+                yield ("split", {"parts": [(offset, length, "utf-8")], "rule": rule, "ext": "", "decode": "utf-8",
+                                 "first": False, "workdir": workdir, "piece_id": i, "max_groups": 1 << 40},
+                       [f.fileno()], i)
+
+        def gather(run) -> dict[str, int]:
+            run(tasks(), found.__setitem__)
+            lines: dict[str, int] = {}
+            for i in range(len(cuts)):
+                for name, n in zip(found[i]["names"], found[i]["counts"], strict=True):
+                    lines[name] = lines.get(name, 0) + n
+            own = set(sorted((n for n in lines if n != "other"), key=lambda n: (-lines[n], int(n)))[:most])
+            counts: dict[str, int] = {}
+            sources: dict[str, list[tuple[int, int]]] = {}
+            for i in range(len(cuts)):
+                for index, name in enumerate(found[i]["names"]):
+                    target = name if name in own else "other"
+                    counts[target] = counts.get(target, 0) + found[i]["counts"][index]
+                    sources.setdefault(target, []).append((i, index))
+            made = [0]
+
+            def gather_done(_name, _result) -> None:
+                made[0] += 1
+                ctx.progress(message=f"{made[0]}/{len(counts)} files")
+
+            run((("gather", {"name": name, "sources": src, "workdir": workdir}, [staging_fd], name)
+                 for name, src in sources.items()), gather_done)
+            return counts
+
+        def here(todo, on_done) -> None:
+            for name, kwargs, fds, tag in todo:
+                on_done(tag, TASKS[name](fds, **kwargs))
+                ctx.check()
+
+        return _with_helpers(min(count, len(cuts)), ctx.check, lambda h: gather(h.run)) if count > 1 else gather(here)
+
+
 if __name__ == "__main__":
     sys.exit(main())

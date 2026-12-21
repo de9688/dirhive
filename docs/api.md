@@ -539,6 +539,13 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
   steps (repeats removed among them, sorted, and so on). The files are read a second
   time for it. Needs `min_length` or `max_length`, and not `each`. The result adds
   `rest_path`, `rest_lines` and `rest_duplicates`.
+- `by_length`: a file for each line length instead of one: `name` without its extension +
+  `length_suffix` (default `-{n}`, `{n}` the length) + the extension. The lines outside
+  `min_length`..`max_length` are not dropped but go together to a file with `other_suffix`
+  (default `-other`), as do the lengths with the fewest lines beyond 200 files. Prefix and
+  suffix do not count. Not with `length_rest`; `headers` are left out. The result has
+  `lengths`: [length or null, file, lines]. With `each` every file makes its own set
+  (`length_files` in all); both lengths are needed then, at most 100 apart.
 - `trash_sources`: once the new file is written, move the files merged to the trash (not
   with `each`). Files that were skipped or changed meanwhile stay, and all of them do when
   no line was written. The result adds `trashed` and `trash_left`, how many stayed.

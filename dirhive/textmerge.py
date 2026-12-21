@@ -9,6 +9,7 @@ params: {"location_id", "paths": [...], "dest": folder, "name": file name,
          "filter": {"mode": "keep" | "drop", "words": [...], "regex", "ignore_case"} | None,
          "min_length": int | None, "max_length": int | None, "length_rest": file name | None,
          "drop_empty": bool, "trash_sources": bool,
+         "by_length": bool, "length_suffix": "-{n}", "other_suffix": "-other",
          "case": "none" | "upper" | "lower",
          "check": {"format", "pattern", "separator", "fields", "keep": "valid" | "invalid"} | None,
          "structure": {"separator", "columns", "mode": "keep" | "drop", "types": [format | None]} | None,
@@ -34,6 +35,12 @@ it. With ``headers`` each file starts with a "==> path <==" line, which no step 
 With ``length_rest`` the lines dropped for their length are not lost: a second pass over
 the files keeps only those (every other step the same: repeats removed among them, sorted,
 and so on) and writes them to a second new file of that name, next to the first.
+
+With ``by_length`` the result is not one file but one per line length: "stem" +
+``length_suffix`` (its "{n}" the length) + ext. ``min_length`` and ``max_length`` then drop
+nothing: the lines outside them go together to "stem" + ``other_suffix`` + ext, and so do
+the lengths beyond the MAX_LENGTHS with the most lines. It works with ``each`` too (both
+lengths are needed then, at most MAX_SPAN apart, as every file makes its own set).
 
 With ``trash_sources`` the files merged go to the trash once the new file (or both) is
 written. A file that could not be read, or that changed meanwhile, stays where it is; and
@@ -80,6 +87,8 @@ log = logging.getLogger("dirhive.textmerge")
 
 TEXT_MERGE = "text_merge"
 MAX_FILES = 100_000
+MAX_LENGTHS = 200  # files of one length each made from one result (by_length)
+MAX_SPAN = 100  # with each, the longest length is at most this much above the shortest
 MEMORY_LIMIT = 64 * 1024 * 1024  # bytes of input handled in memory; more goes through bucket files
 BUCKET_BYTES = 32 * 1024 * 1024  # input bytes per bucket (or sorted run), roughly
 MAX_BUCKETS = 256
@@ -462,6 +471,18 @@ def check_steps(params: dict) -> None:
         types = structure.get("types") or []
         if len(types) > int(structure["columns"]) or any(t not in (None, "text", *FORMATS) for t in types):
             raise ValueError("unknown column type")
+    if params.get("by_length"):
+        if params.get("length_rest") is not None:
+            raise ValueError("by length, the other lengths already have a file")
+        if params.get("each") and (low is None or high is None or high - low > MAX_SPAN):
+            raise ValueError("to split every file by length give the shortest and the longest length, "
+                             f"at most {MAX_SPAN} apart")
+        for what in ("length_suffix", "other_suffix"):
+            text = params.get(what) or ""
+            if not text.strip() or "/" in text or any(ord(c) < 32 for c in text):
+                raise ValueError(f"{what} has no slash and is not empty")
+        if "{n}" not in params["length_suffix"]:
+            raise ValueError("length_suffix needs {n}, the length")
     if params.get("trash_sources") and params.get("each"):
         raise ValueError("the files read go to the trash only when merging into one file")
     if (params.get("keep") or "first") not in ("first", "last"):
@@ -872,6 +893,10 @@ def merge(ctx: JobContext, params: dict) -> dict:
     if ctx.resume.get("merged"):
         return ctx.resume["merged"]  # written before the worker stopped; do not merge what is left again
     location, adapter = open_location(ctx, params)
+    old = ctx.resume.get("staging")
+    if old:  # an earlier attempt stopped half-way
+        with contextlib.suppress(StorageError):
+            adapter.remove_staging(old[0], old[1])
     walk_skipped: list[tuple[str, str]] = []
     files = gather(adapter, params.get("paths") or [], extensions_of(params), bool(params.get("recursive", True)),
                    walk_skipped)
@@ -889,7 +914,10 @@ def merge(ctx: JobContext, params: dict) -> dict:
     deduping = bool(params.get("dedupe", True))
     if total > MEMORY_LIMIT:
         tmp_space(ctx, dest, tmp_needed(total, deduping, sorting))
-    headers = bool(params.get("headers")) and not sorting
+    by_length = bool(params.get("by_length"))
+    if by_length and total > MEMORY_LIMIT:
+        tmp_space(ctx, dest, tmp_needed(total, deduping, sorting) + 2 * total)
+    headers = bool(params.get("headers")) and not sorting and not by_length
 
     stats = Stats()
     for path, why in walk_skipped:
@@ -906,7 +934,19 @@ def merge(ctx: JobContext, params: dict) -> dict:
         done += n
         ctx.progress(done=done, total=max(total * passes, done), message=f"{stats.lines_in:,} lines")
 
-    name = free_name(adapter, dest, split(normalize(params["name"]))[1] or "merged.txt", False)
+    wanted = split(normalize(params["name"]))[1] or "merged.txt"
+    if by_length:
+        made = _lengths(ctx, adapter, files, total, params, stats, dest, wanted, on_bytes,
+                        lambda staging: ctx.checkpoint({"staging": [dest, staging]}))
+        if not made:
+            raise TextError(dest, "no line was left to write", "no_lines_left")
+        for _n, item, _lines_in_it in made:
+            created(ctx, location, item)
+        return _merged(ctx, location, adapter, files, total, params, before, stats, done, {
+            "path": made[0][1].path, "bytes_out": sum(i.size for _, i, _ in made), "lines_out": stats.lines_out,
+            "lengths": [[n, i.path, count] for n, i, count in made],
+        })
+    name = free_name(adapter, dest, wanted, False)
     pending = adapter.begin_write(join(dest, name))
     workdir = workdir_for(ctx, "merge")
     try:
@@ -917,16 +957,24 @@ def merge(ctx: JobContext, params: dict) -> dict:
         raise
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    stats.bytes_in = done
+    first_bytes = done
     created(ctx, location, info)
     extra: dict = {}
     if rest:
         extra = _length_rest(ctx, location, adapter, files, total, params, dest, rest, on_bytes, headers, stats.unread)
-    ctx.progress(done=total * passes, total=total * passes, message="done", force=True)
+    return _merged(ctx, location, adapter, files, total * passes, params, before, stats, first_bytes, {
+        **extra, "path": info.path, "bytes_out": info.size,
+        "lines_out": stats.lines_out - (stats.files if headers else 0),
+    })
+
+
+def _merged(ctx: JobContext, location: Location, adapter: StorageAdapter, files: list[tuple[str, int]], total: int,
+            params: dict, before: dict[str, EntryInfo], stats: Stats, bytes_in: int, out: dict) -> dict:
+    """The end of a merge whose file (or files) are written: its result, the originals to the
+    trash when asked."""
+    ctx.progress(done=total, total=total, message="done", force=True)
     result = {
-        **extra,
-        "path": info.path, "files": stats.files, "bytes_in": stats.bytes_in, "bytes_out": info.size,
-        "lines_in": stats.lines_in, "lines_out": stats.lines_out - (stats.files if headers else 0),
+        **out, "files": stats.files, "bytes_in": bytes_in, "lines_in": stats.lines_in,
         **_counts(stats), "encodings": stats.encodings, "skipped": stats.skipped,
         "skipped_count": stats.skipped_count,
     }
@@ -935,6 +983,49 @@ def merge(ctx: JobContext, params: dict) -> dict:
             stats.unread.update(path for path, _ in files)  # nothing came out: keep them all
         _trash_sources(ctx, location, adapter, files, before, stats.unread, result)
     return result
+
+
+def _lengths(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]], total: int, params: dict,
+             stats: Stats, folder: str, name: str, on_bytes, note_staging) -> list[tuple[int | None, EntryInfo, int]]:
+    """``by_length``: ``files`` through every step into a file per line length in ``folder``,
+    named after ``name``: (length, or None for the others; the file; its lines), the
+    shortest first. ``note_staging`` is told the staging folder, to remove it if the job stops."""
+    from . import textparallel
+    from .tasks import free_name
+
+    prefix, suffix = params.get("prefix") or "", params.get("suffix") or ""
+    rule = {"rule": "length", "low": params.get("min_length"), "high": params.get("max_length"),
+            "around": len(prefix) + len(suffix)}
+    stem, ext = os.path.splitext(name)
+    if not stem:
+        stem, ext = name, ""
+    workdir = workdir_for(ctx, "merge")
+    staging, staging_fd = adapter.create_staging(folder)
+    try:
+        note_staging(staging)
+        os.makedirs(workdir, mode=0o700)
+        whole = os.path.join(workdir, "whole")
+        fd = os.open(whole, _NEW_FILE, 0o600)
+        try:
+            stats.lines_out = _tidy(ctx, adapter, files, total, {**params, "min_length": None, "max_length": None},
+                                    stats, _FdOut(fd), os.path.join(workdir, "tidy"), on_bytes, False)
+        finally:
+            os.close(fd)
+        shutil.rmtree(os.path.join(workdir, "tidy"), ignore_errors=True)
+        counts = textparallel.split_by_length(ctx, whole, rule, staging_fd, os.path.join(workdir, "split"),
+                                              textparallel.can_run(ctx, adapter, os.path.getsize(whole)), MAX_LENGTHS)
+        made: list[tuple[int | None, EntryInfo, int]] = []
+        for item in sorted(counts, key=lambda k: (k == "other", int(k) if k != "other" else 0)):
+            tail = params["other_suffix"] if item == "other" else params["length_suffix"].replace("{n}", item)
+            final = free_name(adapter, folder, f"{stem}{tail}{ext}", False)
+            made.append((None if item == "other" else int(item),
+                         adapter.adopt_staging(folder, staging, item, final), counts[item]))
+        return made
+    finally:
+        os.close(staging_fd)
+        shutil.rmtree(workdir, ignore_errors=True)
+        with contextlib.suppress(StorageError):
+            adapter.remove_staging(folder, staging)
 
 
 def _trash_sources(ctx: JobContext, location: Location, adapter: StorageAdapter, files: list[tuple[str, int]],
@@ -1030,6 +1121,8 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
     outputs: list[list] = list(ctx.resume.get("outputs") or [])
     trashed = int(ctx.resume.get("trashed") or 0)
     done_files = int(ctx.resume.get("done_files") or 0)
+    by_length = bool(params.get("by_length"))
+    length_files = int(ctx.resume.get("length_files") or 0)
     done = sum(size for _, size in files[:start])
 
     def on_bytes(n: int) -> None:
@@ -1052,7 +1145,27 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
                 tmp_space(ctx, folder, tmp_needed(size, bool(params.get("dedupe", True)),
                                                   params.get("sort") in ("asc", "desc", "shuffle")))
             before = adapter.stat(path)
-            if replace:
+            made: list = []
+            if by_length:
+                state = {"next": index, "outputs": outputs[:50], "trashed": trashed, "done_files": done_files,
+                         "length_files": length_files}
+                made = _lengths(ctx, adapter, [(path, size)], size, params, stats, folder, base, on_bytes,
+                                lambda staging, state=state, folder=folder: ctx.checkpoint(
+                                    {**state, "staging": [folder, staging]}))
+                if not made:
+                    raise TextError(path, stats.skipped[0][1] if stats.skipped else "empty", "skipped")
+                info = made[0][1]
+                length_files += len(made)
+                if replace:  # its lines are all written: now the file itself may go
+                    try:
+                        now = adapter.stat(path)
+                        if (now.size, now.mtime_ns) != (before.size, before.mtime_ns):
+                            raise StorageError(path, "the file changed while it was read", code="changed")
+                        record_trashed(ctx, location, [(path, adapter.move_to_trash(path), before)])
+                        trashed += 1
+                    except StorageError as exc:
+                        totals.skip(path, exc.code or "not moved to the trash")
+            elif replace:
                 staging, sfd = adapter.create_staging(folder)
                 ctx.checkpoint({"next": index, "staging": [folder, staging], "outputs": outputs[:50],
                                 "trashed": trashed, "done_files": done_files})
@@ -1109,7 +1222,8 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
             raise
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
-        created(ctx, location, info)
+        for item in [i for _, i, _ in made] or [info]:
+            created(ctx, location, item)
         done_files += 1
         for name in ("lines_in", "lines_out", "duplicates", "empty", "no_column", "filtered", "by_length", "invalid",
                      "structure", "replaced"):
@@ -1118,7 +1232,8 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
             totals.encodings[enc] = totals.encodings.get(enc, 0) + n
         if len(outputs) < 50:
             outputs.append([path, info.path, stats.lines_in, stats.lines_out])
-        ctx.checkpoint({"next": index + 1, "outputs": outputs[:50], "trashed": trashed, "done_files": done_files})
+        ctx.checkpoint({"next": index + 1, "outputs": outputs[:50], "trashed": trashed, "done_files": done_files,
+                        "length_files": length_files})
     if not done_files:
         raise TextError("", "none of the files could be read"
                         + (f": {totals.skipped[0][0]} ({totals.skipped[0][1]})" if totals.skipped else ""),
@@ -1127,6 +1242,7 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
     return {
         "each": True, "replace": replace, "files": done_files, "path": outputs[0][1] if outputs else "",
         "outputs": outputs, "lines_in": totals.lines_in, "lines_out": totals.lines_out, **_counts(totals),
+        **({"length_files": length_files} if by_length else {}),
         "trashed": trashed, "encodings": totals.encodings, "skipped": totals.skipped,
         "skipped_count": totals.skipped_count,
     }
