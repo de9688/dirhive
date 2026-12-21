@@ -35,6 +35,10 @@ upgrades the database).
 
 ### Archives and text files
 
+- Full-width punctuation now works as a column separator, like its ASCII twin: a
+  full-width colon (`：`), semicolon (`；`) and comma (`，`), common in Chinese text,
+  are tried when a structure is detected and offered in the separator drop-downs. Before
+  this, lines such as `姓名：张三` were found to have no structure.
 - A `:` column separator keeps a leading web address whole: its `://` and port no longer
   count as separators, so `URL:user:password` lines split into the right columns and are
   detected by structure. Applies wherever a `:` separator is used.

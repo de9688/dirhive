@@ -99,7 +99,7 @@ const merge = reactive({
   checkKeep: 'valid' as 'valid' | 'invalid',
 })
 const FORMATS = ['email', 'phone', 'mobile_cn', 'integer', 'number', 'url', 'address', 'ipv4', 'date', 'hex', 'letters_digits', 'regex'] as const
-const SEPARATORS = [':', '----', '\t', ',', ';', '|', ' ']
+const SEPARATORS = [':', '：', '----', '\t', ',', '，', ';', '；', '|', ' ']
 const separatorLabel = (s: string) => (s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
 const separatorOption = (s: string) => t('textTools.separatorIs', { s: separatorLabel(s) })
 const separator = computed(() => (merge.separator === 'custom' ? merge.customSeparator : merge.separator))
