@@ -35,8 +35,8 @@ upgrades the database).
 
 ### Archives and text files
 
-- By structure: the columns to keep are ticked above the sample lines (they could only be
-  typed as numbers, which still works and is needed for another order).
+- By structure: the columns to keep are ticked above the sample lines, or chosen from
+  drop-downs in the order they are written (they could only be typed as numbers).
 - Merging can keep the lines of another length instead of dropping them: with a shortest or
   longest length set, "Save the lines of another length to a new file" (`length_rest` in
   the API) writes them to a second new file, such as only 8-character lines in the merged

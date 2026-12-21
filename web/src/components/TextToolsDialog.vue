@@ -197,7 +197,7 @@ watch(() => [tool.value, structure.sepChoice], () => { if (tool.value === 'struc
 const pct = (share: number) => `${Math.round(share * 1000) / 10}%`
 const sepName = (s: string | null) => (s === null ? '' : s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
 
-/** The columns written, in order, as the field says ("2,3", "2-4", "3-"; empty: all). */
+/** The columns written, in order ("2,3", or "2-4" and "3-" from older saved settings; empty: all). */
 const outColumns = computed<number[]>(() => {
   const count = detected.value?.columns ?? 0
   const all = Array.from({ length: count }, (_, i) => i + 1)
@@ -212,15 +212,32 @@ const outColumns = computed<number[]>(() => {
   })
 })
 const pickColumns = computed(() => !!detected.value?.found && structure.mode === 'keep')
-/** Tick or untick a column of the samples: writes the field, which can also be typed in. */
+/** Write the columns chosen; all of them in their own order is the whole line. */
+function setColumns(next: number[]) {
+  const all = next.length === detected.value?.columns && next.every((x, i) => x === i + 1)
+  structure.outCols = all ? '' : next.join(',')
+}
+/** One drop-down per column written, in order; none while the whole line is. */
+const columnSlots = computed(() => (structure.outCols.trim() ? outColumns.value : []))
+/** The columns a drop-down offers: its own, and those no other one has. */
+const freeColumns = (own = 0) =>
+  Array.from({ length: detected.value?.columns ?? 0 }, (_, i) => i + 1).filter((n) => n === own || !columnSlots.value.includes(n))
+const columnLabel = (n: number) => `${t('structure.column', { n })} · ${t(`structure.type.${detected.value?.types[n - 1] ?? 'text'}` as Key)}`
+/** Choose slot ``at`` (one past the last adds a column); 0 takes the column out. */
+function setSlot(at: number, event: Event) {
+  const select = event.target as HTMLSelectElement
+  const next = [...columnSlots.value]
+  next.splice(at, 1, ...(Number(select.value) ? [Number(select.value)] : []))
+  setColumns(next)
+  if (at >= columnSlots.value.length) select.value = '0' // the adding one is empty again
+}
+/** Tick or untick a column of the samples. */
 function toggleColumn(n: number) {
   const now = outColumns.value
   const sorted = now.every((x, i) => !i || x > now[i - 1])
   let next = now.includes(n) ? now.filter((x) => x !== n) : [...now, n]
-  if (sorted) next = next.sort((a, b) => a - b) // an order typed by hand stays
-  if (!next.length) return
-  const all = next.length === detected.value?.columns && next.every((x, i) => x === i + 1)
-  structure.outCols = all ? '' : next.join(',')
+  if (sorted) next = next.sort((a, b) => a - b) // another order, chosen below, stays
+  if (next.length) setColumns(next)
 }
 
 function structureBody(): Record<string, unknown> {
@@ -698,8 +715,17 @@ const title = computed(() => {
             </fieldset>
             <label class="option-row"><input v-model="structure.typed" type="checkbox" />{{ t('structure.typed') }}</label>
             <div v-if="structure.mode === 'keep'" class="field">
-              <label for="tt-st-cols">{{ t('structure.outCols') }}</label>
-              <input id="tt-st-cols" v-model="structure.outCols" class="input" :placeholder="t('structure.outColsPlaceholder')" autocomplete="off" />
+              <span class="label">{{ t('structure.outCols') }}</span>
+              <div class="tt-row tt-cols">
+                <select v-for="(n, i) in columnSlots" :key="`${i}-${n}`" class="select" :value="n" :aria-label="t('structure.outNth', { n: i + 1 })" @change="setSlot(i, $event)">
+                  <option :value="0">{{ t(columnSlots.length === 1 ? 'structure.outColsPlaceholder' : 'structure.outRemove') }}</option>
+                  <option v-for="c in freeColumns(n)" :key="c" :value="c">{{ columnLabel(c) }}</option>
+                </select>
+                <select v-if="freeColumns().length" key="add" class="select" :value="0" :aria-label="t('structure.outNth', { n: columnSlots.length + 1 })" @change="setSlot(columnSlots.length, $event)">
+                  <option :value="0">{{ t(columnSlots.length ? 'structure.outAdd' : 'structure.outColsPlaceholder') }}</option>
+                  <option v-for="c in freeColumns()" :key="c" :value="c">{{ columnLabel(c) }}</option>
+                </select>
+              </div>
               <span class="hint">{{ t('structure.outColsHint') }}</span>
             </div>
             <label class="option-row"><input v-model="structure.dedupe" type="checkbox" />{{ t('merge.dedupe') }}</label>
