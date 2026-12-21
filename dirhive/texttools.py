@@ -317,6 +317,13 @@ def rule_key(params: dict):
             parts = line.split(separator)
             return parts[field - 1].strip() or None if len(parts) >= field else None
         return key
+    if rule == "length":  # the merge's "by_length": characters, without what was put around the line
+        low, high, around = params.get("low"), params.get("high"), int(params.get("around") or 0)
+
+        def key(line: str) -> str | None:
+            n = len(line) - around
+            return None if (low is not None and n < low) or (high is not None and n > high) else str(n)
+        return key
     raise tm.TextError(params.get("path", ""), "say how to split the file", "bad_split", 400)
 
 

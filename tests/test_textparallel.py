@@ -431,3 +431,21 @@ def test_gives_up_waiting_after_a_while(monkeypatch):
             helpers.run([("hash", {}, [], 0)], lambda *_a: None)
     finally:
         helpers.close()
+
+
+@pytest.mark.parametrize("extra", [
+    {}, {"min_length": 5, "max_length": 9, "sort": "asc", "newline": "crlf", "prefix": "> "}])
+def test_by_length_with_helpers(client, db, settings, box, extra):
+    c, loc = client
+    body = {"paths": ["d"], "dest": "", "name": "out.txt", "by_length": True, **extra}
+    one = _run(c, db, settings, loc, 1, body)
+    many = _run(c, db, settings, loc, 3, body)
+    assert [(n, k) for n, _, k in one["lengths"]] == [(n, k) for n, _, k in many["lengths"]]
+    for (_, a, _), (_, b, _) in zip(one["lengths"], many["lengths"], strict=True):
+        assert a != b and (box / a).read_bytes() == (box / b).read_bytes()
+    assert sum(k for _, _, k in many["lengths"]) == many["lines_out"] > 200
+    # Together they are the lines of one merged file.
+    plain = {k: v for k, v in body.items() if k not in ("by_length", "min_length", "max_length")}
+    whole = _run(c, db, settings, loc, 3, plain)
+    parts = b"".join((box / p).read_bytes() for _, p, _ in many["lengths"])
+    assert sorted(parts.split(b"\n")) == sorted((box / whole["path"]).read_bytes().split(b"\n"))

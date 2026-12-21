@@ -90,6 +90,11 @@ class MergeIn(Sources):
     max_length: int | None = Field(default=None, ge=0, le=1_000_000)
     # The lines dropped for their length go to this new file instead (one merged file only).
     length_rest: str | None = Field(default=None, min_length=1, max_length=255)
+    # Each line length to a file of its own: "stem" + length_suffix + ext; the lines outside
+    # min_length..max_length to "stem" + other_suffix + ext. With each, both lengths are needed.
+    by_length: bool = False
+    length_suffix: str = Field(default="-{n}", max_length=50)
+    other_suffix: str = Field(default="-other", min_length=1, max_length=50)
     trash_sources: bool = False  # one merged file: afterwards the files read go to the trash
     drop_empty: bool = False  # remove empty lines (also lines of only spaces)
     check: CheckIn | None = None  # keep the lines whose columns have a format (or the others)
@@ -209,6 +214,7 @@ def start_merge(location_id: int, body: MergeIn, request: Request,
                   {"count": len(paths), "name": params["name"], "dedupe": body.dedupe, "sort": body.sort,
                    **({"each": body.each_mode} if body.each else {}),
                    **({"trash_sources": True} if body.trash_sources else {}),
+                   **({"by_length": True} if body.by_length else {}),
                    **({"key": body.dedupe_key.fields} if body.dedupe_key else {})})
 
 

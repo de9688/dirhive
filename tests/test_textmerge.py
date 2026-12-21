@@ -207,3 +207,56 @@ def test_a_merge_written_before_the_worker_stopped_is_not_done_again(client, db,
     ctx = type("Ctx", (), {"resume": job["result"]})()
     assert textmerge.merge(ctx, {})["path"] == "lists/m.txt"
     assert [p.name for p in (box / "lists").glob("m*.txt")] == ["m.txt"]
+
+
+def test_a_file_for_each_length(client, db, settings, box):
+    c, loc = client
+    (box / "n.txt").write_text("12345678\n123456789\n1234\n123456789\n87654321\n\u4e2d\u6587\u4e2d\u6587\n", "utf-8")
+    body = {"paths": ["n.txt"], "by_length": True, "length_suffix": "-{n}\u4f4d", "other_suffix": "-rest"}
+    r = _merge(c, db, settings, loc, name="all.txt", prefix="<<", suffix=">", newline="crlf", **body)["result"]
+    assert r["lengths"] == [[4, "all-4\u4f4d.txt", 2], [8, "all-8\u4f4d.txt", 2], [9, "all-9\u4f4d.txt", 1]]
+    assert (r["lines_out"], r["duplicates"], r["path"]) == (5, 1, "all-4\u4f4d.txt")
+    # Characters, not bytes; what is put around the line does not count.
+    assert (box / "all-4\u4f4d.txt").read_bytes() == "<<1234>\r\n<<\u4e2d\u6587\u4e2d\u6587>\r\n".encode()
+    assert not (box / "all.txt").exists() and not list(box.glob(".dirhive-*tmp*"))
+    # A range: the others together, nothing dropped. A taken name gets a number.
+    r = _merge(c, db, settings, loc, name="all.txt", min_length=8, max_length=8, sort="desc",
+               trash_sources=True, **body)["result"]
+    assert r["lengths"] == [[8, "all-8\u4f4d (2).txt", 2], [None, "all-rest.txt", 3]]
+    assert (box / "all-8\u4f4d (2).txt").read_text() == "87654321\n12345678\n"
+    assert r["trashed"] == 1 and not (box / "n.txt").exists() and r["by_length"] == 0
+    assert c.get(f"/api/locations/{loc}/entry", params={"path": "all-rest.txt"}).status_code == 200
+
+
+def test_each_file_by_length(client, db, settings, box):
+    c, loc = client
+    body = {"paths": ["lists"], "name": "x.txt", "each": True, "by_length": True, "min_length": 5, "max_length": 6}
+    job = _merge(c, db, settings, loc, **body)
+    r = job["result"]
+    assert r["files"] == 3 and r["length_files"] == 7 and r["skipped"] == [["lists/image.txt", "binary"]]
+    assert (box / "lists" / "a-5.txt").read_text() == "apple\n"
+    assert (box / "lists" / "a-6.txt").read_text() == "banana\ncherry\n"
+    assert (box / "lists" / "a-other.txt").read_text() == "\n"
+    assert (box / "lists" / "a.txt").exists()
+    r = _merge(c, db, settings, loc, **{**body, "paths": ["lists/a.txt"], "each_mode": "replace"})["result"]
+    assert r["trashed"] == 1 and not (box / "lists" / "a.txt").exists()
+    assert (box / "lists" / "a-5 (2).txt").exists()
+
+
+def test_by_length_limits(client, db, settings, box, monkeypatch):
+    c, loc = client
+    for bad in ({"length_rest": "r.txt", "max_length": 8}, {"each": True}, {"each": True, "min_length": 1},
+                {"each": True, "min_length": 1, "max_length": 102}, {"length_suffix": "-x"},
+                {"length_suffix": "/{n}"}, {"other_suffix": " "}):
+        body = {"paths": ["lists"], "name": "y.txt", "by_length": True, **bad}
+        r = c.post(f"/api/locations/{loc}/text/merge", json=body)
+        assert r.status_code == 400, (bad, r.text)
+    # More lengths than files allowed: the ones with the fewest lines join the others.
+    monkeypatch.setattr(textmerge, "MAX_LENGTHS", 2)
+    (box / "m.txt").write_text("a\nb\nccc\ndd\nee\nffff\n")
+    r = _merge(c, db, settings, loc, paths=["m.txt"], name="m.txt", by_length=True)["result"]
+    assert r["lengths"] == [[1, "m-1.txt", 2], [2, "m-2.txt", 2], [None, "m-other.txt", 2]]
+    job = _merge(c, db, settings, loc, paths=["m.txt"], name="none.txt", by_length=True, trash_sources=True,
+                 filter={"mode": "keep", "words": ["zzz"]})
+    assert job["state"] == "failed" and job["result"]["error"]["code"] == "no_lines_left"
+    assert (box / "m.txt").exists() and not list(box.glob("none*"))

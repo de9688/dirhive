@@ -249,6 +249,7 @@ export interface Job {
     check?: { format: string; keep?: 'valid' | 'invalid' }
     each_mode?: 'new' | 'replace'
     trash_sources?: boolean
+    by_length?: boolean
   }
   result: Record<string, unknown> | null
   error: string
@@ -396,6 +397,8 @@ export interface MergeResult {
   trashed?: number
   rest_path?: string // the lines of another length (length_rest)
   rest_lines?: number
+  lengths?: [number | null, string, number][] // by_length: length (null: the others), file, lines
+  length_files?: number // by_length with each: files made
   trash_left?: number // originals not moved to the trash (trash_sources)
   error?: { code: string; message: string }
 }
