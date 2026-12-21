@@ -693,9 +693,15 @@ function textBlocked(tab: TextTool): string {
 
 function archiveBlocked(key: string): string {
   if (!canWrite.value) return t('tools.needWrite')
-  if (key === 'pack') return selected.value.size && plainChoice.value ? '' : t('tools.needFiles')
+  // Packing and adding to an archive send the ticked paths one by one: the server's limit.
+  const tooMany = selected.value.size > COPY_MAX ? COPY_MAX.toLocaleString() : ''
+  if (key === 'pack') {
+    if (!selected.value.size || !plainChoice.value) return t('tools.needFiles')
+    return tooMany ? t('tools.packTooMany', { n: tooMany }) : ''
+  }
   if (key === 'addTo') {
     if (!selected.value.size || !plainChoice.value) return t('tools.needFiles')
+    if (tooMany) return t('tools.addToTooMany', { n: tooMany })
     return archivesHere.value.some((a) => !selected.value.has(a.path)) ? '' : t('tools.needArchiveHere')
   }
   return single.value?.archive ? '' : t('tools.needArchive')

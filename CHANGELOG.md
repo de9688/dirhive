@@ -40,6 +40,9 @@ upgrades the database).
 
 ### Archives and text files
 
+- Pack and add to archive with more than 10,000 items ticked: greyed, saying how many they
+  take and to pack the folder instead, where before the request failed with "a field is not
+  right".
 - Text tools on a folder with more than 10,000 items all ticked no longer fail with "a field
   is not right": merge, by structure and stats take the folder itself, and say so; compare,
   join and append, which need the files one by one, say how many they take.
