@@ -167,6 +167,7 @@ def task_read(fds, *, pieces, params, workdir, piece_id, groups, deduping, direc
     plain = _plain(params)
     step = None if plain else tm.line_steps(params, stats)
     steps: dict = {}
+    fits: list[list[int]] = []  # each part's lines and how many the structure step dropped
     for n, (fd, (offset, length, encoding)) in enumerate(zip(fds, pieces, strict=True)):
         if structures is not None:
             key = repr(structures[n])
@@ -175,6 +176,7 @@ def task_read(fds, *, pieces, params, workdir, piece_id, groups, deduping, direc
             plain, step = False, steps[key]
         got = _split_lines(_read(fd, offset, length), encoding)
         lines_in += len(got)
+        dropped = stats.structure
         if plain:
             lines.extend(got)
         else:
@@ -182,8 +184,9 @@ def task_read(fds, *, pieces, params, workdir, piece_id, groups, deduping, direc
                 line = step(line)
                 if line is not None:
                     lines.append(line)
+        fits.append([len(got), stats.structure - dropped])
         del got
-    result = {"lines_in": lines_in, "kept": len(lines), **{n: getattr(stats, n) for n in _COUNTS}}
+    result = {"lines_in": lines_in, "kept": len(lines), "fits": fits, **{n: getattr(stats, n) for n in _COUNTS}}
     if direct:  # nothing more to do with these lines: write them out now
         result["bytes"] = _write_out(os.path.join(workdir, f"o-{piece_id}"), lines, newline, prefix, suffix)
         return result
@@ -997,6 +1000,10 @@ def tidy(ctx, adapter, files, total: int, params: dict, stats: tm.Stats, out, wo
         for name in _COUNTS:
             setattr(stats, name, getattr(stats, name) + result[name])
         stats.lines_in += result["lines_in"]
+        for path, (lines, dropped) in zip(p.paths, result.get("fits") or (), strict=False):
+            fit = stats.fits.setdefault(path, [0, 0])
+            fit[0] += lines
+            fit[1] += dropped
         kept[p.id] = result["kept"]
         for i, line in result.get("sample") or ():
             samples.append((p.id, i, line))

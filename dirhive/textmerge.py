@@ -166,11 +166,15 @@ class Stats:
     invalid: int = 0  # lines dropped by the format check
     skipped: list[list[str]] = field(default_factory=list)
     skipped_count: int = 0
+    skipped_why: dict[str, int] = field(default_factory=dict)  # how many files were skipped, by why
     encodings: dict[str, int] = field(default_factory=dict)
     unread: set[str] = field(default_factory=set)  # every path skipped, not only the first 50
+    # Into one file: each file's lines and how many of them the structure step dropped.
+    fits: dict[str, list[int]] = field(default_factory=dict)
 
     def skip(self, path: str, why: str) -> None:
         self.skipped_count += 1
+        self.skipped_why[why] = self.skipped_why.get(why, 0) + 1
         self.unread.add(path)
         if len(self.skipped) < 50:
             self.skipped.append([path, why])
@@ -921,8 +925,17 @@ def _tidy(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]]
     step = line_steps(params, stats)
     steps: dict = {}
 
+    current: list = []  # the file being read: [path, lines_in and structure when it started]
+
+    def file_done() -> None:
+        if current:
+            path, lines, dropped = current
+            stats.fits[path] = [stats.lines_in - lines, stats.structure - dropped]
+
     def on_file(path: str) -> None:
         nonlocal step
+        file_done()
+        current[:] = [path, stats.lines_in, stats.structure]
         if shapes is not None:
             key = repr(shapes[path])
             if key not in steps:
@@ -939,6 +952,7 @@ def _tidy(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]]
             line = step(line)
             if line is not None:
                 yield False, line
+        file_done()
 
     kept = stepped()
     if params.get("dedupe", True):
@@ -955,6 +969,17 @@ def _tidy(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]]
         lines = (prefix + line + suffix for line in lines)
     newline = "\r\n" if params.get("newline") == "crlf" else "\n"
     return write_lines(out, lines, newline, ctx.check)
+
+
+def _no_fit(stats: Stats, params: dict) -> None:
+    """Into one file, keeping the lines of a structure: a file none of whose lines fit is
+    listed as skipped (and so not moved to the trash with ``trash_sources``)."""
+    spec = params.get("structure") or None
+    if not spec or (spec.get("mode") or "keep") != "keep":
+        return
+    for path, (lines, dropped) in stats.fits.items():
+        if lines and dropped >= lines:
+            stats.skip(path, "no_line_fit")
 
 
 def _counts(stats: Stats) -> dict:
@@ -1018,6 +1043,7 @@ def merge(ctx: JobContext, params: dict) -> dict:
     if by_length:
         made = _lengths(ctx, adapter, files, total, params, stats, dest, wanted, on_bytes,
                         lambda staging: ctx.checkpoint({"staging": [dest, staging]}))
+        _no_fit(stats, params)
         if not made:
             raise TextError(dest, "no line was left to write", "no_lines_left")
         for _n, item, _lines_in_it in made:
@@ -1037,6 +1063,7 @@ def merge(ctx: JobContext, params: dict) -> dict:
         raise
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+    _no_fit(stats, params)
     first_bytes = done
     created(ctx, location, info)
     extra: dict = {}
@@ -1080,7 +1107,7 @@ def _merged(ctx: JobContext, location: Location, adapter: StorageAdapter, files:
     result = {
         **out, "files": stats.files, "bytes_in": bytes_in, "lines_in": stats.lines_in,
         **_counts(stats), "encodings": stats.encodings, "skipped": stats.skipped,
-        "skipped_count": stats.skipped_count,
+        "skipped_count": stats.skipped_count, "skipped_why": stats.skipped_why,
     }
     if params.get("trash_sources"):
         if not result["lines_out"] and not result.get("rest_lines"):
@@ -1363,5 +1390,5 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
         "outputs": outputs, "lines_in": totals.lines_in, "lines_out": totals.lines_out, **_counts(totals),
         **({"length_files": length_files} if by_length else {}),
         "trashed": trashed, "encodings": totals.encodings, "skipped": totals.skipped,
-        "skipped_count": totals.skipped_count,
+        "skipped_count": totals.skipped_count, "skipped_why": totals.skipped_why,
     }

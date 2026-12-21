@@ -392,6 +392,7 @@ export interface MergeResult {
   structure?: number
   skipped?: [string, string][]
   skipped_count?: number
+  skipped_why?: Record<string, number> // files skipped, by why ("no_line_fit", "binary", ...)
   each?: boolean
   outputs?: [string, string, number, number][]
   trashed?: number

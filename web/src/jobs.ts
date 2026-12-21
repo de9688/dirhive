@@ -134,7 +134,16 @@ function announceMerge(job: Job): void {
   if (r?.rest_path) notify(t('merge.lengthRestDone', { path: r.rest_path, n: formatCount(r.rest_lines ?? 0) }), 'info', 8000)
   if (r?.structure) notify(t('merge.structureOut', { n: formatCount(r.structure) }), 'info', 8000)
   if (r?.invalid) notify(t(job.params.check?.keep === 'invalid' ? 'merge.invalidKept' : 'merge.invalid', { n: formatCount(r.invalid) }), 'info', 8000)
-  if (r?.skipped_count) notify(t('merge.skipped', { n: r.skipped_count }), 'info', 8000)
+  if (r?.skipped_count) {
+    // Files left out for having no line of the structure (or none left): their own message.
+    const why = r.skipped_why ?? {}
+    const noFit = (why.no_line_fit ?? 0) + (why.no_structure ?? 0)
+    const empty = why.empty ?? 0
+    const rest = r.skipped_count - noFit - empty
+    if (noFit) notify(t('merge.skippedNoFit', { n: noFit }), 'info', 9000)
+    if (empty) notify(t('merge.skippedEmpty', { n: empty }), 'info', 9000)
+    if (rest > 0) notify(t('merge.skipped', { n: rest }), 'info', 8000)
+  }
 }
 
 function announcePack(job: Job): void {
