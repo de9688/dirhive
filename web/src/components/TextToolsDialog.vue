@@ -11,8 +11,10 @@ import { errorText, t, type Key } from '../i18n'
 import { FINISHED, followJob, jobError, jobProgress } from '../jobs'
 import { notify } from '../toast'
 import type { Entry, Job, StatsResult } from '../types'
+import { byLengthBody, byLengthProblem, lengthOf } from '../byLength'
 import ColumnPicker, { type Columns } from './ColumnPicker.vue'
 import Modal from './Modal.vue'
+import OutputOptions from './OutputOptions.vue'
 
 export type TextTool = 'merge' | 'structure' | 'split' | 'compare' | 'join' | 'append' | 'stats'
 
@@ -99,9 +101,8 @@ const merge = reactive({
 const FORMATS = ['email', 'phone', 'mobile_cn', 'integer', 'number', 'url', 'address', 'ipv4', 'date', 'hex', 'letters_digits', 'regex'] as const
 const SEPARATORS = [':', '----', '\t', ',', ';', '|', ' ']
 const separatorLabel = (s: string) => (s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
+const separatorOption = (s: string) => t('textTools.separatorIs', { s: separatorLabel(s) })
 const separator = computed(() => (merge.separator === 'custom' ? merge.customSeparator : merge.separator))
-const lengthOf = (v: string | number) => (v === '' || v === null ? null : Number(v))
-const LENGTH_SUFFIX = computed(() => t('merge.lengthSuffix', { n: '{n}' }))
 const hasLength = computed(() => lengthOf(merge.minLength) !== null || lengthOf(merge.maxLength) !== null)
 /** The second file's name, unless one is typed: "<merged name> (other lengths).txt". */
 const lengthRestDefault = computed(() => {
@@ -112,26 +113,6 @@ const lengthRestDefault = computed(() => {
 })
 const lengthRestName = computed(() => merge.lengthRestName.trim() || lengthRestDefault.value)
 const lengthRestOn = computed(() => merge.lengthRest && hasLength.value && merge.output === 'one' && !merge.byLength)
-const MAX_SPAN = 100 // as the server: every file on its own needs a length range, at most this wide
-/** The settings of the merge or of the structure tool that a file per length needs. */
-interface ByLength { byLength: boolean; minLength: string | number; maxLength: string | number; output: string; name: string }
-/** What is wrong with the length range for a file per length, or ''. */
-function byLengthProblem(form: ByLength): string {
-  if (!form.byLength) return ''
-  const [low, high] = [lengthOf(form.minLength), lengthOf(form.maxLength)]
-  if (low !== null && high !== null && low > high) return t('merge.byLengthOrder')
-  if (form.output !== 'one' && (low === null || high === null || high - low > MAX_SPAN)) return t('merge.byLengthNeedsRange', { n: MAX_SPAN })
-  return ''
-}
-function byLengthNames(form: ByLength) {
-  const name = form.output === 'one' ? form.name.trim() : (single.value?.name ?? 'a.txt')
-  const dot = name.lastIndexOf('.')
-  const [base, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, '']
-  const low = lengthOf(form.minLength) ?? 8
-  return { one: base + LENGTH_SUFFIX.value.replace('{n}', String(low)) + ext, other: base + t('merge.otherSuffix') + ext }
-}
-const byLengthBody = () => ({ by_length: true, length_suffix: LENGTH_SUFFIX.value, other_suffix: t('merge.otherSuffix'), headers: false })
-
 function mergeBody(): Record<string, unknown> {
   const exts = words(merge.extText)
   const body: Record<string, unknown> = {
@@ -173,10 +154,24 @@ function remember(): void {
   localStorage.setItem('dirhive.merge', JSON.stringify(keep))
 }
 
-const steps = computed(() => [
-  merge.sort !== 'none', merge.column, merge.replace.some((r) => r.find), merge.filterMode !== 'off', merge.checkFormat !== 'off',
-  merge.minLength !== '' || merge.maxLength !== '', merge.case !== 'none', !!(merge.prefix || merge.suffix),
-].filter(Boolean).length)
+/** The names of the further steps in use. */
+const steps = computed(() => {
+  const on: [boolean, Key][] = [
+    [merge.checkFormat !== 'off', 'check.label'], [merge.column, 'textTools.columnLabel'],
+    [merge.replace.some((r) => r.find), 'textTools.replace'], [merge.case !== 'none', 'textTools.case'],
+    [merge.filterMode !== 'off', 'textTools.filter'], [hasLength.value && !merge.byLength, 'textTools.length'],
+    [merge.sort !== 'none', 'textTools.sort'], [!!(merge.prefix || merge.suffix), 'textTools.wrap'],
+    [merge.newline === 'crlf', 'merge.newline'],
+    [merge.headers && !single.value && merge.sort === 'none' && merge.output === 'one' && !merge.byLength, 'merge.headers'],
+  ]
+  return on.filter(([yes]) => yes).map(([, key]) => t(key))
+})
+const moreOpen = ref(steps.value.length > 0)
+/** Something in the files may not reach the result (repeats aside). */
+const mergeDrops = computed(() => (merge.dedupe && merge.byKey) || merge.column || merge.checkFormat !== 'off'
+  || (merge.filterMode !== 'off' && !!merge.filterText.trim()) || (hasLength.value && !merge.byLength && !lengthRestOn.value))
+/** A chosen file's name, for the examples of names. */
+const sample = computed(() => props.entries.find((e) => e.kind === 'file')?.name ?? t('output.sample'))
 
 // -- by structure ----------------------------------------------------------------------------
 
@@ -236,6 +231,8 @@ const outColumns = computed<number[]>(() => {
     return all.filter((n) => n >= first && n <= last)
   })
 })
+/** The types found that say more than "text", such as "column 1: e-mail". */
+const typeNames = computed(() => (detected.value?.types ?? []).flatMap((type, i) => (type === 'text' ? [] : [columnLabel(i + 1)])).join(t('byLength.comma')))
 const pickColumns = computed(() => !!detected.value?.found && structure.mode === 'keep')
 /** Write the columns chosen; all of them in their own order is the whole line. */
 function setColumns(next: number[]) {
@@ -347,15 +344,27 @@ const statsResult = computed(() => (statsJob.value?.state === 'succeeded' ? stat
 
 // -- starting --------------------------------------------------------------------------------
 
-const canStart = computed(() => {
-  if (busy.value) return false
+/** Why the merge or the structure tool cannot start yet, or ''. */
+const blocked = computed(() => {
   if (tool.value === 'structure') {
-    return !detecting.value && !!detected.value?.found && !byLengthProblem(structure) && (structure.output !== 'one' || !badName(structure.name))
+    if (detecting.value || detectError.value || !detected.value) return ''
+    if (!detected.value.found) return t('blocked.structure')
+    if (structure.output === 'one' && badName(structure.name)) return t('blocked.name')
+    return byLengthProblem(structure) && t('blocked.length')
   }
-  if (tool.value === 'merge' && merge.checkFormat === 'regex' && !merge.checkPattern) return false
-  if (tool.value === 'merge' && byLengthProblem(merge)) return false
-  if (tool.value === 'merge' && lengthRestOn.value && (badName(lengthRestName.value) || lengthRestName.value === merge.name.trim())) return false
-  if (tool.value === 'merge') return (merge.output !== 'one' || !badName(merge.name)) && (!merge.column || !!separator.value)
+  if (tool.value !== 'merge') return ''
+  if (merge.checkFormat === 'regex' && !merge.checkPattern) return t('blocked.pattern')
+  if (merge.column && !separator.value) return t('blocked.separator')
+  if (merge.output === 'one' && badName(merge.name)) return t('blocked.name')
+  if (lengthRestOn.value && (badName(lengthRestName.value) || lengthRestName.value === merge.name.trim())) return t('blocked.restName')
+  return byLengthProblem(merge) && t('blocked.length')
+})
+const canStart = computed(() => {
+  if (busy.value || blocked.value) return false
+  if (tool.value === 'structure') {
+    return !detecting.value && !!detected.value?.found
+  }
+  if (tool.value === 'merge') return true
   if (tool.value === 'split') {
     if (badName(split.name)) return false
     if (split.by !== 'rule') return !!splitCount.value
@@ -459,12 +468,14 @@ onMounted(async () => {
   }
 })
 
+/** The same kind of value; a number box holds '' while empty and a number once filled. */
+const sameKind = (a: unknown, b: unknown) => typeof a === typeof b || [a, b].every((v) => typeof v === 'number' || typeof v === 'string')
 function applyPreset() {
   const preset = presets.value.find((p) => p.id === presetId.value)
   if (!preset) return
   formsOf(preset.tool).forEach((form, i) => {
     for (const [key, value] of Object.entries(preset.values.parts?.[i] ?? {})) {
-      if (key in form && !NOT_KEPT.has(key) && typeof value === typeof form[key]) form[key] = copy(value)
+      if (key in form && !NOT_KEPT.has(key) && sameKind(value, form[key])) form[key] = copy(value)
     }
   })
 }
@@ -513,7 +524,7 @@ const title = computed(() => {
 <template>
   <Modal :title="title" wide @close="emit('close')">
     <div class="stack">
-      <div class="segmented" role="tablist">
+      <div class="segmented tt-tabs" role="tablist">
         <button v-for="k in tools" :key="k" type="button" class="btn btn-sm" :class="{ active: tool === k }" role="tab" :aria-selected="tool === k" @click="tool = k; error = ''; presetId = 0; naming = false">
           {{ t(`textTools.tab.${k}`) }}
         </button>
@@ -523,7 +534,7 @@ const title = computed(() => {
       <form id="text-tools-form" class="stack" @submit.prevent="submit">
         <div class="tt-row">
           <label class="label" for="tt-preset">{{ t('presets.label') }}</label>
-          <select id="tt-preset" v-model="presetId" class="select" style="width: auto; min-width: 160px" @change="applyPreset">
+          <select id="tt-preset" v-model="presetId" class="select" style="width: auto; min-width: 160px" @change="applyPreset(); moreOpen = moreOpen || steps.length > 0">
             <option :value="0">{{ toolPresets.length ? t('presets.choose') : t('presets.none') }}</option>
             <option v-for="p in toolPresets" :key="p.id" :value="p.id">{{ p.name }}</option>
           </select>
@@ -546,259 +557,253 @@ const title = computed(() => {
         </template>
 
         <template v-if="tool === 'merge'">
-          <fieldset class="choice">
-            <legend class="label">{{ t('merge.output') }}</legend>
-            <label><input v-model="merge.output" type="radio" value="one" />{{ single ? t('merge.outputCopy') : t('merge.outputOne') }}</label>
-            <label v-if="!single"><input v-model="merge.output" type="radio" value="new" />{{ t('merge.outputEach') }}</label>
-            <label><input v-model="merge.output" type="radio" value="replace" />{{ single ? t('merge.outputReplaceOne') : t('merge.outputReplace') }}</label>
-          </fieldset>
-          <div v-if="merge.output === 'one'" class="field">
-            <label for="tt-name">{{ t('merge.name') }}</label>
-            <input id="tt-name" v-model="merge.name" class="input" autocomplete="off" spellcheck="false" />
-          </div>
-          <p v-else-if="!merge.byLength" class="hint-text">{{ t(merge.output === 'new' ? 'merge.eachHint' : 'merge.replaceHint', { suffix: t('merge.eachSuffix') }) }}</p>
-          <label class="option-row"><input v-model="merge.byLength" type="checkbox" />{{ t('merge.byLength') }}</label>
-          <div v-if="merge.byLength" class="stack" style="gap: 6px; padding-left: 24px">
-            <div class="tt-row">
-              <span class="label">{{ t('merge.byLengthRange') }}</span>
-              <input v-model="merge.minLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.min')" :aria-label="t('textTools.min')" />
-              <span class="muted">–</span>
-              <input v-model="merge.maxLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.max')" :aria-label="t('textTools.max')" />
-              <span class="muted">{{ t('textTools.chars') }}</span>
-            </div>
-            <span v-if="byLengthProblem(merge)" class="error-text" role="alert">{{ byLengthProblem(merge) }}</span>
-            <span class="hint-text" style="margin: 0">{{ t(merge.output === 'one' ? 'merge.byLengthHint' : 'merge.byLengthEachHint', byLengthNames(merge)) }}</span>
-          </div>
-          <label v-if="merge.output === 'one'" class="option-row"><input v-model="merge.trashSources" type="checkbox" />{{ t('merge.trashSources') }}</label>
-          <span v-if="merge.output === 'one' && merge.trashSources" class="hint-text">{{ t('merge.trashSourcesHint') }}</span>
-          <label class="option-row"><input v-model="merge.dedupe" type="checkbox" />{{ t('merge.dedupe') }}</label>
-          <div v-if="merge.dedupe" class="tt-row" style="padding-left: 24px">
-            <label class="option-row"><input v-model="merge.byKey" type="checkbox" />{{ t('merge.byKey') }}</label>
-            <template v-if="merge.byKey">
-              <select v-model="merge.keySeparator" class="select" style="width: auto" :aria-label="t('textTools.separator')">
-                <option v-for="s in SEPARATORS" :key="s" :value="s">{{ separatorLabel(s) }}</option>
-              </select>
-              <input v-model="merge.keyFields" class="input tt-short" placeholder="1" :aria-label="t('merge.keyFields')" />
-              <span class="muted">{{ t('merge.keyFieldsUnit') }}</span>
-            </template>
-          </div>
-          <div v-if="merge.dedupe" class="tt-row" style="padding-left: 24px">
-            <label class="label" for="tt-keep">{{ t('merge.keep') }}</label>
-            <select id="tt-keep" v-model="merge.keep" class="select" style="width: auto">
-              <option value="first">{{ t('merge.keepFirst') }}</option>
-              <option value="last">{{ t('merge.keepLast') }}</option>
-            </select>
-          </div>
-          <span v-if="merge.dedupe && merge.byKey" class="hint-text">{{ t('merge.byKeyHint') }}</span>
-          <label class="option-row"><input v-model="merge.ignoreCase" type="checkbox" />{{ t('merge.ignoreCase') }}</label>
-          <label class="option-row"><input v-model="merge.trim" type="checkbox" />{{ t('merge.trim') }}</label>
-          <label class="option-row"><input v-model="merge.dropEmpty" type="checkbox" />{{ t('merge.dropEmpty') }}</label>
-          <label v-if="!single && merge.sort === 'none' && merge.output === 'one' && !merge.byLength" class="option-row"><input v-model="merge.headers" type="checkbox" />{{ t('merge.headers') }}</label>
-
-          <details class="tt-more" :open="steps > 0">
-            <summary>{{ t('textTools.more') }}<span v-if="steps" class="muted"> · {{ t('textTools.stepsOn', { n: steps }) }}</span></summary>
-            <div class="stack">
-              <div class="tt-row">
-                <label class="label" for="tt-sort">{{ t('textTools.sort') }}</label>
-                <select id="tt-sort" v-model="merge.sort" class="select" style="width: auto">
-                  <option value="none">{{ t('textTools.sortNone') }}</option>
-                  <option value="asc">{{ t('textTools.sortAsc') }}</option>
-                  <option value="desc">{{ t('textTools.sortDesc') }}</option>
-                  <option value="shuffle">{{ t('textTools.sortShuffle') }}</option>
-                </select>
-                <label v-if="merge.sort === 'asc' || merge.sort === 'desc'" class="option-row"><input v-model="merge.sortNumeric" type="checkbox" />{{ t('textTools.sortNumeric') }}</label>
-              </div>
-
-              <div class="tt-row">
-                <label class="option-row"><input v-model="merge.column" type="checkbox" />{{ t('textTools.column') }}</label>
-                <template v-if="merge.column">
-                  <select v-model="merge.separator" class="select" style="width: auto" :aria-label="t('textTools.separator')">
-                    <option v-for="s in SEPARATORS" :key="s" :value="s">{{ separatorLabel(s) }}</option>
-                    <option value="custom">{{ t('textTools.custom') }}</option>
-                  </select>
-                  <input v-if="merge.separator === 'custom'" v-model="merge.customSeparator" class="input tt-short" maxlength="20" :aria-label="t('textTools.separator')" />
-                  <input v-model="merge.fields" class="input tt-short" placeholder="1" :aria-label="t('textTools.fields')" />
-                </template>
-              </div>
-              <span v-if="merge.column" class="hint-text">{{ t('textTools.columnHint') }}</span>
-
-              <div class="stack" style="gap: 6px">
-                <span class="label">{{ t('textTools.replace') }}</span>
-                <div v-for="(r, i) in merge.replace" :key="i" class="tt-row">
-                  <input v-model="r.find" class="input" :placeholder="t('textTools.find')" />
-                  <input v-model="r.to" class="input" :placeholder="t('textTools.to')" />
-                  <label class="option-row"><input v-model="r.regex" type="checkbox" />{{ t('textTools.regex') }}</label>
-                  <button type="button" class="btn btn-sm btn-ghost" :aria-label="t('textTools.removeRow')" @click="merge.replace.splice(i, 1)">×</button>
-                </div>
-                <button v-if="merge.replace.length < 20" type="button" class="btn btn-sm" style="align-self: flex-start" @click="merge.replace.push({ find: '', to: '', regex: false })">
-                  {{ t('textTools.addReplace') }}
-                </button>
-              </div>
-
-              <div class="stack" style="gap: 6px">
+          <section class="tt-group">
+            <h3>{{ t('merge.clean') }}</h3>
+            <label class="option-row"><input v-model="merge.dedupe" type="checkbox" />{{ t('merge.dedupe') }}</label>
+            <div v-if="merge.dedupe" class="tt-sub">
+              <div class="tt-opt">
+                <label for="tt-same">{{ t('merge.same') }}</label>
                 <div class="tt-row">
-                  <label class="label" for="tt-filter">{{ t('textTools.filter') }}</label>
-                  <select id="tt-filter" v-model="merge.filterMode" class="select" style="width: auto">
+                  <select id="tt-same" v-model="merge.byKey" class="select">
+                    <option :value="false">{{ t('merge.sameLine') }}</option>
+                    <option :value="true">{{ t('merge.sameColumns') }}</option>
+                  </select>
+                  <template v-if="merge.byKey">
+                    <select v-model="merge.keySeparator" class="select" :aria-label="t('textTools.separator')">
+                      <option v-for="s in SEPARATORS" :key="s" :value="s">{{ separatorOption(s) }}</option>
+                    </select>
+                    <input v-model="merge.keyFields" class="input tt-short" placeholder="1" :aria-label="t('merge.keyFields')" />
+                    <span class="muted">{{ t('merge.keyFieldsUnit') }}</span>
+                  </template>
+                </div>
+              </div>
+              <p v-if="merge.byKey" class="tt-note tt-under">{{ t('merge.byKeyHint') }}</p>
+              <div class="tt-opt">
+                <label for="tt-keep">{{ t('merge.keep') }}</label>
+                <div class="tt-row">
+                  <select id="tt-keep" v-model="merge.keep" class="select">
+                    <option value="first">{{ t('merge.keepFirst') }}</option>
+                    <option value="last">{{ t('merge.keepLast') }}</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+            <label v-if="merge.dedupe || merge.sort === 'asc' || merge.sort === 'desc'" class="option-row"><input v-model="merge.ignoreCase" type="checkbox" />{{ t('merge.ignoreCaseBoth') }}</label>
+            <label class="option-row"><input v-model="merge.trim" type="checkbox" />{{ t('merge.trim') }}</label>
+            <label class="option-row"><input v-model="merge.dropEmpty" type="checkbox" />{{ t('merge.dropEmpty') }}</label>
+          </section>
+
+          <details class="tt-more" :open="moreOpen" @toggle="moreOpen = ($event.target as HTMLDetailsElement).open">
+            <summary>{{ t('textTools.more') }}<span class="muted">{{ steps.length ? t('textTools.stepsOn', { what: steps.join(t('byLength.comma')) }) : t('textTools.moreHint') }}</span></summary>
+            <div class="stack">
+              <p class="tt-note">{{ t('textTools.order') }}</p>
+              <div class="tt-opt">
+                <label for="tt-check">{{ t('check.label') }}</label>
+                <div class="tt-row">
+                  <select id="tt-check" v-model="merge.checkFormat" class="select">
+                    <option value="off">{{ t('check.off') }}</option>
+                    <option v-for="f in FORMATS" :key="f" :value="f">{{ t(`check.format.${f}`) }}</option>
+                  </select>
+                  <select v-if="merge.checkFormat !== 'off'" v-model="merge.checkKeep" class="select" :aria-label="t('check.keep')">
+                    <option value="valid">{{ t('check.keepValid') }}</option>
+                    <option value="invalid">{{ t('check.keepInvalid') }}</option>
+                  </select>
+                </div>
+              </div>
+              <div v-if="merge.checkFormat !== 'off'" class="tt-sub">
+                <input v-if="merge.checkFormat === 'regex'" v-model="merge.checkPattern" class="input" :placeholder="t('check.pattern')" :aria-label="t('check.pattern')" spellcheck="false" />
+                <div class="tt-row">
+                  <select v-model="merge.checkWhole" class="select" :aria-label="t('check.where')">
+                    <option :value="false">{{ t('check.columns') }}</option>
+                    <option :value="true">{{ t('check.whole') }}</option>
+                  </select>
+                  <ColumnPicker v-if="!merge.checkWhole" v-model="merge.checkCols" />
+                </div>
+                <p class="tt-note">{{ t('check.hint') }}</p>
+              </div>
+
+              <div class="tt-opt">
+                <label for="tt-column">{{ t('textTools.columnLabel') }}</label>
+                <div class="tt-row">
+                  <select id="tt-column" v-model="merge.column" class="select">
+                    <option :value="false">{{ t('textTools.columnAll') }}</option>
+                    <option :value="true">{{ t('textTools.column') }}</option>
+                  </select>
+                  <template v-if="merge.column">
+                    <select v-model="merge.separator" class="select" :aria-label="t('textTools.separator')">
+                      <option v-for="s in SEPARATORS" :key="s" :value="s">{{ separatorOption(s) }}</option>
+                      <option value="custom">{{ t('textTools.customSeparator') }}</option>
+                    </select>
+                    <input v-if="merge.separator === 'custom'" v-model="merge.customSeparator" class="input tt-short" maxlength="20" :placeholder="t('textTools.separator')" :aria-label="t('textTools.separator')" />
+                    <input v-model="merge.fields" class="input tt-short" placeholder="1" :aria-label="t('textTools.fields')" />
+                    <span class="muted">{{ t('textTools.fieldsUnit') }}</span>
+                  </template>
+                </div>
+              </div>
+              <p v-if="merge.column" class="tt-note tt-under">{{ t('textTools.columnHint') }}</p>
+
+              <div class="tt-opt">
+                <span>{{ t('textTools.replace') }}</span>
+                <div class="stack" style="gap: 6px">
+                  <div v-for="(r, i) in merge.replace" :key="i" class="tt-row">
+                    <input v-model="r.find" class="input" :placeholder="t('textTools.find')" :aria-label="t('textTools.find')" />
+                    <span class="muted" aria-hidden="true">→</span>
+                    <input v-model="r.to" class="input" :placeholder="t('textTools.toEmpty')" :aria-label="t('textTools.to')" />
+                    <label class="option-row"><input v-model="r.regex" type="checkbox" />{{ t('textTools.regex') }}</label>
+                    <button type="button" class="btn btn-sm btn-ghost" :aria-label="t('textTools.removeRow')" @click="merge.replace.splice(i, 1)">×</button>
+                  </div>
+                  <button v-if="merge.replace.length < 20" type="button" class="btn btn-sm" style="align-self: flex-start" @click="merge.replace.push({ find: '', to: '', regex: false })">
+                    {{ t('textTools.addReplace') }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="tt-opt">
+                <label for="tt-case">{{ t('textTools.case') }}</label>
+                <div class="tt-row">
+                  <select id="tt-case" v-model="merge.case" class="select">
+                    <option value="none">{{ t('textTools.caseNone') }}</option>
+                    <option value="upper">{{ t('textTools.caseUpper') }}</option>
+                    <option value="lower">{{ t('textTools.caseLower') }}</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="tt-opt">
+                <label for="tt-filter">{{ t('textTools.filter') }}</label>
+                <div class="tt-row">
+                  <select id="tt-filter" v-model="merge.filterMode" class="select">
                     <option value="off">{{ t('textTools.filterOff') }}</option>
                     <option value="keep">{{ t('textTools.filterKeep') }}</option>
                     <option value="drop">{{ t('textTools.filterDrop') }}</option>
                   </select>
                 </div>
-                <template v-if="merge.filterMode !== 'off'">
-                  <textarea v-model="merge.filterText" class="input" rows="3" :placeholder="t('textTools.filterWords')" spellcheck="false" />
-                  <div class="tt-row">
-                    <label class="option-row"><input v-model="merge.filterIgnoreCase" type="checkbox" />{{ t('textTools.ignoreCase') }}</label>
-                    <label class="option-row"><input v-model="merge.filterRegex" type="checkbox" />{{ t('textTools.regex') }}</label>
-                  </div>
-                </template>
+              </div>
+              <div v-if="merge.filterMode !== 'off'" class="tt-sub">
+                <textarea v-model="merge.filterText" class="input" rows="3" :placeholder="t('textTools.filterWords')" :aria-label="t('textTools.filterWords')" spellcheck="false" />
+                <div class="tt-row">
+                  <label class="option-row"><input v-model="merge.filterIgnoreCase" type="checkbox" />{{ t('textTools.ignoreCase') }}</label>
+                  <label class="option-row"><input v-model="merge.filterRegex" type="checkbox" />{{ t('textTools.regex') }}</label>
+                </div>
               </div>
 
-              <div class="stack" style="gap: 6px">
+              <div class="tt-opt">
+                <span>{{ t('textTools.length') }}</span>
+                <p v-if="merge.byLength" class="tt-note">{{ t('textTools.lengthBelow') }}</p>
+                <div v-else class="tt-row">
+                  <input v-model="merge.minLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.min')" :aria-label="t('textTools.min')" />
+                  <span class="muted">–</span>
+                  <input v-model="merge.maxLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.max')" :aria-label="t('textTools.max')" />
+                  <span class="muted">{{ t('textTools.lengthHint') }}</span>
+                </div>
+              </div>
+              <div v-if="hasLength && merge.output === 'one' && !merge.byLength" class="tt-sub">
+                <label class="option-row"><input v-model="merge.lengthRest" type="checkbox" />{{ t('merge.lengthRest') }}</label>
+                <input v-if="merge.lengthRest" v-model="merge.lengthRestName" class="input" :placeholder="lengthRestDefault" :aria-label="t('merge.name')" autocomplete="off" spellcheck="false" />
+                <p v-if="lengthRestOn" class="tt-note">{{ t('merge.lengthRestHint') }}</p>
+              </div>
+
+              <div class="tt-opt">
+                <label for="tt-sort">{{ t('textTools.sort') }}</label>
                 <div class="tt-row">
-                  <label class="label" for="tt-check">{{ t('check.label') }}</label>
-                  <select id="tt-check" v-model="merge.checkFormat" class="select" style="width: auto">
-                    <option value="off">{{ t('check.off') }}</option>
-                    <option v-for="f in FORMATS" :key="f" :value="f">{{ t(`check.format.${f}`) }}</option>
+                  <select id="tt-sort" v-model="merge.sort" class="select">
+                    <option value="none">{{ t('textTools.sortNone') }}</option>
+                    <option value="asc">{{ t('textTools.sortAsc') }}</option>
+                    <option value="desc">{{ t('textTools.sortDesc') }}</option>
+                    <option value="shuffle">{{ t('textTools.sortShuffle') }}</option>
                   </select>
-                  <select v-if="merge.checkFormat !== 'off'" v-model="merge.checkKeep" class="select" style="width: auto" :aria-label="t('check.keep')">
-                    <option value="valid">{{ t('check.keepValid') }}</option>
-                    <option value="invalid">{{ t('check.keepInvalid') }}</option>
+                  <label v-if="merge.sort === 'asc' || merge.sort === 'desc'" class="option-row"><input v-model="merge.sortNumeric" type="checkbox" />{{ t('textTools.sortNumeric') }}</label>
+                </div>
+              </div>
+
+              <div class="tt-opt">
+                <span>{{ t('textTools.wrap') }}</span>
+                <div class="tt-row">
+                  <input v-model="merge.prefix" class="input tt-mid" maxlength="1000" :placeholder="t('textTools.prefix')" :aria-label="t('textTools.prefix')" spellcheck="false" />
+                  <span class="muted">{{ t('textTools.line') }}</span>
+                  <input v-model="merge.suffix" class="input tt-mid" maxlength="1000" :placeholder="t('textTools.suffix')" :aria-label="t('textTools.suffix')" spellcheck="false" />
+                </div>
+              </div>
+
+              <div class="tt-opt">
+                <label for="tt-newline">{{ t('merge.newline') }}</label>
+                <div class="tt-row">
+                  <select id="tt-newline" v-model="merge.newline" class="select">
+                    <option value="lf">{{ t('merge.lf') }}</option>
+                    <option value="crlf">{{ t('merge.crlf') }}</option>
                   </select>
                 </div>
-                <template v-if="merge.checkFormat !== 'off'">
-                  <input v-if="merge.checkFormat === 'regex'" v-model="merge.checkPattern" class="input" :placeholder="t('check.pattern')" spellcheck="false" />
-                  <div class="tt-row">
-                    <label class="option-row"><input v-model="merge.checkWhole" type="checkbox" />{{ t('check.whole') }}</label>
-                    <ColumnPicker v-if="!merge.checkWhole" v-model="merge.checkCols" />
-                  </div>
-                  <span class="hint-text">{{ t('check.hint') }}</span>
-                </template>
               </div>
-
-              <div v-if="!merge.byLength" class="tt-row">
-                <span class="label">{{ t('textTools.length') }}</span>
-                <input v-model="merge.minLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.min')" />
-                <span class="muted">–</span>
-                <input v-model="merge.maxLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.max')" />
-                <span class="muted">{{ t('textTools.chars') }}</span>
-              </div>
-              <div v-if="hasLength && merge.output === 'one' && !merge.byLength" class="tt-row">
-                <label class="option-row"><input v-model="merge.lengthRest" type="checkbox" />{{ t('merge.lengthRest') }}</label>
-                <input v-if="merge.lengthRest" v-model="merge.lengthRestName" class="input" style="width: 240px" :placeholder="lengthRestDefault" :aria-label="t('merge.name')" autocomplete="off" spellcheck="false" />
-              </div>
-              <span v-if="lengthRestOn" class="hint-text">{{ t('merge.lengthRestHint') }}</span>
-
-              <div class="tt-row">
-                <label class="label" for="tt-case">{{ t('textTools.case') }}</label>
-                <select id="tt-case" v-model="merge.case" class="select" style="width: auto">
-                  <option value="none">{{ t('textTools.caseNone') }}</option>
-                  <option value="upper">{{ t('textTools.caseUpper') }}</option>
-                  <option value="lower">{{ t('textTools.caseLower') }}</option>
-                </select>
-              </div>
-
-              <div class="tt-row">
-                <span class="label">{{ t('textTools.wrap') }}</span>
-                <input v-model="merge.prefix" class="input tt-mid" maxlength="1000" :placeholder="t('textTools.prefix')" :aria-label="t('textTools.prefix')" spellcheck="false" />
-                <span class="muted">{{ t('textTools.line') }}</span>
-                <input v-model="merge.suffix" class="input tt-mid" maxlength="1000" :placeholder="t('textTools.suffix')" :aria-label="t('textTools.suffix')" spellcheck="false" />
-              </div>
-
-              <div class="tt-row">
-                <label class="label" for="tt-newline">{{ t('merge.newline') }}</label>
-                <select id="tt-newline" v-model="merge.newline" class="select" style="width: auto">
-                  <option value="lf">{{ t('merge.lf') }}</option>
-                  <option value="crlf">{{ t('merge.crlf') }}</option>
-                </select>
-              </div>
-              <p class="hint-text">{{ t('textTools.order') }}</p>
+              <label v-if="!single && merge.sort === 'none' && merge.output === 'one' && !merge.byLength" class="option-row"><input v-model="merge.headers" type="checkbox" />{{ t('merge.headers') }}</label>
             </div>
           </details>
-          <p v-if="merge.output === 'one'" class="hint-text">{{ t('merge.hint') }}</p>
+
+          <OutputOptions id="tt-merge" :form="merge" :single="single?.name ?? null" :sample="sample" :suffix="t('merge.eachSuffix')" :drops="mergeDrops" :columns="merge.column" />
         </template>
 
         <template v-else-if="tool === 'structure'">
-          <div class="tt-row">
-            <label class="label" for="tt-st-sep">{{ t('textTools.separator') }}</label>
-            <select id="tt-st-sep" v-model="structure.sepChoice" class="select" style="width: auto">
-              <option value="auto">{{ t('structure.auto') }}</option>
-              <option v-for="s in SEPARATORS" :key="s" :value="s">{{ separatorLabel(s) }}</option>
-              <option value="custom">{{ t('textTools.custom') }}</option>
-            </select>
-            <input v-if="structure.sepChoice === 'custom'" v-model="structure.customSep" class="input tt-short" maxlength="20" :aria-label="t('textTools.separator')" @change="detect" />
-            <button type="button" class="btn btn-sm btn-ghost" :disabled="detecting" @click="detect">{{ detecting ? t('structure.detecting') : t('structure.again') }}</button>
-          </div>
-          <div v-if="detectError" class="error-text" role="alert">{{ detectError }}</div>
-          <div v-else-if="detected" class="stack" style="gap: 6px">
-            <p v-if="detected.found" class="tt-found">
-              {{ t('structure.found', { sep: sepName(detected.separator), n: detected.columns, matching: formatCount(detected.matching), lines: formatCount(detected.lines), pct: pct(detected.share) }) }}
-            </p>
-            <p v-else class="error-text" role="alert">
-              {{ detected.unsure ? t('structure.unsure', { sep: sepName(detected.separator), n: detected.columns, pct: pct(detected.share) }) : detected.separator ? t('structure.notFound', { sep: sepName(detected.separator), n: detected.columns, pct: pct(detected.share) }) : t('structure.nothing') }}
-            </p>
-            <div v-if="detected.samples.length" class="table-wrap">
-              <table class="table tt-sample">
-                <thead><tr><th v-for="(type, i) in detected.types" :key="i">
-                  <label v-if="pickColumns" class="tt-pick">
-                    <input type="checkbox" :checked="outColumns.includes(i + 1)" :disabled="outColumns.length === 1 && outColumns[0] === i + 1" @change="toggleColumn(i + 1)" />{{ t('structure.column', { n: i + 1 }) }} · {{ t(`structure.type.${type}` as Key) }}
-                  </label>
-                  <template v-else>{{ t('structure.column', { n: i + 1 }) }} · {{ t(`structure.type.${type}` as Key) }}</template>
-                </th></tr></thead>
-                <tbody><tr v-for="(row, r) in detected.samples" :key="r"><td v-for="(cell, i) in row" :key="i" class="ellipsis" :class="{ 'tt-off': pickColumns && !outColumns.includes(i + 1) }">{{ cell }}</td></tr></tbody>
-              </table>
-            </div>
-            <span v-if="pickColumns" class="hint-text">{{ t('structure.pickHint') }}</span>
-          </div>
-          <template v-if="detected?.found">
-            <fieldset class="choice">
-              <legend class="label">{{ t('structure.mode') }}</legend>
-              <label><input v-model="structure.mode" type="radio" value="keep" />{{ t('structure.keep', { n: detected.columns }) }}</label>
-              <label><input v-model="structure.mode" type="radio" value="drop" />{{ t('structure.drop', { n: detected.columns }) }}</label>
-            </fieldset>
-            <label class="option-row"><input v-model="structure.typed" type="checkbox" />{{ t('structure.typed') }}</label>
-            <div v-if="structure.mode === 'keep'" class="field">
-              <span class="label">{{ t('structure.outCols') }}</span>
-              <div class="tt-row tt-cols">
-                <select v-for="(n, i) in columnSlots" :key="`${i}-${n}`" class="select" :value="n" :aria-label="t('structure.outNth', { n: i + 1 })" @change="setSlot(i, $event)">
-                  <option :value="0">{{ t(columnSlots.length === 1 ? 'structure.outColsPlaceholder' : 'structure.outRemove') }}</option>
-                  <option v-for="c in freeColumns(n)" :key="c" :value="c">{{ columnLabel(c) }}</option>
-                </select>
-                <select v-if="freeColumns().length" key="add" class="select" :value="0" :aria-label="t('structure.outNth', { n: columnSlots.length + 1 })" @change="setSlot(columnSlots.length, $event)">
-                  <option :value="0">{{ t(columnSlots.length ? 'structure.outAdd' : 'structure.outColsPlaceholder') }}</option>
-                  <option v-for="c in freeColumns()" :key="c" :value="c">{{ columnLabel(c) }}</option>
-                </select>
-              </div>
-              <span class="hint">{{ t('structure.outColsHint') }}</span>
-            </div>
-            <label class="option-row"><input v-model="structure.dedupe" type="checkbox" />{{ t('merge.dedupe') }}</label>
-            <fieldset class="choice">
-              <legend class="label">{{ t('merge.output') }}</legend>
-              <label><input v-model="structure.output" type="radio" value="one" />{{ single ? t('merge.outputCopy') : t('merge.outputOne') }}</label>
-              <label v-if="!single"><input v-model="structure.output" type="radio" value="new" />{{ t('merge.outputEach') }}</label>
-              <label><input v-model="structure.output" type="radio" value="replace" />{{ single ? t('merge.outputReplaceOne') : t('merge.outputReplace') }}</label>
-            </fieldset>
-            <div v-if="structure.output === 'one'" class="field">
-              <label for="tt-st-name">{{ t('merge.name') }}</label>
-              <input id="tt-st-name" v-model="structure.name" class="input" autocomplete="off" spellcheck="false" />
-            </div>
-            <p v-else-if="!structure.byLength" class="hint-text">{{ t(structure.output === 'new' ? 'merge.eachHint' : 'merge.replaceHint', { suffix: t('structure.suffix') }) }}</p>
-            <label class="option-row"><input v-model="structure.byLength" type="checkbox" />{{ t('merge.byLength') }}</label>
-            <div v-if="structure.byLength" class="stack" style="gap: 6px; padding-left: 24px">
+          <section class="tt-group">
+            <h3>{{ t('structure.stepDetect') }}</h3>
+            <div class="tt-opt">
+              <label for="tt-st-sep">{{ t('textTools.separator') }}</label>
               <div class="tt-row">
-                <span class="label">{{ t('merge.byLengthRange') }}</span>
-                <input v-model="structure.minLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.min')" :aria-label="t('textTools.min')" />
-                <span class="muted">–</span>
-                <input v-model="structure.maxLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.max')" :aria-label="t('textTools.max')" />
-                <span class="muted">{{ t('textTools.chars') }}</span>
+                <select id="tt-st-sep" v-model="structure.sepChoice" class="select">
+                  <option value="auto">{{ t('structure.auto') }}</option>
+                  <option v-for="s in SEPARATORS" :key="s" :value="s">{{ separatorOption(s) }}</option>
+                  <option value="custom">{{ t('textTools.customSeparator') }}</option>
+                </select>
+                <input v-if="structure.sepChoice === 'custom'" v-model="structure.customSep" class="input tt-short" maxlength="20" :placeholder="t('textTools.separator')" :aria-label="t('textTools.separator')" @change="detect" />
+                <button type="button" class="btn btn-sm btn-ghost" :disabled="detecting" @click="detect">{{ detecting ? t('structure.detecting') : t('structure.again') }}</button>
               </div>
-              <span v-if="byLengthProblem(structure)" class="error-text" role="alert">{{ byLengthProblem(structure) }}</span>
-              <span class="hint-text" style="margin: 0">{{ t(structure.output === 'one' ? 'merge.byLengthHint' : 'merge.byLengthEachHint', byLengthNames(structure)) }}</span>
             </div>
-            <span v-if="structure.byLength && structure.mode === 'keep' && structure.outCols" class="hint-text">{{ t('structure.byLengthCols') }}</span>
-            <label v-if="structure.output === 'one'" class="option-row"><input v-model="structure.trashSources" type="checkbox" />{{ t('merge.trashSources') }}</label>
-            <span v-if="structure.output === 'one' && structure.trashSources" class="hint-text">{{ t('merge.trashSourcesHint') }}</span>
+            <div v-if="detectError" class="error-text" role="alert">{{ detectError }}</div>
+            <template v-else-if="detected">
+              <p v-if="detected.found" class="tt-found">
+                {{ t('structure.found', { sep: sepName(detected.separator), n: detected.columns, matching: formatCount(detected.matching), lines: formatCount(detected.lines), pct: pct(detected.share) }) }}
+              </p>
+              <p v-else class="error-text" role="alert">
+                {{ detected.unsure ? t('structure.unsure', { sep: sepName(detected.separator), n: detected.columns, pct: pct(detected.share) }) : detected.separator ? t('structure.notFound', { sep: sepName(detected.separator), n: detected.columns, pct: pct(detected.share) }) : t('structure.nothing') }}
+              </p>
+              <div v-if="detected.samples.length" class="table-wrap">
+                <table class="table tt-sample">
+                  <thead><tr><th v-for="(type, i) in detected.types" :key="i">
+                    <label v-if="pickColumns" class="tt-pick">
+                      <input type="checkbox" :checked="outColumns.includes(i + 1)" :disabled="outColumns.length === 1 && outColumns[0] === i + 1" @change="toggleColumn(i + 1)" />{{ t('structure.column', { n: i + 1 }) }} · {{ t(`structure.type.${type}` as Key) }}
+                    </label>
+                    <template v-else>{{ t('structure.column', { n: i + 1 }) }} · {{ t(`structure.type.${type}` as Key) }}</template>
+                  </th></tr></thead>
+                  <tbody><tr v-for="(row, r) in detected.samples" :key="r"><td v-for="(cell, i) in row" :key="i" class="ellipsis" :class="{ 'tt-off': pickColumns && !outColumns.includes(i + 1) }">{{ cell }}</td></tr></tbody>
+                </table>
+              </div>
+              <p v-if="pickColumns" class="tt-note">{{ t('structure.pickHint') }}</p>
+            </template>
+          </section>
+          <template v-if="detected?.found">
+            <section class="tt-group">
+              <h3 id="tt-st-lines">{{ t('structure.stepLines') }}</h3>
+              <div class="tt-choices" role="radiogroup" aria-labelledby="tt-st-lines">
+                <label class="tt-check"><input v-model="structure.mode" type="radio" name="tt-st-mode" value="keep" /><span>{{ t('structure.keep', { n: detected.columns }) }}<small>{{ t('structure.keepHint') }}</small></span></label>
+                <label class="tt-check"><input v-model="structure.mode" type="radio" name="tt-st-mode" value="drop" /><span>{{ t('structure.drop', { n: detected.columns }) }}<small>{{ t('structure.dropHint') }}</small></span></label>
+              </div>
+              <div v-if="structure.mode === 'keep'" class="tt-opt">
+                <span>{{ t('structure.outCols') }}</span>
+                <div class="tt-row tt-cols">
+                  <select v-for="(n, i) in columnSlots" :key="`${i}-${n}`" class="select" :value="n" :aria-label="t('structure.outNth', { n: i + 1 })" @change="setSlot(i, $event)">
+                    <option :value="0">{{ t(columnSlots.length === 1 ? 'structure.outColsPlaceholder' : 'structure.outRemove') }}</option>
+                    <option v-for="c in freeColumns(n)" :key="c" :value="c">{{ columnLabel(c) }}</option>
+                  </select>
+                  <select v-if="freeColumns().length" key="add" class="select" :value="0" :aria-label="t('structure.outNth', { n: columnSlots.length + 1 })" @change="setSlot(columnSlots.length, $event)">
+                    <option :value="0">{{ t(columnSlots.length ? 'structure.outAdd' : 'structure.outColsPlaceholder') }}</option>
+                    <option v-for="c in freeColumns()" :key="c" :value="c">{{ columnLabel(c) }}</option>
+                  </select>
+                </div>
+              </div>
+              <p v-if="structure.mode === 'keep' && columnSlots.length" class="tt-note tt-under">{{ t('structure.outColsHint') }}</p>
+              <label v-if="typeNames || structure.typed" class="tt-check"><input v-model="structure.typed" type="checkbox" /><span>{{ t('structure.typed') }}<small v-if="typeNames">{{ typeNames }}</small></span></label>
+              <label class="option-row"><input v-model="structure.dedupe" type="checkbox" />{{ t('merge.dedupe') }}</label>
+            </section>
+            <OutputOptions id="tt-st" :form="structure" :single="single?.name ?? null" :sample="sample" :suffix="t('structure.suffix')" drops :columns="structure.mode === 'keep' && !!structure.outCols" />
           </template>
-          <p class="hint-text">{{ t('structure.hint') }}</p>
         </template>
 
         <template v-else-if="tool === 'split'">
@@ -959,6 +964,7 @@ const title = computed(() => {
       </form>
     </div>
     <template #footer>
+      <span v-if="blocked" class="tt-blocked" role="status">{{ blocked }}</span>
       <button class="btn" type="button" @click="emit('close')">{{ t(tool === 'stats' && statsResult ? 'common.close' : 'common.cancel') }}</button>
       <button class="btn btn-primary" type="submit" form="text-tools-form" :disabled="!canStart">
         {{ t(tool === 'stats' ? (statsResult ? 'stats.again' : 'stats.start') : 'merge.start') }}

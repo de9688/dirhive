@@ -470,6 +470,31 @@ svg[class*='type-'] { color: var(--type); }
 .tt-more { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; }
 .tt-more > summary { cursor: pointer; font-size: 14px; font-weight: 500; }
 .tt-more[open] > summary { margin-bottom: 10px; }
+.tt-group { display: flex; flex-direction: column; gap: 10px; padding-top: 14px; border-top: 1px solid var(--border); }
+.tt-group h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.tt-opt { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 4px 12px; align-items: start; }
+.tt-opt > :first-child { padding-top: 8px; font-size: 13px; font-weight: 500; color: var(--muted); }
+.tt-opt .select { width: auto; max-width: 100%; }
+.tt-sub .select { width: auto; max-width: 100%; }
+.tt-opt > .tt-note { padding-top: 7px; }
+.tt-sub { display: flex; flex-direction: column; gap: 8px; margin-left: 24px; }
+.tt-more .tt-sub, .tt-note.tt-under { margin-left: 104px; }
+.tt-choices { display: flex; flex-direction: column; gap: 8px; }
+.tt-check { display: flex; align-items: flex-start; gap: 8px; font-size: 14px; cursor: pointer; }
+.tt-check input { flex: none; margin: 4px 0 0; width: 15px; }
+.tt-tabs { flex-wrap: wrap; align-self: flex-start; max-width: 100%; }
+.tt-check small { display: block; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.tt-note { margin: 0; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.tt-warn { margin: 0; padding: 8px 10px; border-radius: var(--radius); font-size: 13px; background: var(--accent-soft); color: var(--accent-strong); }
+.tt-group .error-text { margin: 0; }
+.tt-group .input.invalid { border-color: var(--danger); }
+.tt-more > summary .muted { margin-left: 8px; font-size: 13px; font-weight: 400; }
+.tt-blocked { margin-right: auto; align-self: center; font-size: 13px; color: var(--muted); }
+@media (max-width: 560px) {
+  .tt-opt { grid-template-columns: minmax(0, 1fr); }
+  .tt-opt > :first-child { padding-top: 0; }
+  .tt-more .tt-sub, .tt-note.tt-under { margin-left: 0; }
+}
 .tt-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .tt-stats > div { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); }
 .tt-found { margin: 0; padding: 8px 10px; border-radius: var(--radius); background: var(--success-soft); color: var(--success); }
