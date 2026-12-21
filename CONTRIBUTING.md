@@ -30,7 +30,8 @@ cd web && npm run dev
 
 ## Checks
 
-Run these before sending a pull request; CI runs the same:
+Run these before sending a pull request; CI runs the same on Python 3.12, and on every
+supported version before a release:
 
 ```bash
 ruff check .

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Publish a release when a tag like v0.1.0 is pushed: Python package to PyPI (trusted
-# publishing, set up once on pypi.org for this repository and the "pypi" environment),
-# image to the GitHub container registry, and a GitHub release with the changelog entry.
+# Publish a release when a tag like v0.1.0 is pushed, once the checks pass on every
+# supported Python version: Python package to PyPI (trusted publishing, set up once on
+# pypi.org for this repository and the "pypi" environment), image to the GitHub container
+# registry, and a GitHub release with the changelog entry.
 name: Release
 
 on:
@@ -12,7 +13,13 @@ permissions:
   contents: read
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+    with:
+      python: '["3.11", "3.12", "3.13"]'
+
   build:
+    needs: checks
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
