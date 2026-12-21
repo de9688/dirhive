@@ -5,7 +5,7 @@ import { t } from '../i18n'
 
 export interface Columns { separator: string; fields: string }
 
-const SEPARATORS = [':', '----', '\t', ',', ';', '|', ' ']
+const SEPARATORS = [':', '：', '----', '\t', ',', '，', ';', '；', '|', ' ']
 const label = (s: string) => (s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
 const model = defineModel<Columns>({ required: true })
 defineProps<{ name?: string }>()

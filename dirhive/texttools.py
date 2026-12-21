@@ -1129,7 +1129,7 @@ def count_lines(ctx: JobContext, params: dict) -> dict:
 
 DETECT_LINES = 5000  # lines read to find the structure
 DETECT_BYTES = 8 * 1024 * 1024
-DETECT_SEPARATORS = ("----", "|", "\t", ";", ",", ":", " ")
+DETECT_SEPARATORS = ("----", "|", "\t", ";", "；", ",", "，", ":", "：", " ")
 DETECT_SHARE = 0.6  # lines that must have the structure for it to count as found
 # When every column is plain text (words of a sentence look like that too), found on its
 # own only with this many; never with spaces, which any sentence has.

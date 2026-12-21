@@ -134,6 +134,20 @@ def test_detect_colon_url_user_pass(client, box):
     assert d["types"][0] in ("address", "url") and d["samples"][0] == ["https://a.com/login", "alice", "pw1"]
 
 
+def test_detect_fullwidth_separators(client, box):
+    c, loc = client
+    # Chinese text commonly uses full-width punctuation; it is found like its ASCII twin.
+    (box / "colon.txt").write_text("".join(f"姓名{i}：值{i}\n" for i in range(12)))
+    d = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["colon.txt"]}).json()
+    assert (d["found"], d["separator"], d["columns"]) == (True, "：", 2), d
+    (box / "comma.txt").write_text("".join(f"甲{i}，乙{i}，丙{i}\n" for i in range(12)))
+    d = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["comma.txt"]}).json()
+    assert (d["found"], d["separator"], d["columns"]) == (True, "，", 3), d
+    (box / "semi.txt").write_text("".join(f"a{i}；b{i}；c{i}\n" for i in range(12)))
+    d = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["semi.txt"]}).json()
+    assert (d["found"], d["separator"], d["columns"]) == (True, "；", 3), d
+
+
 def test_extract_password_column_from_ulp(client, db, settings, box):
     c, loc = client
     (box / "ulp.txt").write_text("\n".join(ULP) + "\n")
