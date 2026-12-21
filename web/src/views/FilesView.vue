@@ -6,6 +6,7 @@ import { api, ApiError, downloadUrl, zipUrl } from '../api'
 import { favoriteOf, loadFavorites, recordOpened, toggleFavorite } from '../bookmarks'
 import BatchRenameDialog from '../components/BatchRenameDialog.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
+import ContextMenu, { type MenuItem } from '../components/ContextMenu.vue'
 import FolderPicker, { type Conflict } from '../components/FolderPicker.vue'
 import ArchiveModal from '../components/ArchiveModal.vue'
 import ArchiveCleanDialog, { type CleanOptions } from '../components/ArchiveCleanDialog.vue'
@@ -91,6 +92,8 @@ const dialog = ref<Dialog>(null)
 // The entry being renamed is fixed when the dialog opens: the selection changes under it.
 const renaming = ref<Entry | null>(null)
 const dragging = ref(false)
+// The right-click menu: where it opened, and on which entry.
+const menu = ref<{ x: number; y: number; entry: Entry } | null>(null)
 const scroller = ref<HTMLElement | null>(null)
 const sentinel = ref<HTMLElement | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -196,6 +199,7 @@ async function reveal(gen: number) {
 
 function reset() {
   selected.value = new Set()
+  menu.value = null
   previewing.value = null
   lastClicked = -1
   shown.value = SHOW_STEP
@@ -302,7 +306,7 @@ async function selectByType(value: string) {
 function onKey(event: KeyboardEvent) {
   const target = event.target as HTMLElement
   // Typing in a text field is not a command; a ticked checkbox keeps focus, and that is fine.
-  if (dialog.value || editing.value || previewing.value !== null || archiveOpen.value || extracting.value || cleaning.value || merging.value || packing.value || adding.value || converting.value || pickingByType.value || archiveRemove.value || archiveRename.value || target.closest('input:not([type=checkbox]), textarea, select, [contenteditable]')) return
+  if (menu.value || dialog.value || editing.value || previewing.value !== null || archiveOpen.value || extracting.value || cleaning.value || merging.value || packing.value || adding.value || converting.value || pickingByType.value || archiveRemove.value || archiveRename.value || target.closest('input:not([type=checkbox]), textarea, select, [contenteditable]')) return
   if (event.key === 'Escape') selected.value = new Set()
   else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a' && items.value.length && !complete.value) event.preventDefault()
   else if (!complete.value) return
@@ -313,6 +317,78 @@ function onKey(event: KeyboardEvent) {
     event.preventDefault()
     selected.value = new Set(items.value.map((e) => e.path))
   }
+}
+
+// -- the right-click menu -------------------------------------------------------------
+
+/** A right click (or the menu key) on a row or tile: the selection bar's actions at the pointer.
+ * An entry that is not ticked becomes the selection on its own, as in a desktop file manager;
+ * a ticked one keeps the selection. With Shift the browser's own menu shows instead. */
+function openMenu(event: MouseEvent, entry: Entry, index: number) {
+  if (event.shiftKey) return
+  event.preventDefault()
+  if (complete.value && !selected.value.has(entry.path)) {
+    selected.value = new Set([entry.path])
+    lastClicked = index
+  }
+  let { clientX: x, clientY: y } = event
+  if (!x && !y) {
+    // From the keyboard: under the row, where its name starts.
+    const box = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    x = box.left + 40
+    y = box.bottom
+  }
+  menu.value = { x, y, entry }
+}
+
+const menuItems = computed<MenuItem[]>(() => {
+  const entry = menu.value?.entry
+  if (!entry) return []
+  const openable = entry.kind === 'dir' || entry.kind === 'file'
+  const open: MenuItem = { key: 'open', label: t('files.open'), icon: entry.kind === 'dir' ? 'folder' : 'file' }
+  // Nothing can be ticked until the whole folder is in (see "complete"): only open it.
+  if (!complete.value) return [...(openable ? [open] : []), { key: 'loading', label: t('files.stillLoading'), disabled: true }]
+  const one = single.value
+  const out: MenuItem[] = []
+  if (one && openable) out.push(open)
+  if (one && one.preview === 'text' && canWrite.value) out.push({ key: 'edit', label: t('editor.edit'), icon: 'edit' })
+  out.push(one && one.kind === 'file'
+    ? { key: 'download', label: t('files.download'), icon: 'download' }
+    : { key: 'zip', label: t('files.downloadZip'), icon: 'download' })
+  if (one && openable && location.value?.sharing) out.push({ key: 'share', label: t('share.button'), icon: 'share' })
+  if (one && openable) {
+    out.push({ key: 'star', label: t(starredHere.value.has(one.path) ? 'favorites.unstar' : 'favorites.star'), icon: 'star' })
+  }
+  const changes: MenuItem[] = []
+  if (canCopy.value) changes.push({ key: 'copy', label: t('files.copyTo'), icon: 'copy' })
+  if (canWrite.value) {
+    changes.push(one
+      ? { key: 'rename', label: t('files.rename'), icon: 'rename' }
+      : { key: 'batchRename', label: t('files.batchRename'), icon: 'rename' })
+    changes.push({ key: 'move', label: t('files.moveTo'), icon: 'move' })
+  }
+  if (changes.length) out.push({ key: 'sep-changes', label: '', divider: true }, ...changes)
+  if (canWrite.value) out.push({ key: 'sep-trash', label: '', divider: true }, { key: 'trash', label: t('files.trash'), icon: 'trash', danger: true })
+  return out
+})
+
+const menuHeading = computed(() => (complete.value && selected.value.size > 1 ? t('files.selected', { n: selected.value.size }) : ''))
+
+function pickMenu(key: string) {
+  const entry = menu.value?.entry
+  menu.value = null
+  if (!entry) return
+  const one = single.value
+  if (key === 'open') {
+    if (entry.kind === 'dir') void router.push(folderRoute(entry))
+    else show(entry)
+  } else if (key === 'edit' && one) edit(one)
+  else if (key === 'download' && one) download(one)
+  else if (key === 'zip') downloadZip()
+  else if (key === 'share' && one) sharing.value = one
+  else if (key === 'star' && one) void star(one.path)
+  else if (key === 'rename' && one) openRename()
+  else if (key === 'copy' || key === 'batchRename' || key === 'move' || key === 'trash') dialog.value = key
 }
 
 // -- operations ---------------------------------------------------------------------
@@ -1029,9 +1105,10 @@ function goUp() {
           v-for="(entry, index) in visible"
           :key="entry.id"
           class="tile"
-          :class="{ selected: selected.has(entry.path) }"
+          :class="{ selected: selected.has(entry.path), 'menu-open': menu?.entry.path === entry.path }"
           :data-name="entry.name"
           @click="openTile($event, entry, index)"
+          @contextmenu="openMenu($event, entry, index)"
         >
           <input type="checkbox" class="tile-check" :checked="selected.has(entry.path)" :disabled="!complete" :aria-label="entry.name" @click="toggle(entry, index, $event)" />
           <div class="tile-art"><FileIcon :entry="entry" :location-id="locationId" :size="entry.thumb ? 150 : 44" /></div>
@@ -1064,7 +1141,13 @@ function goUp() {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="(entry, index) in visible" :key="entry.id" :class="{ selected: selected.has(entry.path) }" :data-name="entry.name">
+          <tr
+            v-for="(entry, index) in visible"
+            :key="entry.id"
+            :class="{ selected: selected.has(entry.path), 'menu-open': menu?.entry.path === entry.path }"
+            :data-name="entry.name"
+            @contextmenu="openMenu($event, entry, index)"
+          >
             <td class="col-check">
               <input type="checkbox" :checked="selected.has(entry.path)" :disabled="!complete" :aria-label="entry.name" @click="toggle(entry, index, $event)" />
             </td>
@@ -1257,6 +1340,16 @@ function goUp() {
     :is-dir="sharing.kind === 'dir'"
     :can-write="canWrite"
     @close="sharing = null"
+  />
+  <ContextMenu
+    v-if="menu"
+    :x="menu.x"
+    :y="menu.y"
+    :items="menuItems"
+    :label="t('files.menu', { name: menu.entry.name })"
+    :heading="menuHeading"
+    @pick="pickMenu"
+    @close="menu = null"
   />
   <div v-if="dragging" class="sr-only" aria-live="polite">{{ t('files.dropHere') }}</div>
 </template>
