@@ -113,21 +113,24 @@ const lengthRestDefault = computed(() => {
 const lengthRestName = computed(() => merge.lengthRestName.trim() || lengthRestDefault.value)
 const lengthRestOn = computed(() => merge.lengthRest && hasLength.value && merge.output === 'one' && !merge.byLength)
 const MAX_SPAN = 100 // as the server: every file on its own needs a length range, at most this wide
+/** The settings of the merge or of the structure tool that a file per length needs. */
+interface ByLength { byLength: boolean; minLength: string | number; maxLength: string | number; output: string; name: string }
 /** What is wrong with the length range for a file per length, or ''. */
-const byLengthProblem = computed(() => {
-  if (!merge.byLength) return ''
-  const [low, high] = [lengthOf(merge.minLength), lengthOf(merge.maxLength)]
+function byLengthProblem(form: ByLength): string {
+  if (!form.byLength) return ''
+  const [low, high] = [lengthOf(form.minLength), lengthOf(form.maxLength)]
   if (low !== null && high !== null && low > high) return t('merge.byLengthOrder')
-  if (merge.output !== 'one' && (low === null || high === null || high - low > MAX_SPAN)) return t('merge.byLengthNeedsRange', { n: MAX_SPAN })
+  if (form.output !== 'one' && (low === null || high === null || high - low > MAX_SPAN)) return t('merge.byLengthNeedsRange', { n: MAX_SPAN })
   return ''
-})
-const byLengthNames = computed(() => {
-  const name = merge.output === 'one' ? merge.name.trim() : (single.value?.name ?? 'a.txt')
+}
+function byLengthNames(form: ByLength) {
+  const name = form.output === 'one' ? form.name.trim() : (single.value?.name ?? 'a.txt')
   const dot = name.lastIndexOf('.')
   const [base, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, '']
-  const low = lengthOf(merge.minLength) ?? 8
+  const low = lengthOf(form.minLength) ?? 8
   return { one: base + LENGTH_SUFFIX.value.replace('{n}', String(low)) + ext, other: base + t('merge.otherSuffix') + ext }
-})
+}
+const byLengthBody = () => ({ by_length: true, length_suffix: LENGTH_SUFFIX.value, other_suffix: t('merge.otherSuffix'), headers: false })
 
 function mergeBody(): Record<string, unknown> {
   const exts = words(merge.extText)
@@ -144,7 +147,7 @@ function mergeBody(): Record<string, unknown> {
   if (merge.dedupe && merge.byKey) body.dedupe_key = { separator: merge.keySeparator, fields: merge.keyFields.trim() || '1' }
   body.keep = merge.keep
   if (merge.output === 'one' && merge.trashSources) body.trash_sources = true
-  if (merge.byLength) Object.assign(body, { by_length: true, length_suffix: LENGTH_SUFFIX.value, other_suffix: t('merge.otherSuffix'), headers: false })
+  if (merge.byLength) Object.assign(body, byLengthBody())
   if (lengthRestOn.value) body.length_rest = lengthRestName.value
   if (merge.output !== 'one') Object.assign(body, { each: true, each_mode: merge.output, name_suffix: t('merge.eachSuffix') })
   if (merge.checkFormat !== 'off') {
@@ -182,7 +185,8 @@ interface Detected {
   samples: string[][]; types: string[]; candidates: { separator: string; columns: number; share: number }[]
 }
 const structure = reactive({
-  sepChoice: 'auto', customSep: '', mode: 'keep' as 'keep' | 'drop', outCols: '', trashSources: false, typed: false, dedupe: false,
+  sepChoice: 'auto', customSep: '', mode: 'keep' as 'keep' | 'drop', outCols: '', trashSources: false,
+  byLength: false, minLength: '' as string | number, maxLength: '' as string | number, typed: false, dedupe: false,
   output: 'one' as 'one' | 'new' | 'replace',
   name: single.value ? t('structure.nameOne', { name: stem(single.value.name) }) : t('structure.name'),
 })
@@ -270,6 +274,7 @@ function structureBody(): Record<string, unknown> {
     structure: { separator: d.separator, columns: d.columns, mode: structure.mode, types: structure.typed ? d.types : [] },
   }
   if (structure.mode === 'keep' && structure.outCols.trim()) body.column = { separator: d.separator, fields: structure.outCols.trim() }
+  if (structure.byLength) Object.assign(body, byLengthBody(), { min_length: lengthOf(structure.minLength), max_length: lengthOf(structure.maxLength) })
   if (structure.output === 'one' && structure.trashSources) body.trash_sources = true
   if (structure.output !== 'one') Object.assign(body, { each: true, each_mode: structure.output, name_suffix: t('structure.suffix') })
   return body
@@ -345,10 +350,10 @@ const statsResult = computed(() => (statsJob.value?.state === 'succeeded' ? stat
 const canStart = computed(() => {
   if (busy.value) return false
   if (tool.value === 'structure') {
-    return !detecting.value && !!detected.value?.found && (structure.output !== 'one' || !badName(structure.name))
+    return !detecting.value && !!detected.value?.found && !byLengthProblem(structure) && (structure.output !== 'one' || !badName(structure.name))
   }
   if (tool.value === 'merge' && merge.checkFormat === 'regex' && !merge.checkPattern) return false
-  if (tool.value === 'merge' && byLengthProblem.value) return false
+  if (tool.value === 'merge' && byLengthProblem(merge)) return false
   if (tool.value === 'merge' && lengthRestOn.value && (badName(lengthRestName.value) || lengthRestName.value === merge.name.trim())) return false
   if (tool.value === 'merge') return (merge.output !== 'one' || !badName(merge.name)) && (!merge.column || !!separator.value)
   if (tool.value === 'split') {
@@ -561,8 +566,8 @@ const title = computed(() => {
               <input v-model="merge.maxLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.max')" :aria-label="t('textTools.max')" />
               <span class="muted">{{ t('textTools.chars') }}</span>
             </div>
-            <span v-if="byLengthProblem" class="error-text" role="alert">{{ byLengthProblem }}</span>
-            <span class="hint-text" style="margin: 0">{{ t(merge.output === 'one' ? 'merge.byLengthHint' : 'merge.byLengthEachHint', byLengthNames) }}</span>
+            <span v-if="byLengthProblem(merge)" class="error-text" role="alert">{{ byLengthProblem(merge) }}</span>
+            <span class="hint-text" style="margin: 0">{{ t(merge.output === 'one' ? 'merge.byLengthHint' : 'merge.byLengthEachHint', byLengthNames(merge)) }}</span>
           </div>
           <label v-if="merge.output === 'one'" class="option-row"><input v-model="merge.trashSources" type="checkbox" />{{ t('merge.trashSources') }}</label>
           <span v-if="merge.output === 'one' && merge.trashSources" class="hint-text">{{ t('merge.trashSourcesHint') }}</span>
@@ -776,7 +781,20 @@ const title = computed(() => {
               <label for="tt-st-name">{{ t('merge.name') }}</label>
               <input id="tt-st-name" v-model="structure.name" class="input" autocomplete="off" spellcheck="false" />
             </div>
-            <p v-else class="hint-text">{{ t(structure.output === 'new' ? 'merge.eachHint' : 'merge.replaceHint', { suffix: t('structure.suffix') }) }}</p>
+            <p v-else-if="!structure.byLength" class="hint-text">{{ t(structure.output === 'new' ? 'merge.eachHint' : 'merge.replaceHint', { suffix: t('structure.suffix') }) }}</p>
+            <label class="option-row"><input v-model="structure.byLength" type="checkbox" />{{ t('merge.byLength') }}</label>
+            <div v-if="structure.byLength" class="stack" style="gap: 6px; padding-left: 24px">
+              <div class="tt-row">
+                <span class="label">{{ t('merge.byLengthRange') }}</span>
+                <input v-model="structure.minLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.min')" :aria-label="t('textTools.min')" />
+                <span class="muted">–</span>
+                <input v-model="structure.maxLength" type="number" min="0" class="input tt-short" :placeholder="t('textTools.max')" :aria-label="t('textTools.max')" />
+                <span class="muted">{{ t('textTools.chars') }}</span>
+              </div>
+              <span v-if="byLengthProblem(structure)" class="error-text" role="alert">{{ byLengthProblem(structure) }}</span>
+              <span class="hint-text" style="margin: 0">{{ t(structure.output === 'one' ? 'merge.byLengthHint' : 'merge.byLengthEachHint', byLengthNames(structure)) }}</span>
+            </div>
+            <span v-if="structure.byLength && structure.mode === 'keep' && structure.outCols" class="hint-text">{{ t('structure.byLengthCols') }}</span>
             <label v-if="structure.output === 'one'" class="option-row"><input v-model="structure.trashSources" type="checkbox" />{{ t('merge.trashSources') }}</label>
             <span v-if="structure.output === 'one' && structure.trashSources" class="hint-text">{{ t('merge.trashSourcesHint') }}</span>
           </template>
