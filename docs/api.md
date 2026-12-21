@@ -543,7 +543,7 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
   `length_suffix` (default `-{n}`, `{n}` the length) + the extension. The lines outside
   `min_length`..`max_length` are not dropped but go together to a file with `other_suffix`
   (default `-other`), as do the lengths with the fewest lines beyond 200 files. Prefix and
-  suffix do not count. Not with `length_rest`; `headers` are left out. The result has
+  suffix do not count; with `column` it is the length of the columns kept. Not with `length_rest`; `headers` are left out. The result has
   `lengths`: [length or null, file, lines]. With `each` every file makes its own set
   (`length_files` in all); both lengths are needed then, at most 100 apart.
 - `trash_sources`: once the new file is written, move the files merged to the trash (not

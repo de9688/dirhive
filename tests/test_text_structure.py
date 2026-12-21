@@ -93,3 +93,15 @@ def test_structure_refusals(client):
                 {"separator": "|", "columns": 2, "types": ["zip"]}):
         r = c.post(f"/api/locations/{loc}/text/merge", json={"paths": ["a.txt"], "name": "x.txt", "structure": bad})
         assert r.status_code == 422, bad
+
+
+def test_a_file_for_each_length_of_a_column(client, db, settings, box):
+    c, loc = client
+    rows = ["a.com|u1|12345678", "b.com|u2|123456789", "junk", "c.com|u3|87654321", "d.com|u4|1", "e.com|u5|12345678"]
+    (box / "p.txt").write_text("\n".join(rows) + "\n")
+    body = {"paths": ["p.txt"], "name": "pw.txt", "structure": {"separator": "|", "columns": 3}, "by_length": True,
+            "column": {"separator": "|", "fields": "3"}, "min_length": 8, "max_length": 9, "dedupe": True}
+    r = _job(c, db, settings, loc, "merge", **body)["result"]
+    assert r["lengths"] == [[8, "pw-8.txt", 2], [9, "pw-9.txt", 1], [None, "pw-other.txt", 1]]
+    assert (box / "pw-8.txt").read_text() == "12345678\n87654321\n"
+    assert (r["structure"], r["duplicates"]) == (1, 1)

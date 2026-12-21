@@ -35,7 +35,7 @@ upgrades the database).
 
 ### Archives and text files
 
-- Merging, or tidying each file, can write a file for each line length (`by_length`), such
+- Merging, tidying each file, and extracting by structure can write a file for each line length (`by_length`), such
   as "merged-8 chars.txt" and "merged-9 chars.txt", with the lines outside a range together
   in one more file.
 - Merging, and extracting by structure into one file, can move the original files to the
