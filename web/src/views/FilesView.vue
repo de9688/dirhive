@@ -480,7 +480,8 @@ async function star(itemPath: string) {
 /** Moving and trashing are done while the request waits, at most BATCH items a request:
  * a bigger selection is sent in parts, one after the other. */
 const BATCH = 1000
-/** Copying is a background job, of at most this many items. */
+/** Copying is a background job, of at most this many items: a bigger selection is sent
+ * as several jobs, one after the other. */
 const COPY_MAX = 10_000
 
 function inBatches<T>(items: T[]): T[][] {
@@ -515,16 +516,29 @@ async function move(target: string, targetLocationId: number) {
 
 async function copy(target: string, targetLocationId: number, onConflict: Conflict) {
   const paths = [...selected.value]
-  if (paths.length > COPY_MAX) {
-    notify(t('files.copyTooMany', { n: COPY_MAX.toLocaleString() }), 'error', 8000)
-    return
+  const parts: string[][] = []
+  for (let i = 0; i < paths.length; i += COPY_MAX) parts.push(paths.slice(i, i + COPY_MAX))
+  let sent = 0
+  try {
+    for (const part of parts) {
+      const result = await api.post<{ job: Job }>(`/locations/${locationId.value}/copy`, {
+        paths: part, target, target_location_id: targetLocationId, on_conflict: onConflict,
+      })
+      trackTransfer(result.job)
+      sent += part.length
+    }
+  } finally {
+    if (sent === paths.length) {
+      notify(parts.length > 1
+        ? t('files.copyStartedParts', { n: sent.toLocaleString(), parts: parts.length })
+        : t('files.copyStarted', { n: sent }))
+      selected.value = new Set()
+    } else if (sent) {
+      // A later part was refused (the picker shows why): what was not sent stays ticked.
+      notify(t('files.copyPartly', { n: sent.toLocaleString(), rest: (paths.length - sent).toLocaleString() }), 'error', 10000)
+      selected.value = new Set(paths.slice(sent))
+    }
   }
-  const result = await api.post<{ job: Job }>(`/locations/${locationId.value}/copy`, {
-    paths, target, target_location_id: targetLocationId, on_conflict: onConflict,
-  })
-  trackTransfer(result.job)
-  notify(t('files.copyStarted', { n: paths.length }))
-  selected.value = new Set()
 }
 
 function stateText(state: string): string {
