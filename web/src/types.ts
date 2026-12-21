@@ -248,6 +248,7 @@ export interface Job {
     each?: boolean  // text_merge: every file on its own
     check?: { format: string; keep?: 'valid' | 'invalid' }
     each_mode?: 'new' | 'replace'
+    trash_sources?: boolean
   }
   result: Record<string, unknown> | null
   error: string
@@ -395,6 +396,7 @@ export interface MergeResult {
   trashed?: number
   rest_path?: string // the lines of another length (length_rest)
   rest_lines?: number
+  trash_left?: number // originals not moved to the trash (trash_sources)
   error?: { code: string; message: string }
 }
 

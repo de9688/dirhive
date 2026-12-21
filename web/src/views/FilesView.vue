@@ -138,6 +138,12 @@ async function load() {
   rest = loadRest(gen)
   void reveal(gen)
   await rest
+  if (gen === generation && complete.value && selected.value.size) {
+    // Entries that are gone (put in the trash by a job, say) are not selected any more.
+    const there = new Set(items.value.map((e) => e.path))
+    const still = [...selected.value].filter((p) => there.has(p))
+    if (still.length !== selected.value.size) selected.value = new Set(still)
+  }
 }
 
 /** Fetch the pages after the first one, one after another, until the folder is complete. */

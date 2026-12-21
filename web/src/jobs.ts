@@ -125,6 +125,10 @@ function announceMerge(job: Job): void {
   }
   const counts = { path: r?.path ?? '', n: formatCount(r?.files ?? 0), lines: formatCount(r?.lines_out ?? 0), duplicates: formatCount(r?.duplicates ?? 0) }
   notify(t(r?.each ? 'merge.doneEach' : 'merge.done', counts), 'success', 8000)
+  if (job.params.trash_sources && r) {
+    if (r.trashed) notify(t('merge.trashed', { n: formatCount(r.trashed) }), 'success', 8000)
+    if (r.trash_left) notify(t('merge.trashLeft', { n: formatCount(r.trash_left) }), 'info', 9000)
+  }
   if (r?.rest_path) notify(t('merge.lengthRestDone', { path: r.rest_path, n: formatCount(r.rest_lines ?? 0) }), 'info', 8000)
   if (r?.structure) notify(t('merge.structureOut', { n: formatCount(r.structure) }), 'info', 8000)
   if (r?.invalid) notify(t(job.params.check?.keep === 'invalid' ? 'merge.invalidKept' : 'merge.invalid', { n: formatCount(r.invalid) }), 'info', 8000)

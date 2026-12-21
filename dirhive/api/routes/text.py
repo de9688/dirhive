@@ -90,6 +90,7 @@ class MergeIn(Sources):
     max_length: int | None = Field(default=None, ge=0, le=1_000_000)
     # The lines dropped for their length go to this new file instead (one merged file only).
     length_rest: str | None = Field(default=None, min_length=1, max_length=255)
+    trash_sources: bool = False  # one merged file: afterwards the files read go to the trash
     drop_empty: bool = False  # remove empty lines (also lines of only spaces)
     check: CheckIn | None = None  # keep the lines whose columns have a format (or the others)
     structure: StructureIn | None = None  # keep (or drop) the lines of exactly this structure
@@ -207,6 +208,7 @@ def start_merge(location_id: int, body: MergeIn, request: Request,
     return _start(request, s, p, location, TEXT_MERGE, params, "file.text_merge", dest,
                   {"count": len(paths), "name": params["name"], "dedupe": body.dedupe, "sort": body.sort,
                    **({"each": body.each_mode} if body.each else {}),
+                   **({"trash_sources": True} if body.trash_sources else {}),
                    **({"key": body.dedupe_key.fields} if body.dedupe_key else {})})
 
 
