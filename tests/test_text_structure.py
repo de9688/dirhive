@@ -169,3 +169,127 @@ def test_colon_dedupe_key_keeps_url(client, db, settings, box):
     body = {"paths": ["d.txt"], "name": "u.txt", "dedupe": True, "dedupe_key": {"separator": ":", "fields": "1"}}
     _job(c, db, settings, loc, "merge", **body)
     assert (box / "u.txt").read_text() == "https://a.com:8080/p:bob:pw2\n"
+
+
+# -- each file a structure of its own ---------------------------------------------------------
+
+PIPE = [f"s{i}.com|u{i}|p{i}" for i in range(30)]
+DASH = [f"u{i}@x.com----p{i}" for i in range(30)]
+COLON = [f"https://a{i}.com:u{i}:p{i}" for i in range(30)]
+WORDS = ["just some words here", "and a few more of them", "nothing like a record"] * 10
+
+
+def _mixed(box, big=False):
+    (box / "m").mkdir()
+    (box / "m" / "a_pipe.txt").write_text("\n".join((PIPE * 200) if big else [*PIPE, "junk"]) + "\n")
+    (box / "m" / "b_dash.txt").write_text("\n".join([*DASH, "junk", "x|y|z"]) + "\n")
+    (box / "m" / "c_colon.txt").write_text("\n".join(COLON) + "\n")
+    (box / "m" / "d_words.txt").write_text("\n".join(WORDS) + "\n")
+
+
+def test_detect_each_groups_the_files(client, box):
+    c, loc = client
+    _mixed(box, big=True)
+    one = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["m"]}).json()
+    assert one["found"] and one["separator"] == "|" and one["files"] == 1  # the big file alone was seen
+    r = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["m"], "each": True})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["each"] and d["found"] and d["checked"] == 4 and not d["more"]
+    shapes = {(g["separator"], g["columns"]): g for g in d["groups"]}
+    assert set(shapes) == {("|", 3), ("----", 2), (":", 3)}
+    assert shapes[(":", 3)]["samples"][0] == ["https://a0.com", "u0", "p0"]
+    assert shapes[("----", 2)]["types"] == ["email", "text"]
+    assert shapes[("|", 3)]["names"] == ["m/a_pipe.txt"]
+    assert d["none"] == 1 and d["none_names"] == ["m/d_words.txt"]
+    only = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["m"], "each": True, "separator": "|"}).json()
+    assert [(g["separator"], g["files"]) for g in only["groups"]] == [("|", 1)] and only["none"] == 3
+
+
+def test_detect_each_stops_at_the_first_files(client, box, monkeypatch):
+    from dirhive.api.routes import text
+
+    monkeypatch.setattr(text, "EACH_FILES", 2)
+    c, loc = client
+    _mixed(box)
+    d = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["m"], "each": True}).json()
+    assert d["checked"] == 2 and d["more"]
+
+
+def _each_body(**structure):
+    return {"paths": ["m"], "dest": "m", "name": "all.txt", "dedupe": False, "structure": {"each": True, **structure}}
+
+
+def test_merge_each_file_by_its_own_structure(client, db, settings, box):
+    c, loc = client
+    _mixed(box)
+    job = _job(c, db, settings, loc, "merge", **_each_body())
+    assert job["state"] == "succeeded", job
+    r = job["result"]
+    assert (box / "m" / "all.txt").read_text().splitlines() == PIPE + DASH + COLON  # in their order, junk gone
+    assert r["files"] == 3 and r["structure"] == 3  # "junk", "junk" and "x|y|z" (not this file's structure)
+    assert ["m/d_words.txt", "no_structure"] in r["skipped"]
+
+
+def test_merge_each_with_one_separator_written(client, db, settings, box):
+    c, loc = client
+    _mixed(box)
+    job = _job(c, db, settings, loc, "merge", **_each_body(out="|"))
+    assert job["state"] == "succeeded", job
+    out = (box / "m" / "all.txt").read_text().splitlines()
+    assert out[:2] == ["s0.com|u0|p0", "s1.com|u1|p1"]
+    assert out[30:32] == ["u0@x.com|p0", "u1@x.com|p1"]
+    assert out[60:62] == ["https://a0.com|u0|p0", "https://a1.com|u1|p1"]  # the url's own ":" stays
+
+
+def test_merge_each_dropping_the_structure(client, db, settings, box):
+    c, loc = client
+    _mixed(box)
+    job = _job(c, db, settings, loc, "merge", **_each_body(mode="drop", out="|"))
+    assert job["state"] == "succeeded", job
+    assert (box / "m" / "all.txt").read_text().splitlines() == ["junk", "junk", "x|y|z"]  # written as they were
+
+
+def test_each_file_replaced_by_its_own_structure(client, db, settings, box):
+    c, loc = client
+    _mixed(box)
+    before = (box / "m" / "d_words.txt").read_text()
+    job = _job(c, db, settings, loc, "merge", **{**_each_body(), "each": True, "each_mode": "replace"})
+    assert job["state"] == "succeeded", job
+    assert (box / "m" / "a_pipe.txt").read_text().splitlines() == PIPE
+    assert (box / "m" / "b_dash.txt").read_text().splitlines() == DASH
+    assert (box / "m" / "c_colon.txt").read_text().splitlines() == COLON
+    assert (box / "m" / "d_words.txt").read_text() == before  # none found: kept as it is
+    assert job["result"]["files"] == 3 and ["m/d_words.txt", "no_structure"] in job["result"]["skipped"]
+
+
+def test_each_with_no_structure_anywhere(client, db, settings, box):
+    c, loc = client
+    (box / "w").mkdir()
+    (box / "w" / "x.txt").write_text("\n".join(WORDS) + "\n")
+    for extra in ({}, {"each": True, "each_mode": "new", "name_suffix": " (s)"}):
+        body = {**_each_body(), "paths": ["w"], "dest": "w", **extra}
+        job = _job(c, db, settings, loc, "merge", **body)
+        assert job["state"] == "failed" and job["result"]["error"]["code"] == "no_structure", job
+    assert sorted(p.name for p in (box / "w").iterdir()) == ["x.txt"]
+
+
+def test_each_structure_refusals(client):
+    c, loc = client
+    for bad in ({"each": True, "columns": 3}, {"each": True, "types": ["url"]}, {"separator": "|"},
+                {"each": True, "out": ""}, {"each": True, "separator": ""}):
+        r = c.post(f"/api/locations/{loc}/text/merge", json={"paths": ["a.txt"], "name": "x.txt", "structure": bad})
+        assert r.status_code == 422, bad
+    body = {"paths": ["a.txt"], "name": "x.txt", "structure": {"each": True},
+            "column": {"separator": "|", "fields": "1"}}
+    r = c.post(f"/api/locations/{loc}/text/merge", json=body)
+    assert r.status_code == 400, r.text
+
+
+def test_typed_each_uses_the_types_of_each_file(client, db, settings, box):
+    c, loc = client
+    (box / "t").mkdir()
+    (box / "t" / "mail.txt").write_text("\n".join([f"u{i}@x.com----p{i}" for i in range(20)] + ["notmail----p"]) + "\n")
+    job = _job(c, db, settings, loc, "merge", **{**_each_body(typed=True), "paths": ["t"], "dest": "t"})
+    assert job["state"] == "succeeded", job
+    assert (box / "t" / "all.txt").read_text().splitlines() == [f"u{i}@x.com----p{i}" for i in range(20)]

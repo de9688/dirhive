@@ -179,13 +179,26 @@ interface Detected {
   found: boolean; unsure?: boolean; separator: string | null; columns: number; matching: number; share: number; lines: number
   samples: string[][]; types: string[]; candidates: { separator: string; columns: number; share: number }[]
 }
+/** Each file's own structure, put together by separator and columns (detect with each). */
+interface ShapeGroup { separator: string; columns: number; files: number; lines: number; matching: number; share: number; types: string[]; samples: string[][]; names: string[] }
+interface DetectedEach { each: true; found: boolean; groups: ShapeGroup[]; checked: number; more: boolean; none: number; none_names: string[] }
 const structure = reactive({
   sepChoice: 'auto', customSep: '', mode: 'keep' as 'keep' | 'drop', outCols: '', trashSources: false,
+  // several files: each checked against a structure of its own, or all against one
+  how: 'each' as 'each' | 'same', outSep: '' as string, customOut: '',
   byLength: false, minLength: '' as string | number, maxLength: '' as string | number, typed: false, dedupe: false,
   output: 'one' as 'one' | 'new' | 'replace',
   name: single.value ? t('structure.nameOne', { name: stem(single.value.name) }) : t('structure.name'),
 })
 const detected = ref<Detected | null>(null)
+const detectedEach = ref<DetectedEach | null>(null)
+/** One structure for each file: whenever more than one file may be read. */
+const eachMode = computed(() => !single.value && structure.how === 'each')
+const structureFound = computed(() => (eachMode.value ? !!detectedEach.value?.found : !!detected.value?.found))
+/** The separator the lines kept are written with ('' keeps each file's own). */
+const outSeparator = computed(() => (structure.outSep === 'custom' ? structure.customOut : structure.outSep))
+const SHAPES_SHOWN = 5 // structures shown with their lines; the others in one sentence
+const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1)
 const detecting = ref(false)
 const detectError = ref('')
 const structureSep = computed(() => (structure.sepChoice === 'custom' ? structure.customSep : structure.sepChoice))
@@ -199,21 +212,28 @@ async function detect() {
   detectError.value = ''
   try {
     const exts = words(merge.extText)
-    const result = await api.post<Detected>(`/locations/${props.locationId}/text/detect`, {
+    const each = eachMode.value
+    const result = await api.post<Detected | DetectedEach>(`/locations/${props.locationId}/text/detect`, {
       paths: props.entries.map((e) => e.path), recursive: merge.recursive, extensions: exts.length ? exts : ['txt'],
-      ...(sep === 'auto' ? {} : { separator: sep }),
+      ...(sep === 'auto' ? {} : { separator: sep }), ...(each ? { each: true } : {}),
     })
     if (run !== detectRun) return
-    detected.value = result
+    if (each) {
+      detectedEach.value = result as DetectedEach
+      detected.value = null
+      return
+    }
+    detectedEach.value = null
+    detected.value = result as Detected
     // Picked columns stay (they may come from a saved setting) unless this structure has none of them.
     if (result.found && !outColumns.value.length) structure.outCols = ''
   } catch (e) {
-    if (run === detectRun) { detected.value = null; detectError.value = errorText(e) }
+    if (run === detectRun) { detected.value = null; detectedEach.value = null; detectError.value = errorText(e) }
   } finally {
     if (run === detectRun) detecting.value = false
   }
 }
-watch(() => [tool.value, structure.sepChoice], () => { if (tool.value === 'structure') void detect() }, { immediate: true })
+watch(() => [tool.value, structure.sepChoice, eachMode.value], () => { if (tool.value === 'structure') void detect() }, { immediate: true })
 const pct = (share: number) => `${Math.round(share * 1000) / 10}%`
 const sepName = (s: string | null) => (s === null ? '' : s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
 
@@ -263,14 +283,20 @@ function toggleColumn(n: number) {
 }
 
 function structureBody(): Record<string, unknown> {
-  const d = detected.value!
   const exts = words(merge.extText)
   const body: Record<string, unknown> = {
     paths: props.entries.map((e) => e.path), dest: props.folder, name: structure.name.trim(), recursive: merge.recursive,
     extensions: exts.length ? exts : ['txt'], dedupe: structure.dedupe,
-    structure: { separator: d.separator, columns: d.columns, mode: structure.mode, types: structure.typed ? d.types : [] },
   }
-  if (structure.mode === 'keep' && structure.outCols.trim()) body.column = { separator: d.separator, fields: structure.outCols.trim() }
+  if (eachMode.value) {
+    const sep = structureSep.value
+    const out = structure.mode === 'keep' ? outSeparator.value : ''
+    body.structure = { each: true, mode: structure.mode, typed: structure.typed, ...(sep === 'auto' ? {} : { separator: sep }), ...(out ? { out } : {}) }
+  } else {
+    const d = detected.value!
+    body.structure = { separator: d.separator, columns: d.columns, mode: structure.mode, types: structure.typed ? d.types : [] }
+    if (structure.mode === 'keep' && structure.outCols.trim()) body.column = { separator: d.separator, fields: structure.outCols.trim() }
+  }
   if (structure.byLength) Object.assign(body, byLengthBody(), { min_length: lengthOf(structure.minLength), max_length: lengthOf(structure.maxLength) })
   if (structure.output === 'one' && structure.trashSources) body.trash_sources = true
   if (structure.output !== 'one') Object.assign(body, { each: true, each_mode: structure.output, name_suffix: t('structure.suffix') })
@@ -347,8 +373,9 @@ const statsResult = computed(() => (statsJob.value?.state === 'succeeded' ? stat
 /** Why the merge or the structure tool cannot start yet, or ''. */
 const blocked = computed(() => {
   if (tool.value === 'structure') {
-    if (detecting.value || detectError.value || !detected.value) return ''
-    if (!detected.value.found) return t('blocked.structure')
+    if (detecting.value || detectError.value || !(eachMode.value ? detectedEach.value : detected.value)) return ''
+    if (!structureFound.value) return t(eachMode.value ? 'blocked.structureEach' : 'blocked.structure')
+    if (eachMode.value && structure.mode === 'keep' && structure.outSep === 'custom' && !structure.customOut) return t('blocked.separator')
     if (structure.output === 'one' && badName(structure.name)) return t('blocked.name')
     return byLengthProblem(structure) && t('blocked.length')
   }
@@ -362,7 +389,7 @@ const blocked = computed(() => {
 const canStart = computed(() => {
   if (busy.value || blocked.value) return false
   if (tool.value === 'structure') {
-    return !detecting.value && !!detected.value?.found
+    return !detecting.value && structureFound.value
   }
   if (tool.value === 'merge') return true
   if (tool.value === 'split') {
@@ -744,6 +771,10 @@ const title = computed(() => {
         <template v-else-if="tool === 'structure'">
           <section class="tt-group">
             <h3>{{ t('structure.stepDetect') }}</h3>
+            <div v-if="!single" class="tt-choices" role="radiogroup" :aria-label="t('structure.how')">
+              <label class="tt-check"><input v-model="structure.how" type="radio" name="tt-st-how" value="each" /><span>{{ t('structure.howEach') }}<small>{{ t('structure.howEachHint') }}</small></span></label>
+              <label class="tt-check"><input v-model="structure.how" type="radio" name="tt-st-how" value="same" /><span>{{ t('structure.howSame') }}<small>{{ t('structure.howSameHint') }}</small></span></label>
+            </div>
             <div class="tt-opt">
               <label for="tt-st-sep">{{ t('textTools.separator') }}</label>
               <div class="tt-row">
@@ -757,6 +788,32 @@ const title = computed(() => {
               </div>
             </div>
             <div v-if="detectError" class="error-text" role="alert">{{ detectError }}</div>
+            <template v-else-if="eachMode && detectedEach">
+              <p v-if="detectedEach.found" class="tt-found">
+                {{ t('structure.eachFound', { files: formatCount(detectedEach.checked), shapes: detectedEach.groups.length }) }}
+              </p>
+              <p v-else class="error-text" role="alert">{{ t('structure.eachNothing', { files: formatCount(detectedEach.checked) }) }}</p>
+              <div v-for="(g, gi) in detectedEach.groups.slice(0, SHAPES_SHOWN)" :key="gi" class="tt-shape">
+                <p class="tt-shape-head">
+                  <strong>{{ t('structure.eachGroup', { sep: sepName(g.separator), n: g.columns }) }}</strong>
+                  <span>{{ t('structure.eachFiles', { n: formatCount(g.files), pct: pct(g.share) }) }}</span>
+                </p>
+                <div class="table-wrap">
+                  <table class="table tt-sample">
+                    <thead><tr><th v-for="(type, i) in g.types" :key="i">{{ t('structure.column', { n: i + 1 }) }} · {{ t(`structure.type.${type}` as Key) }}</th></tr></thead>
+                    <tbody><tr v-for="(row, r) in g.samples.slice(0, 2)" :key="r"><td v-for="(cell, i) in row" :key="i" class="ellipsis">{{ cell }}</td></tr></tbody>
+                  </table>
+                </div>
+                <p class="tt-note">{{ t('structure.eachNames', { names: g.names.map(baseName).join(t('byLength.comma')) }) }}</p>
+              </div>
+              <p v-if="detectedEach.groups.length > SHAPES_SHOWN" class="tt-note">
+                {{ t('structure.eachOthers', { list: detectedEach.groups.slice(SHAPES_SHOWN).map((g) => t('structure.eachOther', { sep: sepName(g.separator), n: g.columns, files: formatCount(g.files) })).join(t('byLength.comma')) }) }}
+              </p>
+              <p v-if="detectedEach.none" class="tt-warn">
+                {{ t('structure.eachNone', { n: formatCount(detectedEach.none), names: detectedEach.none_names.map(baseName).join(t('byLength.comma')) }) }}
+              </p>
+              <p v-if="detectedEach.more" class="tt-note">{{ t('structure.eachMore', { n: formatCount(detectedEach.checked) }) }}</p>
+            </template>
             <template v-else-if="detected">
               <p v-if="detected.found" class="tt-found">
                 {{ t('structure.found', { sep: sepName(detected.separator), n: detected.columns, matching: formatCount(detected.matching), lines: formatCount(detected.lines), pct: pct(detected.share) }) }}
@@ -779,7 +836,31 @@ const title = computed(() => {
               <p v-if="detected.separator === ':'" class="tt-note">{{ t('structure.colonUrl') }}</p>
             </template>
           </section>
-          <template v-if="detected?.found">
+          <template v-if="eachMode && detectedEach?.found">
+            <section class="tt-group">
+              <h3 id="tt-st-lines-each">{{ t('structure.stepLinesEach') }}</h3>
+              <div class="tt-choices" role="radiogroup" aria-labelledby="tt-st-lines-each">
+                <label class="tt-check"><input v-model="structure.mode" type="radio" name="tt-st-mode" value="keep" /><span>{{ t('structure.keepEach') }}<small>{{ t('structure.keepEachHint') }}</small></span></label>
+                <label class="tt-check"><input v-model="structure.mode" type="radio" name="tt-st-mode" value="drop" /><span>{{ t('structure.dropEach') }}<small>{{ t('structure.dropEachHint') }}</small></span></label>
+              </div>
+              <div v-if="structure.mode === 'keep'" class="tt-opt">
+                <label for="tt-st-out">{{ t('structure.outSep') }}</label>
+                <div class="tt-row">
+                  <select id="tt-st-out" v-model="structure.outSep" class="select">
+                    <option value="">{{ t('structure.outSepOwn') }}</option>
+                    <option v-for="s in SEPARATORS" :key="s" :value="s">{{ separatorOption(s) }}</option>
+                    <option value="custom">{{ t('textTools.customSeparator') }}</option>
+                  </select>
+                  <input v-if="structure.outSep === 'custom'" v-model="structure.customOut" class="input tt-short" maxlength="20" :placeholder="t('textTools.separator')" :aria-label="t('structure.outSep')" />
+                </div>
+              </div>
+              <p v-if="structure.mode === 'keep'" class="tt-note tt-under">{{ t('structure.outSepHint') }}</p>
+              <label class="tt-check"><input v-model="structure.typed" type="checkbox" /><span>{{ t('structure.typedEach') }}<small>{{ t('structure.typedEachHint') }}</small></span></label>
+              <label class="option-row"><input v-model="structure.dedupe" type="checkbox" />{{ t('merge.dedupe') }}</label>
+            </section>
+            <OutputOptions id="tt-st" :form="structure" :single="single?.name ?? null" :sample="sample" :suffix="t('structure.suffix')" drops :columns="false" />
+          </template>
+          <template v-else-if="!eachMode && detected?.found">
             <section class="tt-group">
               <h3 id="tt-st-lines">{{ t('structure.stepLines') }}</h3>
               <div class="tt-choices" role="radiogroup" aria-labelledby="tt-st-lines">

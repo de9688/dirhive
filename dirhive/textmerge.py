@@ -12,7 +12,9 @@ params: {"location_id", "paths": [...], "dest": folder, "name": file name,
          "by_length": bool, "length_suffix": "-{n}", "other_suffix": "-other",
          "case": "none" | "upper" | "lower",
          "check": {"format", "pattern", "separator", "fields", "keep": "valid" | "invalid"} | None,
-         "structure": {"separator", "columns", "mode": "keep" | "drop", "types": [format | None]} | None,
+         "structure": {"separator", "columns", "mode": "keep" | "drop", "types": [format | None],
+                       "out": separator | None}
+                    | {"each": True, "separator": separator | None, "mode", "typed": bool, "out"} | None,
          "dedupe": bool, "dedupe_key": {"separator", "fields"} | None, "keep": "first" | "last",
          "each": bool, "each_mode": "new" | "replace", "name_suffix": str,
          "ignore_case": bool, "sort": "none" | "asc" | "desc" | "shuffle",
@@ -22,7 +24,10 @@ Files are read in the order given (a folder's files sorted by path), each decode
 own (UTF-8, UTF-16 with a byte order mark, otherwise GB18030), and written as UTF-8 into a
 new file: nothing is ever replaced, a taken name gets a number. Each line goes through the
 steps in the order listed above: trimmed, kept or dropped by its structure (``structure``:
-exactly that many columns of that separator, of those types), checked (``check``: the chosen columns of the
+exactly that many columns of that separator, of those types; with "out" the columns of a line kept
+are joined by that separator instead; with "each" every file's own structure is found first, from
+its first lines, as texttools.detect_one finds it, and a file with none is skipped and kept as
+it is), checked (``check``: the chosen columns of the
 line as read, or the whole line, must have a format such as an e-mail address; the lines
 that fail are dropped, or with "keep": "invalid" only they are kept), cut down to some of its columns, find and
 replace, made upper or lower case, kept or dropped by words, by length, empty lines
@@ -257,8 +262,9 @@ def counted(handle, on_bytes) -> io.BufferedReader:
 
 
 def _lines(adapter: StorageAdapter, files: list[tuple[str, int]], stats: Stats, *, headers: bool,
-           on_bytes, check):
-    """(is_header, line) for every line of every file, without its line ending."""
+           on_bytes, check, on_file=None):
+    """(is_header, line) for every line of every file, without its line ending; ``on_file`` is
+    told the path of each file read, before its lines."""
     for path, _size in files:
         try:
             handle = adapter.open_read(path)
@@ -274,6 +280,8 @@ def _lines(adapter: StorageAdapter, files: list[tuple[str, int]], stats: Stats, 
             handle.seek(0)
             stats.files += 1
             stats.encodings[encoding] = stats.encodings.get(encoding, 0) + 1
+            if on_file is not None:
+                on_file(path)
             if headers:
                 yield True, f"==> {path} <=="
             reader = io.TextIOWrapper(counted(handle, on_bytes), encoding=encoding, errors="replace", newline=None)
@@ -482,6 +490,19 @@ def check_steps(params: dict) -> None:
             parse_fields(check.get("fields") or "1")
     structure = params.get("structure")
     if structure:
+        out = structure.get("out")
+        if out is not None and (not out or len(out) > 20 or any(c in out for c in "\r\n")):
+            raise ValueError("the separator to write has 1 to 20 characters and no line breaks")
+        if structure.get("each"):
+            sep = structure.get("separator")
+            if sep is not None and (not sep or len(sep) > 20):
+                raise ValueError("the separator has 1 to 20 characters")
+            if (structure.get("mode") or "keep") not in ("keep", "drop"):
+                raise ValueError("lines of the structure are kept or dropped")
+            if params.get("column"):
+                raise ValueError("when each file has a structure of its own, no columns are picked")
+            structure = None  # each file's own is checked once it is found
+    if structure:
         if not structure.get("separator") or len(structure["separator"]) > 20:
             raise ValueError("the structure needs a separator")
         if not 2 <= int(structure.get("columns") or 0) <= 1000:
@@ -522,6 +543,24 @@ def check_steps(params: dict) -> None:
             raise ValueError(f"the {what} has at most {MAX_PATTERN} characters and no line breaks")
 
 
+def per_file(params: dict) -> bool:
+    """True when every file is checked against a structure of its own."""
+    return bool((params.get("structure") or {}).get("each"))
+
+
+def file_structure(adapter: StorageAdapter, path: str, size: int, params: dict) -> dict | None:
+    """With ``per_file``: the structure found in the file at ``path``, as ``structure`` takes it
+    (with the mode, its types if "typed", the separator to write), or None when none was found."""
+    from .texttools import detect_one
+
+    spec = params["structure"]
+    found = detect_one(adapter, path, size, spec.get("separator"))
+    if not found["found"]:
+        return None
+    return {"separator": found["separator"], "columns": found["columns"], "mode": spec.get("mode") or "keep",
+            "types": found["types"] if spec.get("typed") else [], "out": spec.get("out")}
+
+
 def line_steps(params: dict, stats: Stats):
     """A function taking a line and giving it back changed, or None to drop it."""
     trim, drop_empty = bool(params.get("trim")), bool(params.get("drop_empty"))
@@ -537,7 +576,13 @@ def line_steps(params: dict, stats: Stats):
     outside = bool(params.get("length_outside"))
     case = {"upper": str.upper, "lower": str.lower}.get(params.get("case") or "none")
     passes = format_check(params.get("check"))
-    shaped = structure_check(params.get("structure"))
+    spec = params.get("structure") or None
+    if spec and spec.get("each"):
+        spec = None  # the structure of each file takes its place (file_structure)
+    shaped = structure_check(spec)
+    out_sep = spec.get("out") if spec and (spec.get("mode") or "keep") == "keep" else None
+    if spec and out_sep == spec.get("separator"):
+        out_sep = None
 
     def step(line: str) -> str | None:
         if trim:
@@ -545,6 +590,8 @@ def line_steps(params: dict, stats: Stats):
         if shaped is not None and not shaped(line):
             stats.structure += 1
             return None
+        if out_sep is not None:
+            line = out_sep.join(split_fields(line, spec["separator"]))
         if passes is not None and not passes(line):
             stats.invalid += 1
             return None
@@ -870,10 +917,21 @@ def _tidy(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]]
     if textparallel.can_run(ctx, adapter, total):
         return textparallel.tidy(ctx, adapter, files, total, params, stats, out, workdir, on_bytes, headers)
     sorting = params.get("sort") in ("asc", "desc", "shuffle")
+    shapes = params.get("structures")  # with per_file: the structure of each path
     step = line_steps(params, stats)
+    steps: dict = {}
+
+    def on_file(path: str) -> None:
+        nonlocal step
+        if shapes is not None:
+            key = repr(shapes[path])
+            if key not in steps:
+                steps[key] = line_steps({**params, "structure": shapes[path]}, stats)
+            step = steps[key]
 
     def stepped():
-        for header, line in _lines(adapter, files, stats, headers=headers, on_bytes=on_bytes, check=ctx.check):
+        for header, line in _lines(adapter, files, stats, headers=headers, on_bytes=on_bytes, check=ctx.check,
+                                   on_file=on_file):
             if header:
                 yield True, line
                 continue
@@ -926,6 +984,8 @@ def merge(ctx: JobContext, params: dict) -> dict:
     dest = folder_of(adapter, params.get("dest") or "")
     if not files:
         raise TextError(dest, "no text file was found in what was chosen", "no_text_files")
+    if per_file(params):
+        files, params = _shaped_files(ctx, adapter, files, params, walk_skipped, dest)
     total = sum(size for _, size in files)
     rest = params.get("length_rest")
     passes = 2 if rest else 1  # the lines of another length are found by reading the files again
@@ -986,6 +1046,30 @@ def merge(ctx: JobContext, params: dict) -> dict:
         **extra, "path": info.path, "bytes_out": info.size,
         "lines_out": stats.lines_out - (stats.files if headers else 0),
     })
+
+
+def _shaped_files(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]], params: dict,
+                  walk_skipped: list[tuple[str, str]], dest: str) -> tuple[list[tuple[str, int]], dict]:
+    """With ``per_file``, into one file: the structure of every file found first; those with
+    none are left out (listed as skipped), the others go on, each checked against its own."""
+    shapes: dict[str, dict] = {}
+    kept: list[tuple[str, int]] = []
+    for n, (path, size) in enumerate(files):
+        ctx.check()
+        ctx.progress(done=0, total=1, message=f"structure {n + 1}/{len(files)}")
+        try:
+            found = file_structure(adapter, path, size, params)
+        except StorageError as exc:
+            walk_skipped.append((path, exc.code or "unreadable"))
+            continue
+        if found is None:
+            walk_skipped.append((path, "no_structure"))
+            continue
+        shapes[path] = found
+        kept.append((path, size))
+    if not kept:
+        raise TextError(dest, "no structure was found in any of the files", "no_structure")
+    return kept, {**params, "structures": shapes}
 
 
 def _merged(ctx: JobContext, location: Location, adapter: StorageAdapter, files: list[tuple[str, int]], total: int,
@@ -1163,6 +1247,12 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
         stats = Stats()
         workdir = workdir_for(ctx, "merge")
         try:
+            fparams = params
+            if per_file(params):
+                shape = file_structure(adapter, path, size, params)
+                if shape is None:
+                    raise TextError(path, "no_structure", "skipped")  # kept as it is
+                fparams = {**params, "structure": shape}
             dest_space(adapter, folder, size)
             if size > MEMORY_LIMIT:
                 tmp_space(ctx, folder, tmp_needed(size, bool(params.get("dedupe", True)),
@@ -1172,7 +1262,7 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
             if by_length:
                 state = {"next": index, "outputs": outputs[:50], "trashed": trashed, "done_files": done_files,
                          "length_files": length_files}
-                made = _lengths(ctx, adapter, [(path, size)], size, params, stats, folder, base, on_bytes,
+                made = _lengths(ctx, adapter, [(path, size)], size, fparams, stats, folder, base, on_bytes,
                                 lambda staging, state=state, folder=folder: ctx.checkpoint(
                                     {**state, "staging": [folder, staging]}))
                 if not made:
@@ -1195,7 +1285,7 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
                 try:
                     fd = os.open("out", _NEW_FILE, 0o644, dir_fd=sfd)
                     try:
-                        stats.lines_out = _tidy(ctx, adapter, [(path, size)], size, params, stats, _FdOut(fd),
+                        stats.lines_out = _tidy(ctx, adapter, [(path, size)], size, fparams, stats, _FdOut(fd),
                                                 workdir, on_bytes, False)
                     finally:
                         os.close(fd)
@@ -1227,7 +1317,7 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
                 name = free_name(adapter, folder, f"{stem}{name_suffix}{ext}", False)
                 pending = adapter.begin_write(join(folder, name))
                 try:
-                    stats.lines_out = _tidy(ctx, adapter, [(path, size)], size, params, stats, pending, workdir,
+                    stats.lines_out = _tidy(ctx, adapter, [(path, size)], size, fparams, stats, pending, workdir,
                                             on_bytes, False)
                     if stats.files == 0:
                         raise TextError(path, stats.skipped[0][1] if stats.skipped else "unreadable", "skipped")
@@ -1261,6 +1351,8 @@ def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: l
             outputs.append([path, info.path, stats.lines_in, stats.lines_out])
         ctx.checkpoint({"next": index + 1, "outputs": outputs[:50], "trashed": trashed, "done_files": done_files,
                         "length_files": length_files})
+    if not done_files and totals.skipped and all(why == "no_structure" for _, why in totals.skipped):
+        raise TextError("", "no structure was found in any of the files", "no_structure")
     if not done_files:
         raise TextError("", "none of the files could be read"
                         + (f": {totals.skipped[0][0]} ({totals.skipped[0][1]})" if totals.skipped else ""),

@@ -449,3 +449,22 @@ def test_by_length_with_helpers(client, db, settings, box, extra):
     whole = _run(c, db, settings, loc, 3, plain)
     parts = b"".join((box / p).read_bytes() for _, p, _ in many["lengths"])
     assert sorted(parts.split(b"\n")) == sorted((box / whole["path"]).read_bytes().split(b"\n"))
+
+
+@pytest.mark.parametrize("extra", [{"dedupe": False}, {}, {"sort": "asc"}, {"structure": {"each": True, "out": "|"}}])
+def test_each_file_its_own_structure_with_helpers(client, db, settings, box, extra):
+    """Pieces of several files, each checked against its own structure: the same as one process."""
+    c, loc = client
+    (box / "s").mkdir()
+    (box / "s" / "pipe.txt").write_text("".join(f"s{i % 40}.com|u{i}|p{i}\n" for i in range(120)) + "junk\n")
+    (box / "s" / "dash.txt").write_text("".join(f"u{i % 50}@x.com----p{i}\n" for i in range(90)) + "a|b|c\n")
+    for n in range(4):  # small files sharing a piece
+        (box / "s" / f"z{n}.txt").write_text("".join(f"h{n}{i}:u:p\n" for i in range(12)) + "x----y\n")
+    (box / "s" / "words.txt").write_text("some words here\nand more words\n" * 20)
+    body = {"paths": ["s"], "dest": "", "structure": {"each": True}, **extra}
+    one = _run(c, db, settings, loc, 1, {**body, "name": "one.txt"})
+    many = _run(c, db, settings, loc, 3, {**body, "name": "many.txt"})
+    assert (box / "one.txt").read_bytes() == (box / "many.txt").read_bytes()
+    assert one["structure"] == many["structure"] == 6
+    assert ["s/words.txt", "no_structure"] in many["skipped"]
+    assert one["lines_out"] == many["lines_out"] > 0
