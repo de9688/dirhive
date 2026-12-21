@@ -35,6 +35,10 @@ upgrades the database).
 
 ### Archives and text files
 
+- Clearer "Merge and tidy" and "By structure" dialogs: options in groups, shorter notes next to
+  the option they belong to, the names of the files a split by length will make, a warning
+  when moving the originals to the trash would leave lines only there, and the reason when
+  the start button is disabled.
 - Merging, tidying each file, and extracting by structure can write a file for each line length (`by_length`), such
   as "merged-8 chars.txt" and "merged-9 chars.txt", with the lines outside a range together
   in one more file.
