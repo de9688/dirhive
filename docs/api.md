@@ -544,7 +544,10 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
   `min_length`..`max_length` are not dropped but go together to a file with `other_suffix`
   (default `-other`), as do the lengths with the fewest lines beyond 200 files. Prefix and
   suffix do not count; with `column` it is the length of the columns kept. Not with `length_rest`; `headers` are left out. The result has
-  `lengths`: [length or null, file, lines]. With `each` every file makes its own set
+  `lengths`: [length or null, file, lines].
+- A `:` separator keeps a leading web address whole (its `://` and `:port` are not separators),
+  so `URL:user:password` dumps split into the right columns. This holds wherever a `:` column
+  separator is used (structure, column, dedupe key, compare/join keys, stats). With `each` every file makes its own set
   (`length_files` in all); both lengths are needed then, at most 100 apart.
 - `trash_sources`: once the new file is written, move the files merged to the trash (not
   with `each`). Files that were skipped or changed meanwhile stay, and all of them do when

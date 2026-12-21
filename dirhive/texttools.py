@@ -314,7 +314,7 @@ def rule_key(params: dict):
             raise tm.TextError(params.get("path", ""), "a column needs a separator and its number", "bad_split", 400)
 
         def key(line: str) -> str | None:
-            parts = line.split(separator)
+            parts = tm.split_fields(line, separator)
             return parts[field - 1].strip() or None if len(parts) >= field else None
         return key
     if rule == "length":  # the merge's "by_length": characters, without what was put around the line
@@ -675,7 +675,7 @@ def _payload_of(spec: dict, take: str):
     ranges = tm.parse_fields(spec.get("fields") or "1")
 
     def rest(line: str) -> str:
-        parts = line.split(separator)
+        parts = tm.split_fields(line, separator)
         used = {i for first, last in ranges for i in range(first - 1, len(parts) if last is None else last)}
         return separator.join(part for i, part in enumerate(parts) if i not in used)
     return rest
@@ -928,7 +928,7 @@ def _value_of(params: dict):
         ranges = tm.parse_fields(spec.get("fields") or "1")
 
         def column(line: str) -> str | None:
-            parts = line.split(separator)
+            parts = tm.split_fields(line, separator)
             picked = [part.strip() for first, last in ranges for part in parts[first - 1:last]]
             return separator.join(picked) if any(picked) else None
         return column
@@ -1152,7 +1152,7 @@ def guess_type(values: list[str]) -> str:
 def _shape(lines: list[str], separator: str) -> dict:
     counts: dict[int, int] = {}
     for line in lines:
-        n = len(line.split(separator))
+        n = len(tm.split_fields(line, separator))
         counts[n] = counts.get(n, 0) + 1
     columns, matching = max(((n, c) for n, c in counts.items() if n >= 2), key=lambda x: (x[1], x[0]),
                             default=(1, 0))
@@ -1193,8 +1193,8 @@ def detect_structure(adapter, files: list[tuple[str, int]], separator: str | Non
                  "unsure": False}
     if best is None:
         return out
-    fitting = [line.split(best["separator"]) for line in lines
-               if len(line.split(best["separator"])) == best["columns"]]
+    fitting = [tm.split_fields(line, best["separator"]) for line in lines
+               if len(tm.split_fields(line, best["separator"])) == best["columns"]]
     types = [guess_type([row[i] for row in fitting[:500]]) for i in range(best["columns"])]
     enough = best["share"] >= DETECT_SHARE
     plain = all(t == "text" for t in types)

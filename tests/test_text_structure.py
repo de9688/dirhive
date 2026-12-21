@@ -105,3 +105,53 @@ def test_a_file_for_each_length_of_a_column(client, db, settings, box):
     assert r["lengths"] == [[8, "pw-8.txt", 2], [9, "pw-9.txt", 1], [None, "pw-other.txt", 1]]
     assert (box / "pw-8.txt").read_text() == "12345678\n87654321\n"
     assert (r["structure"], r["duplicates"]) == (1, 1)
+
+
+
+# URL:user:password lines (credential dumps): the leading web address keeps its own colons.
+ULP = ["https://a.com/login:alice:pw1", "https://b.com:8080/p:bob:pw2", "http://c.io:443/x:carol:pw3",
+       "shop.net/acc:dave:pw4", "u@mail.com:eve:pw5", "android://zZ==@com.app/:fred:pw6"]
+
+
+def test_split_fields_keeps_the_url():
+    from dirhive.textmerge import split_fields
+    assert split_fields("https://a.com/login:alice:pw1", ":") == ["https://a.com/login", "alice", "pw1"]
+    assert split_fields("https://a.com:8080/p:bob:pw2", ":") == ["https://a.com:8080/p", "bob", "pw2"]
+    assert split_fields("android://zZ==@com.app/:eve:pw", ":") == ["android://zZ==@com.app/", "eve", "pw"]
+    assert split_fields("host.com/y:dan:pw", ":") == ["host.com/y", "dan", "pw"]  # no scheme: plain
+    assert split_fields("https://only.example.com", ":") == ["https://only.example.com"]  # no credentials
+    assert split_fields("a:b:c", ":") == ["a", "b", "c"]
+    assert split_fields("https://a.com/x|u|p", "|") == ["https://a.com/x", "u", "p"]  # other separators unchanged
+
+
+def test_detect_colon_url_user_pass(client, box):
+    c, loc = client
+    # Half the lines carry a scheme, half do not; without URL-aware splitting the ":" column
+    # count is split between 3 and 4 and nothing is found.
+    (box / "ulp.txt").write_text("\n".join(ULP * 20) + "\n")
+    d = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["ulp.txt"]}).json()
+    assert (d["found"], d["separator"], d["columns"]) == (True, ":", 3), d
+    assert d["types"][0] in ("address", "url") and d["samples"][0] == ["https://a.com/login", "alice", "pw1"]
+
+
+def test_extract_password_column_from_ulp(client, db, settings, box):
+    c, loc = client
+    (box / "ulp.txt").write_text("\n".join(ULP) + "\n")
+    body = {"paths": ["ulp.txt"], "name": "pw.txt", "structure": {"separator": ":", "columns": 3, "mode": "keep"},
+            "column": {"separator": ":", "fields": "3"}}
+    job = _job(c, db, settings, loc, "merge", **body)
+    assert job["state"] == "succeeded", job
+    assert (box / "pw.txt").read_text().splitlines() == ["pw1", "pw2", "pw3", "pw4", "pw5", "pw6"]
+    # user:pass, with the web address dropped
+    body = {"paths": ["ulp.txt"], "name": "up.txt", "structure": {"separator": ":", "columns": 3, "mode": "keep"},
+            "column": {"separator": ":", "fields": "2,3"}}
+    job = _job(c, db, settings, loc, "merge", **body)
+    assert (box / "up.txt").read_text().splitlines()[1] == "bob:pw2"
+
+
+def test_colon_dedupe_key_keeps_url(client, db, settings, box):
+    c, loc = client  # same address, different passwords -> one line by the url column
+    (box / "d.txt").write_text("https://a.com:8080/p:bob:pw2\nhttps://a.com:8080/p:bob:other\n")
+    body = {"paths": ["d.txt"], "name": "u.txt", "dedupe": True, "dedupe_key": {"separator": ":", "fields": "1"}}
+    _job(c, db, settings, loc, "merge", **body)
+    assert (box / "u.txt").read_text() == "https://a.com:8080/p:bob:pw2\n"

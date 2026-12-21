@@ -35,6 +35,9 @@ upgrades the database).
 
 ### Archives and text files
 
+- A `:` column separator keeps a leading web address whole: its `://` and port no longer
+  count as separators, so `URL:user:password` lines split into the right columns and are
+  detected by structure. Applies wherever a `:` separator is used.
 - Clearer "Merge and tidy" and "By structure" dialogs: options in groups, shorter notes next to
   the option they belong to, the names of the files a split by length will make, a warning
   when moving the originals to the trash would leave lines only there, and the reason when
