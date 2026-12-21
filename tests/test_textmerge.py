@@ -243,6 +243,27 @@ def test_each_file_by_length(client, db, settings, box):
     assert (box / "lists" / "a-5 (2).txt").exists()
 
 
+def test_each_skips_a_file_with_no_line_left(client, db, settings, box):
+    c, loc = client
+    # Keep only lines with "apple": lists/a.txt has one, lists/b.txt has none.
+    body = {"paths": ["lists/a.txt", "lists/b.txt"], "each": True,
+            "filter": {"mode": "keep", "words": ["apple"]}}
+    before_b = (box / "lists" / "b.txt").read_bytes()
+    # replace: b.txt, with no line left, is skipped and kept, not emptied or trashed.
+    r = _merge(c, db, settings, loc, name="x.txt", each_mode="replace", **body)["result"]
+    assert (r["files"], r["trashed"]) == (1, 1)
+    assert ["lists/b.txt", "empty"] in r["skipped"]
+    assert (box / "lists" / "a.txt").read_text() == "apple\n"  # a.txt replaced with its apple line
+    assert (box / "lists" / "b.txt").read_bytes() == before_b  # untouched
+    trashed = [i["original_path"] for i in c.get(f"/api/locations/{loc}/trash").json()["items"]]
+    assert trashed == ["lists/a.txt"]  # only a.txt, not b.txt
+    # new: no empty file is written next to b.txt.
+    r = _merge(c, db, settings, loc, name="x.txt", each_mode="new", name_suffix=" (f)", **body)["result"]
+    assert ["lists/b.txt", "empty"] in r["skipped"]
+    assert (box / "lists" / "a (f).txt").read_text() == "apple\n"
+    assert not (box / "lists" / "b (f).txt").exists()
+
+
 def test_by_length_limits(client, db, settings, box, monkeypatch):
     c, loc = client
     for bad in ({"length_rest": "r.txt", "max_length": 8}, {"each": True}, {"each": True, "min_length": 1},

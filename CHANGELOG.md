@@ -52,6 +52,9 @@ upgrades the database).
 - Merging, and extracting by structure into one file, can move the original files to the
   trash afterwards (`trash_sources`). Files that could not be read or changed meanwhile
   stay, and nothing is moved when no line was written.
+- Tidying or extracting each file on its own (`each`) now skips a file whose lines are all
+  dropped (none fit the structure, say) and keeps its original untouched, instead of
+  replacing it with, or writing next to it, an empty file. Such files are listed as skipped.
 - Merging (and comparing, counting, packing) more than about a thousand small files could fail
   at once with "Too many references: cannot splice": more open files were handed to the
   helper processes than the system lets wait. The job now waits for them to take some.
