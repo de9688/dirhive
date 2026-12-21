@@ -4,25 +4,29 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+from collections.abc import Collection
 from datetime import datetime, timedelta
 
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from . import events, index_ops
 from .indexer import Indexer, IndexStats
-from .jobs import QUEUED, JobContext, active_job, enqueue, register
+from .jobs import QUEUED, JobCancelled, JobContext, JobInterrupted, active_job, enqueue, register
 from .models import Entry, Job, Location
 from .paths import PathError, join, normalize
 from .storage import adapter_for
-from .storage.base import NotFound, StorageAdapter, StorageError
+from .storage.base import AlreadyExists, EntryInfo, NotFound, StorageAdapter, StorageError
 from .types import utcnow
 
 INDEX = "index"
 TRANSFER = "transfer"
 CONFLICT_CHOICES = ("rename", "skip", "fail")
+SAVE_SECONDS = 1.0  # how often a copy or move saves which items are finished
+PLAN_AHEAD = 250  # items whose target names are chosen and saved before they are started
 
 
 def index_key(location_id: int) -> str:
@@ -124,8 +128,14 @@ def index_location(ctx: JobContext, params: dict) -> dict:
 #
 # Each item is copied to a hidden name in the target folder and renamed into place only
 # when complete. A move first tries a plain rename (same filesystem); otherwise it copies,
-# then deletes the original, and only when everything was copied. Progress is saved after
-# every item, so a job that is retried or taken over by another worker skips finished items.
+# then deletes the original, and only when everything was copied.
+#
+# A job that is retried or taken over by another worker skips finished items. Saving writes
+# the whole list of items, so it is not done after each one but about once a second, and items
+# finished since the last save would be done again after a crash: copied to "name (2)", or
+# reported missing because they were moved. So before items are started, the names they will get
+# (free at that moment) are saved with them, PLAN_AHEAD items at a time. After a crash, an item
+# whose planned name now holds the same thing was finished already.
 
 
 def _exists(adapter: StorageAdapter, path: str) -> bool:
@@ -136,18 +146,40 @@ def _exists(adapter: StorageAdapter, path: str) -> bool:
     return True
 
 
-def free_name(adapter: StorageAdapter, folder: str, name: str, is_dir: bool) -> str:
-    """``name`` if it is free in ``folder``, else "name (2).ext", "name (3).ext", ..."""
-    if not _exists(adapter, join(folder, name)):
+def free_name(adapter: StorageAdapter, folder: str, name: str, is_dir: bool,
+              taken: Collection[str] = ()) -> str:
+    """``name`` if it is free in ``folder`` and not in ``taken``, else "name (2).ext",
+    "name (3).ext", ..."""
+    if name not in taken and not _exists(adapter, join(folder, name)):
         return name
     stem, ext = (name, "") if is_dir else os.path.splitext(name)
     if not stem:  # ".bashrc"
         stem, ext = name, ""
     for n in range(2, 10000):
         candidate = f"{stem} ({n}){ext}"
-        if len(candidate.encode()) <= 255 and not _exists(adapter, join(folder, candidate)):
+        if (len(candidate.encode()) <= 255 and candidate not in taken
+                and not _exists(adapter, join(folder, candidate))):
             return candidate
     raise StorageError(join(folder, name), "no free name was found", code="already_exists", status=409)
+
+
+def _finished_before(src: StorageAdapter, dst: StorageAdapter, op: str, path: str, to: str) -> EntryInfo | None:
+    """What is at ``to``, if an earlier run of the job that planned that name for ``path``
+    put it there; else None. Things only appear at their target complete."""
+    try:
+        made = dst.stat(to)
+    except StorageError:
+        return None
+    try:
+        info = src.stat(path)
+    except NotFound:
+        return made if op == "move" else None
+    if op == "move":
+        return None  # the original is still there: not renamed, and a copy is saved as "copied"
+    # A copy keeps the modification time, except for links.
+    same = (info.kind == made.kind and (info.kind == "dir" or info.size == made.size)
+            and (info.kind == "symlink" or info.mtime_ns == made.mtime_ns))
+    return made if same else None
 
 
 def _total_bytes(s: Session, location_id: int, adapter: StorageAdapter, paths: list[str]) -> int:
@@ -198,87 +230,154 @@ def transfer(ctx: JobContext, params: dict) -> dict:
         src, dst = adapter_for(locations[src_id]), adapter_for(locations[dst_id])
         one_filesystem = bool((locations[src_id].options or {}).get("one_filesystem", True))
         items = ctx.resume.get("items") or [{"path": p, "state": "pending"} for p in params["paths"]]
+        planned_before = {n for n, i in enumerate(items) if i["state"] == "pending" and i.get("to")}
         todo = [i["path"] for i in items if i["state"] not in ("done", "skipped")]
         total = _total_bytes(s, src_id, src, todo)
 
     if dst.stat(target).kind != "dir":
         raise StorageError(target, "the target is not a folder", code="not_a_directory", status=400)
-    copied = 0
+    copied, current = 0, todo[0] if todo else ""
+    unsaved = False  # an item was finished since the last save
+
+    def report(*, force: bool = False) -> None:
+        ctx.progress(done=copied, total=max(total, copied), message=current, force=force)
 
     def on_bytes(n: int) -> None:
         nonlocal copied
         copied += n
-        ctx.progress(done=copied, total=max(total, copied))
+        report()
+        if unsaved:  # do not wait for a long copy to end
+            save(every=SAVE_SECONDS)
 
-    def save() -> None:
-        ctx.checkpoint({"op": op, "items": items})
+    def save(every: float = 0.0) -> None:
+        nonlocal unsaved
+        if ctx.checkpoint({"op": op, "items": items}, every=every):
+            unsaved = False
 
-    ctx.progress(done=0, total=total, message="", force=True)
-    for item in items:
-        if item["state"] in ("done", "skipped"):
-            continue
-        ctx.check()
-        path = item["path"]
-        ctx.progress(message=path, force=True)
-        item.pop("error", None)
-        try:
-            if item["state"] == "copied":  # a move that stopped after the copy was complete
-                _delete_original(ctx, src, src_id, path)
-                item["state"] = "done"
-                save()
+    def plan(start: int) -> int:
+        """Choose and save the target names of the next items; returns where to plan again."""
+        end = min(start + PLAN_AHEAD, len(items))
+        taken = {items[n]["to"].rsplit("/", 1)[-1] for n in range(start, end) if n in planned_before}
+        for n in range(start, end):
+            item = items[n]
+            if item["state"] in ("done", "skipped", "copied") or n in planned_before:
                 continue
-            path = normalize(path)
-            if not path:
-                raise PathError("the location root cannot be copied or moved")
-            info = src.stat(path)
-            name = path.rsplit("/", 1)[-1]
-            if op == "move" and src_id == dst_id and index_ops.parent_of(path) == target:
-                item.update(state="skipped", reason="same_folder")
-                save()
-                continue
-            if _exists(dst, join(target, name)):
-                if on_conflict == "skip":
-                    item.update(state="skipped", reason="already_exists")
-                    save()
+            item.pop("to", None)
+            try:
+                path = normalize(item["path"])
+                name = path.rsplit("/", 1)[-1]
+                if not name:
                     continue
                 if on_conflict == "rename":
-                    name = free_name(dst, target, name, info.kind == "dir")
-            to = join(target, name)
-            item["to"] = to
-            if op == "move":
-                try:
-                    moved = src.move_to(path, dst, to)
-                except StorageError as exc:
-                    if exc.code != "cross_device":
-                        raise
-                else:
-                    _record_move(ctx, src_id, dst_id, path, moved)
-                    on_bytes(info.size if info.kind == "file" else 0)
-                    item["state"] = "done"
-                    save()
+                    name = free_name(dst, target, name, src.stat(path).kind == "dir", taken)
+                elif name in taken or _exists(dst, join(target, name)):
                     continue
-            made, stats = src.copy_to(path, dst, to, on_bytes=on_bytes, check=ctx.check,
-                                      one_filesystem=one_filesystem)
-            _record_new(ctx, dst_id, made)
-            item.update(files=stats.files, bytes=stats.bytes)
-            if stats.skipped_count:
-                item.update(not_copied=stats.skipped_count, not_copied_sample=stats.skipped[:20])
-                ctx.log(f"{path}: {stats.skipped_count} entries were not copied", level="warning",
-                        data={"sample": stats.skipped[:20]})
-            if op == "move":
-                if stats.skipped_count:
-                    raise StorageError(path, "some entries could not be copied, so the original "
-                                       "was kept", code="incomplete_copy", status=409)
-                item["state"] = "copied"
-                save()
-                _delete_original(ctx, src, src_id, path)
+            except (PathError, StorageError):
+                continue  # reported when its turn comes
+            taken.add(name)
+            item.update(state="pending", to=join(target, name))
+        save()
+        return end
+
+    def one(n: int, item: dict) -> None:
+        path = normalize(item["path"])
+        if item["state"] == "copied":  # a move that stopped after the copy was complete
+            _delete_original(ctx, src, src_id, path)
             item["state"] = "done"
             save()
-        except (PathError, StorageError) as exc:
-            item.update(state="failed", error={"code": getattr(exc, "code", "error"),
-                                               "message": getattr(exc, "message", None) or str(exc)})
-            ctx.log(f"{path}: {item['error']['message']}", level="error")
+            return
+        if not path:
+            raise PathError("the location root cannot be copied or moved")
+        if n in planned_before:
+            made = _finished_before(src, dst, op, path, item["to"])
+            if made is not None:
+                if op == "move":
+                    _record_move(ctx, src_id, dst_id, path, made)
+                else:
+                    _record_new(ctx, dst_id, made)
+                on_bytes(made.size if made.kind == "file" else 0)
+                item["state"] = "done"
+                return
+        info = src.stat(path)
+        name = path.rsplit("/", 1)[-1]
+        if op == "move" and src_id == dst_id and index_ops.parent_of(path) == target:
+            item.pop("to", None)
+            item.update(state="skipped", reason="same_folder")
+            return
+        if _exists(dst, join(target, name)):
+            if on_conflict == "skip":
+                item.pop("to", None)
+                item.update(state="skipped", reason="already_exists")
+                return
+            if on_conflict != "rename":
+                item["to"] = join(target, name)
+                raise AlreadyExists(item["to"])
+            name = free_name(dst, target, name, info.kind == "dir")
+        to = join(target, name)
+        if item.get("to") != to:  # not the planned name: save this one before using it
+            item["to"] = to
             save()
+        if op == "move":
+            try:
+                moved = src.move_to(path, dst, to)
+            except StorageError as exc:
+                if exc.code != "cross_device":
+                    raise
+            else:
+                _record_move(ctx, src_id, dst_id, path, moved)
+                on_bytes(info.size if info.kind == "file" else 0)
+                item["state"] = "done"
+                return
+        made, stats = src.copy_to(path, dst, to, on_bytes=on_bytes, check=ctx.check,
+                                  one_filesystem=one_filesystem)
+        _record_new(ctx, dst_id, made)
+        item.update(files=stats.files, bytes=stats.bytes)
+        if stats.skipped_count:
+            item.update(not_copied=stats.skipped_count, not_copied_sample=stats.skipped[:20])
+            ctx.log(f"{path}: {stats.skipped_count} entries were not copied", level="warning",
+                    data={"sample": stats.skipped[:20]})
+        if op == "move":
+            if stats.skipped_count:
+                raise StorageError(path, "some entries could not be copied, so the original "
+                                   "was kept", code="incomplete_copy", status=409)
+            item["state"] = "copied"
+            save()  # always before the original is deleted
+            _delete_original(ctx, src, src_id, path)
+            item["state"] = "done"
+            save()  # and after: a rerun deletes the original of a "copied" item
+        item["state"] = "done"
+
+    report(force=True)
+    n = plan_again = 0
+    try:
+        for n, item in enumerate(items):
+            if item["state"] in ("done", "skipped"):
+                continue
+            ctx.check()
+            if n >= plan_again:
+                plan_again = plan(n)
+            current = item["path"]
+            report()
+            item.pop("error", None)
+            try:
+                one(n, item)
+            except (PathError, StorageError) as exc:
+                item.update(state="failed", error={"code": getattr(exc, "code", "error"),
+                                                   "message": getattr(exc, "message", None) or str(exc)})
+                ctx.log(f"{current}: {item['error']['message']}", level="error")
+            unsaved = True
+            save(every=SAVE_SECONDS)
+    except Exception as exc:
+        # Leave a planned name only with items that may be finished without being marked so: the
+        # one an unexpected error stopped (a stopped copy leaves nothing), and any still to be
+        # checked from an earlier run.
+        in_doubt = planned_before if isinstance(exc, (JobCancelled, JobInterrupted)) else planned_before | {n}
+        for i, item in enumerate(items):
+            if item["state"] == "pending" and i not in in_doubt:
+                item.pop("to", None)
+        with contextlib.suppress(SQLAlchemyError):
+            save()
+        raise
 
     failed = [i for i in items if i["state"] == "failed"]
     result = {"op": op, "items": items, "failed": len(failed),
