@@ -40,6 +40,9 @@ upgrades the database).
 
 ### Archives and text files
 
+- Text tools on a folder with more than 10,000 items all ticked no longer fail with "a field
+  is not right": merge, by structure and stats take the folder itself, and say so; compare,
+  join and append, which need the files one by one, say how many they take.
 - By structure with several files: each file is now checked against a structure of its own
   (`structure: {"each": true}`), the default when more than one file or a folder is chosen.
   Before, all the files were checked against one structure found in their first 5000 lines

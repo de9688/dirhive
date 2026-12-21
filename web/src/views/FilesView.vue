@@ -635,6 +635,10 @@ async function startClean(entry: Entry, options: CleanOptions) {
 }
 
 /** Text files and folders go to the text tools; other chosen files are left out (and said so). */
+// The most paths a text tool takes at once (the server's limit). Past it, a whole folder
+// ticked with "select all" goes as the folder itself, for the tools that take a folder.
+const TEXT_MAX = 10_000
+const FOLDER_TOOLS: TextTool[] = ['merge', 'structure', 'stats']
 const textChoice = computed(() => selectedEntries.value.filter((e) => e.kind === 'dir' || (e.kind === 'file' && e.preview === 'text')))
 const mergeable = computed(() => textChoice.value.length > 0)
 
@@ -677,6 +681,10 @@ function textBlocked(tab: TextTool): string {
   if (!canWrite.value) return t('tools.needWrite')
   const n = selected.value.size ? textChoice.value.length : 1
   if (selected.value.size && !n) return t('tools.needText')
+  if (selected.value.size && n > TEXT_MAX) {
+    if (!FOLDER_TOOLS.includes(tab)) return t('tools.textTooManyPair', { n: TEXT_MAX.toLocaleString() })
+    if (!allSelected.value) return t('tools.textTooMany', { n: TEXT_MAX.toLocaleString() })
+  }
   if (tab === 'split' && !(single.value?.kind === 'file' && single.value.preview === 'text')) return t('tools.needOneText')
   if ((tab === 'compare' || tab === 'join' || tab === 'append') && (!selected.value.size || n < 2)) return t('tools.needTwo')
   if (tab === 'append' && !textChoice.value.some((e) => e.kind === 'file')) return t('tools.needTwo')
@@ -708,7 +716,13 @@ function runTool(key: string) {
   const [kind, name] = key.split(':')
   if (kind === 'text') {
     textStart.value = name as TextTool
-    if (selected.value.size) {
+    if (selected.value.size && textChoice.value.length > TEXT_MAX) {
+      // Every item of the folder ticked, too many to send one by one: the folder itself.
+      const name = segments.value.at(-1) ?? location.value?.name ?? ''
+      notify(t('files.textWholeFolder', { n: textChoice.value.length.toLocaleString(), max: TEXT_MAX.toLocaleString(), name }), 'info', 8000)
+      mergingLeftOut.value = 0
+      merging.value = [{ path: path.value, name, kind: 'dir', size: 0 } as Entry]
+    } else if (selected.value.size) {
       mergingLeftOut.value = selectedEntries.value.length - textChoice.value.length
       merging.value = textChoice.value
     } else {
