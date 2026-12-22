@@ -206,6 +206,48 @@ def test_detect_each_groups_the_files(client, box):
     assert [(g["separator"], g["files"]) for g in only["groups"]] == [("|", 1)] and only["none"] == 3
 
 
+# A separator none of the ones tried by itself, typed by hand: "#|#" (and "|" inside a column).
+TYPED = [f"u{i}@x.com#|#pa|ss{i}#|#2026-01-0{i % 9 + 1}" for i in range(8)] + ["no separator here"]
+
+
+def test_detect_a_typed_separator(client, box):
+    c, loc = client
+    (box / "t").mkdir()
+    (box / "t" / "typed.txt").write_text("\n".join(TYPED) + "\n")
+    (box / "t" / "other.txt").write_text("a:b\nc:d\n")
+    auto = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["t/typed.txt"]}).json()
+    assert auto["separator"] != "#|#"
+    d = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["t/typed.txt"], "separator": "#|#"}).json()
+    assert (d["found"], d["separator"], d["columns"], d["matching"]) == (True, "#|#", 3, 8)
+    assert d["types"] == ["email", "text", "date"] and d["samples"][0] == ["u0@x.com", "pa|ss0", "2026-01-01"]
+    d = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["t"], "each": True, "separator": "#|#"}).json()
+    assert [(g["separator"], g["columns"], g["files"]) for g in d["groups"]] == [("#|#", 3, 1)]
+    assert d["none_names"] == ["t/other.txt"]
+    d = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["t/other.txt"], "separator": "##"}).json()
+    assert (d["found"], d["separator"]) == (False, None)  # no line has it
+    r = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["t"], "separator": "x" * 21})
+    assert r.status_code == 422
+
+
+def test_merge_with_a_typed_separator(client, db, settings, box):
+    c, loc = client
+    (box / "t").mkdir()
+    (box / "t" / "typed.txt").write_text("\n".join(TYPED) + "\n")
+    (box / "t" / "other.txt").write_text("a:b\nc:d\n")
+    job = _job(c, db, settings, loc, "merge", paths=["t"], dest="", name="one.txt", dedupe=False,
+               structure={"separator": "#|#", "columns": 3, "mode": "keep"},
+               column={"separator": "#|#", "fields": "1,3"})
+    assert job["state"] == "succeeded", job
+    assert (box / "one.txt").read_text().splitlines() == [f"u{i}@x.com#|#2026-01-0{i % 9 + 1}" for i in range(8)]
+    assert ["t/other.txt", "no_line_fit"] in job["result"]["skipped"]
+    job = _job(c, db, settings, loc, "merge", paths=["t"], dest="t", name="each.txt", dedupe=False,
+               structure={"each": True, "separator": "#|#", "out": "|"})
+    assert job["state"] == "succeeded", job
+    out = (box / "t" / "each.txt").read_text().splitlines()
+    assert out == [f"u{i}@x.com|pa|ss{i}|2026-01-0{i % 9 + 1}" for i in range(8)]
+    assert ["t/other.txt", "no_structure"] in job["result"]["skipped"]
+
+
 def test_detect_each_stops_at_the_first_files(client, box, monkeypatch):
     from dirhive.api.routes import text
 

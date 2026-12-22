@@ -43,6 +43,12 @@ upgrades the database).
 
 ### Archives and text files
 
+- By structure: the separator can be typed straight into a box beside the list (up to 20
+  characters, such as `##` or `#|#`; `\t` is a Tab), with no need to pick "another
+  separator" first. The lines are looked at again a moment after the last key (or on Enter),
+  for one file, all files by one structure, or each file by its own; picking from the list
+  clears what was typed, and emptying the box goes back to finding it. When no line has the
+  separator typed, the page says so.
 - By structure into one file, keeping the lines of one structure: a file none of whose lines
   fit is now listed as skipped (`no_line_fit`) and, with "originals to the trash", left where
   it is; before, it was counted as merged and moved to the trash with the others. Merge

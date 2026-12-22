@@ -201,7 +201,25 @@ const SHAPES_SHOWN = 5 // structures shown with their lines; the others in one s
 const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1)
 const detecting = ref(false)
 const detectError = ref('')
-const structureSep = computed(() => (structure.sepChoice === 'custom' ? structure.customSep : structure.sepChoice))
+/** A separator typed by hand is taken as it is; "\t" stands for a Tab. */
+const typedSep = (s: string) => s.replace(/\\t/g, '\t')
+const structureSep = computed(() => (structure.sepChoice === 'custom' ? typedSep(structure.customSep) : structure.sepChoice))
+let typing: ReturnType<typeof setTimeout> | undefined
+/** Typing a separator: it is used at once and the lines are looked at again a moment after the last key. */
+function typeSep() {
+  clearTimeout(typing)
+  if (!structure.customSep) { structure.sepChoice = 'auto'; return } // the watch below looks again
+  structure.sepChoice = 'custom'
+  typing = setTimeout(() => void detect(), 400)
+}
+function pickSep() {
+  clearTimeout(typing)
+  structure.customSep = ''
+}
+function detectNow() {
+  clearTimeout(typing)
+  void detect()
+}
 let detectRun = 0
 
 async function detect() {
@@ -233,7 +251,10 @@ async function detect() {
     if (run === detectRun) detecting.value = false
   }
 }
-watch(() => [tool.value, structure.sepChoice, eachMode.value], () => { if (tool.value === 'structure') void detect() }, { immediate: true })
+watch(() => [tool.value, structure.sepChoice, eachMode.value], (now, before) => {
+  if (now[1] === 'custom' && before?.[1] !== 'custom') return // typeSep looks after the typing
+  if (tool.value === 'structure') void detect()
+}, { immediate: true })
 const pct = (share: number) => `${Math.round(share * 1000) / 10}%`
 const sepName = (s: string | null) => (s === null ? '' : s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
 
@@ -778,15 +799,16 @@ const title = computed(() => {
             <div class="tt-opt">
               <label for="tt-st-sep">{{ t('textTools.separator') }}</label>
               <div class="tt-row">
-                <select id="tt-st-sep" v-model="structure.sepChoice" class="select">
+                <select id="tt-st-sep" v-model="structure.sepChoice" class="select" @change="pickSep">
                   <option value="auto">{{ t('structure.auto') }}</option>
                   <option v-for="s in SEPARATORS" :key="s" :value="s">{{ separatorOption(s) }}</option>
-                  <option value="custom">{{ t('textTools.customSeparator') }}</option>
+                  <option v-if="structure.sepChoice === 'custom'" value="custom" disabled hidden>{{ t('structure.manual') }}</option>
                 </select>
-                <input v-if="structure.sepChoice === 'custom'" v-model="structure.customSep" class="input tt-short" maxlength="20" :placeholder="t('textTools.separator')" :aria-label="t('textTools.separator')" @change="detect" />
+                <input id="tt-st-sep-text" v-model="structure.customSep" class="input tt-sep" maxlength="20" autocomplete="off" spellcheck="false" :placeholder="t('structure.manualPlaceholder')" :aria-label="t('structure.manual')" @input="typeSep" @keydown.enter.prevent="detectNow" />
                 <button type="button" class="btn btn-sm btn-ghost" :disabled="detecting" @click="detect">{{ detecting ? t('structure.detecting') : t('structure.again') }}</button>
               </div>
             </div>
+            <p class="tt-note">{{ t('structure.manualHint') }}</p>
             <div v-if="detectError" class="error-text" role="alert">{{ detectError }}</div>
             <template v-else-if="eachMode && detectedEach">
               <p v-if="detectedEach.found" class="tt-found">
@@ -819,7 +841,7 @@ const title = computed(() => {
                 {{ t('structure.found', { sep: sepName(detected.separator), n: detected.columns, matching: formatCount(detected.matching), lines: formatCount(detected.lines), pct: pct(detected.share) }) }}
               </p>
               <p v-else class="error-text" role="alert">
-                {{ detected.unsure ? t('structure.unsure', { sep: sepName(detected.separator), n: detected.columns, pct: pct(detected.share) }) : detected.separator ? t('structure.notFound', { sep: sepName(detected.separator), n: detected.columns, pct: pct(detected.share) }) : t('structure.nothing') }}
+                {{ detected.unsure ? t('structure.unsure', { sep: sepName(detected.separator), n: detected.columns, pct: pct(detected.share) }) : detected.separator ? t('structure.notFound', { sep: sepName(detected.separator), n: detected.columns, pct: pct(detected.share) }) : structure.sepChoice === 'custom' ? t('structure.manualNone', { sep: structureSep }) : t('structure.nothing') }}
               </p>
               <div v-if="detected.samples.length" class="table-wrap">
                 <table class="table tt-sample">

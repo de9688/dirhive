@@ -466,6 +466,7 @@ svg[class*='type-'] { color: var(--type); }
 .tt-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .tt-row .input { width: auto; flex: 1 1 140px; }
 .tt-row .input.tt-short { flex: 0 0 auto; width: 96px; }
+.tt-row .input.tt-sep { flex: 1 1 160px; min-width: 120px; }
 .tt-row .input.tt-mid { flex: 0 0 auto; width: 150px; }
 .tt-more { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; }
 .tt-more > summary { cursor: pointer; font-size: 14px; font-weight: 500; }
