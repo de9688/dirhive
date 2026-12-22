@@ -468,3 +468,23 @@ def test_each_file_its_own_structure_with_helpers(client, db, settings, box, ext
     assert one["structure"] == many["structure"] == 6
     assert ["s/words.txt", "no_structure"] in many["skipped"]
     assert one["lines_out"] == many["lines_out"] > 0
+
+
+@pytest.mark.parametrize("extra", [{"dedupe": False}, {}, {"sort": "asc"}])
+def test_no_line_of_the_structure_with_helpers(client, db, settings, box, extra):
+    """One structure for all, files cut into pieces: the files with no line of it are the same
+    skipped ones as in one process."""
+    c, loc = client
+    (box / "s").mkdir()
+    (box / "s" / "pipe.txt").write_text("".join(f"s{i % 40}.com|u{i}|p{i}\n" for i in range(120)) + "junk\n")
+    (box / "s" / "dash.txt").write_text("".join(f"u{i % 50}@x.com----p{i}\n" for i in range(90)))
+    (box / "s" / "mixed.txt").write_text("".join(f"w{i}----v{i}\n" for i in range(60)) + "a.com|b|c\n")
+    for n in range(4):  # small files sharing a piece
+        (box / "s" / f"z{n}.txt").write_text("".join(f"h{n}{i}:u:p\n" for i in range(12)))
+    body = {"paths": ["s"], "dest": "", "structure": {"separator": "|", "columns": 3}, **extra}
+    one = _run(c, db, settings, loc, 1, {**body, "name": "one.txt"})
+    many = _run(c, db, settings, loc, 3, {**body, "name": "many.txt"})
+    assert (box / "one.txt").read_bytes() == (box / "many.txt").read_bytes()
+    want = sorted([["s/dash.txt", "no_line_fit"]] + [[f"s/z{n}.txt", "no_line_fit"] for n in range(4)])
+    assert sorted(one["skipped"]) == sorted(many["skipped"]) == want
+    assert one["skipped_why"] == many["skipped_why"] == {"no_line_fit": 5}

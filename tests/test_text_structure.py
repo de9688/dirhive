@@ -293,3 +293,53 @@ def test_typed_each_uses_the_types_of_each_file(client, db, settings, box):
     job = _job(c, db, settings, loc, "merge", **{**_each_body(typed=True), "paths": ["t"], "dest": "t"})
     assert job["state"] == "succeeded", job
     assert (box / "t" / "all.txt").read_text().splitlines() == [f"u{i}@x.com----p{i}" for i in range(20)]
+
+
+def _fit_files(box):
+    s = box / "fit"
+    s.mkdir()
+    (s / "a_good.txt").write_text("".join(f"u{i}@m.com|pw{i}|s{i}.com\n" for i in range(10)))
+    (s / "b_some_bad.txt").write_text("u1@m.com|pw1|s1.com\njunk line\nu2@m.com|pw2|s2.com\n")
+    (s / "c_other.txt").write_text("x1----y1\nx2----y2\n")
+    return s
+
+
+SHAPE = {"separator": "|", "columns": 3}
+
+
+def test_merge_lists_a_file_with_no_line_of_the_structure(client, db, settings, box):
+    """One structure for all, into one file: a file none of whose lines fit is skipped, not
+    counted as merged; the others give their lines that fit."""
+    c, loc = client
+    _fit_files(box)
+    job = _job(c, db, settings, loc, "merge", paths=["fit"], dest="", name="all.txt", dedupe=False,
+               structure={**SHAPE, "mode": "keep"})
+    assert job["state"] == "succeeded", job
+    r = job["result"]
+    assert r["skipped"] == [["fit/c_other.txt", "no_line_fit"]] and r["skipped_count"] == 1
+    assert r["skipped_why"] == {"no_line_fit": 1}
+    assert r["lines_out"] == 12 and r["structure"] == 3
+    assert (box / "all.txt").read_text().splitlines()[-2:] == ["u1@m.com|pw1|s1.com", "u2@m.com|pw2|s2.com"]
+
+
+def test_a_file_with_no_line_of_the_structure_stays_out_of_the_trash(client, db, settings, box):
+    c, loc = client
+    s = _fit_files(box)
+    job = _job(c, db, settings, loc, "merge", paths=["fit"], dest="", name="all.txt", dedupe=False,
+               structure={**SHAPE, "mode": "keep"}, trash_sources=True)
+    assert job["state"] == "succeeded", job
+    assert (job["result"]["trashed"], job["result"]["trash_left"]) == (2, 1)
+    assert sorted(p.name for p in s.iterdir()) == ["c_other.txt"]
+    assert (s / "c_other.txt").read_text() == "x1----y1\nx2----y2\n"
+
+
+def test_dropping_a_structure_skips_no_file(client, db, settings, box):
+    """Dropping the lines of the structure: a file of other lines only is kept whole, and a
+    file all of whose lines were dropped did what was asked: neither is listed."""
+    c, loc = client
+    _fit_files(box)
+    job = _job(c, db, settings, loc, "merge", paths=["fit"], dest="", name="all.txt", dedupe=False,
+               structure={**SHAPE, "mode": "drop"})
+    assert job["state"] == "succeeded", job
+    assert job["result"]["skipped"] == [] and job["result"]["skipped_why"] == {}
+    assert (box / "all.txt").read_text().splitlines() == ["junk line", "x1----y1", "x2----y2"]

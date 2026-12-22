@@ -43,6 +43,11 @@ upgrades the database).
 
 ### Archives and text files
 
+- By structure into one file, keeping the lines of one structure: a file none of whose lines
+  fit is now listed as skipped (`no_line_fit`) and, with "originals to the trash", left where
+  it is; before, it was counted as merged and moved to the trash with the others. Merge
+  results give `skipped_why`, the files skipped by why, and the page says which were left out
+  for having no line of the structure instead of calling them "not text".
 - Copy with more than 10,000 items ticked: sent as several copy jobs of 10,000 each, with the
   same result as fewer, where before it said to select fewer.
 - Pack and add to archive with more than 10,000 items ticked: greyed, saying how many they
