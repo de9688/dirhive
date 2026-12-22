@@ -21,7 +21,8 @@ params: {"location_id", "paths": [...], "dest": folder, "name": file name,
          "sort_numeric": bool, "prefix": str, "suffix": str, "headers": bool, "newline": "lf" | "crlf"}
 
 Files are read in the order given (a folder's files sorted by path), each decoded on its
-own (UTF-8, UTF-16 with a byte order mark, otherwise GB18030), and written as UTF-8 into a
+own (UTF-16 with a byte order mark, otherwise UTF-8 or GB18030, whichever most lines of its
+start, middle and end are in; a line that is not in it is read in the other), and written as UTF-8 into a
 new file: nothing is ever replaced, a taken name gets a number. Each line goes through the
 steps in the order listed above: trimmed, kept or dropped by its structure (``structure``:
 exactly that many columns of that separator, of those types; with "out" the columns of a line kept
@@ -123,7 +124,8 @@ MAX_WORDS = 200
 MAX_PATTERN = 1000
 CASES = ("none", "upper", "lower")
 SORTS = ("none", "asc", "desc", "shuffle")
-_SAMPLE = 64 * 1024
+_SAMPLE = 64 * 1024  # bytes of a file's start, middle and end its encoding is told from
+_READ = 1024 * 1024
 _RECORD = struct.Struct("<QBI")  # sequence number, 1 for a header line, length of the UTF-8 bytes
 _LENGTH = struct.Struct("<I")
 _NUMBER = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
@@ -135,19 +137,140 @@ class TextError(StorageError):
         super().__init__(path, message, code=code, status=status)
 
 
-def detect_encoding(sample: bytes) -> str | None:
-    """The encoding of a file starting with ``sample``, or None when it looks binary."""
+_BAD = "\N{REPLACEMENT CHARACTER}"
+_WIDE = re.compile("[\u0800-\U0010ffff]")  # three bytes or more in UTF-8
+# What a line of a GB18030 file has when it is UTF-8 after all: a few GB18030 characters may
+# be UTF-8 by chance, but hardly ever two characters of three bytes.
+_TWO_WIDE = re.compile("[\u0800-\U0010ffff].*[\u0800-\U0010ffff]", re.S)
+_ESCAPED = re.compile("[\udc80-\udcff]")  # a byte that is not UTF-8, decoded with "surrogateescape"
+
+
+def _split_raw(data: bytes) -> list[bytes]:
+    """The lines of ``data`` (UTF-8 or GB18030, where a line end is never part of another
+    character) without their ends, as io.TextIOWrapper(newline=None) cuts them."""
+    if b"\r" in data:
+        data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    lines = data.split(b"\n")
+    if not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def _is_utf8(text: str, bad: int) -> bool:
+    """Whether a line is UTF-8 with ``bad`` characters damaged, going by what it reads as in
+    UTF-8. Two bytes of GB18030 are often a character there by chance, three hardly ever, so
+    those count four times as much."""
+    beyond = len(text) - len(text.encode("ascii", "ignore"))
+    wide = len(_WIDE.findall(text))
+    return 4 * (wide - bad) + beyond - wide > 4 * bad
+
+
+def _votes(lines: list[bytes]) -> tuple[int, int]:
+    """How many of ``lines`` read as UTF-8 and how many do not; those of plain ASCII, which
+    are the same in both encodings, count for neither."""
+    utf8 = other = 0
+    for raw in lines:
+        if raw.isascii():
+            continue
+        text, _ = codecs.utf_8_decode(raw, "replace", False)  # without a character cut at the end
+        bad = text.count(_BAD)
+        if not bad or _is_utf8(text, bad):
+            utf8 += not text.isascii()
+        else:
+            other += 1
+    return utf8, other
+
+
+def detect_encoding(sample: bytes, *more: bytes) -> str | None:
+    """The encoding of a file starting with ``sample``, or None when it looks binary. Without
+    a byte order mark it is the one most lines are in, of the sample and of the pieces from
+    further on (``more``, whose first and last lines may be cut): a file may start with
+    ASCII only, or have a wrong byte in a line or two."""
     if sample.startswith(codecs.BOM_UTF8):
         return "utf-8-sig"
     if sample.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         return "utf-16"
     if b"\0" in sample:
         return None
+    utf8, other = _votes(_split_raw(sample))
+    for piece in more:
+        u, o = _votes(_split_raw(piece)[1:-1])
+        utf8, other = utf8 + u, other + o
+    return "gb18030" if other > utf8 else "utf-8"
+
+
+def encoding_of(handle) -> str | None:
+    """detect_encoding of an open file, from its start, its middle and its end; the handle is
+    left at the start."""
+    size = handle.seek(0, io.SEEK_END)
+    handle.seek(0)
+    pieces = [handle.read(_SAMPLE)]
+    if size > _SAMPLE:
+        for at in ((size - _SAMPLE) // 2, size - _SAMPLE):
+            handle.seek(at)
+            pieces.append(handle.read(_SAMPLE))
+    handle.seek(0)
+    return detect_encoding(*pieces)
+
+
+def line_text(raw: bytes, encoding: str) -> str:
+    """One line of a file most of whose lines are in ``encoding`` ("utf-8" or "gb18030"). A
+    line that is not is read in the other one, as files put together from several are; and
+    one with bytes wrong in both, in the one that leaves the fewest characters unread."""
+    if raw.isascii():
+        return raw.decode("ascii")
     try:
-        codecs.getincrementaldecoder("utf-8")("strict").decode(sample, final=False)
-        return "utf-8"
+        text = raw.decode("utf-8")
+        if encoding == "utf-8" or _TWO_WIDE.search(text):
+            return text
     except UnicodeDecodeError:
-        return "gb18030"
+        pass
+    if encoding == "gb18030":
+        try:
+            return raw.decode("gb18030")
+        except UnicodeDecodeError:
+            pass
+    text = raw.decode("utf-8", "replace")
+    bad = text.count(_BAD)
+    if _is_utf8(text, bad):
+        return text
+    other = raw.decode("gb18030", "replace")
+    worse = other.count(_BAD)
+    if worse == bad:
+        return text if encoding == "utf-8" else other
+    return text if bad < worse else other
+
+
+def _split_text(text: str) -> list[str]:
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def decode_lines(data: bytes, encoding: str) -> list[str]:
+    """The lines of a piece of a file made of whole lines, without their ends; ``encoding``
+    as detect_encoding gives it for the file (or "utf-16-le"/"-be" past its start). In UTF-8
+    and GB18030 each line is what line_text makes of it."""
+    if encoding.startswith("utf-16"):
+        return _split_text(data.decode(encoding, "replace"))
+    if encoding == "utf-8-sig":
+        data, encoding = data.removeprefix(codecs.BOM_UTF8), "utf-8"
+    # The whole piece at once, and one line at a time only where that does not do.
+    try:
+        lines = _split_text(data.decode("ascii" if data.isascii() else encoding))
+    except UnicodeDecodeError:
+        if encoding == "gb18030":
+            return [line_text(raw, encoding) for raw in _split_raw(data)]
+        return [line_text(line.encode("utf-8", "surrogateescape"), encoding) if _ESCAPED.search(line) else line
+                for line in _split_text(data.decode("utf-8", "surrogateescape"))]
+    if encoding == "gb18030" and not data.isascii():
+        also = _split_text(data.decode("utf-8", "surrogateescape"))
+        return [line if line.isascii() or _ESCAPED.search(utf8) or not _TWO_WIDE.search(utf8) else utf8
+                for line, utf8 in zip(lines, also, strict=True)]
+    return lines
 
 
 @dataclass
@@ -265,6 +388,23 @@ def counted(handle, on_bytes) -> io.BufferedReader:
     return io.BufferedReader(_Counting(handle, on_bytes), 1024 * 1024)
 
 
+def _whole_lines(handle, on_bytes):
+    """The rest of a file (UTF-8 or GB18030) in pieces of about a megabyte, each ending with a
+    line end; one line longer than that is a piece of its own."""
+    parts: list[bytes] = []
+    while data := handle.read(_READ):
+        on_bytes(len(data))
+        # A "\r" at the very end may be half of a "\r\n": left for the next piece.
+        cut = max(data.rfind(b"\n"), data.rfind(b"\r", 0, len(data) - 1)) + 1
+        if cut:
+            yield b"".join((*parts, data[:cut]))
+            parts.clear()
+        if cut < len(data):
+            parts.append(data[cut:])
+    if parts:
+        yield b"".join(parts)
+
+
 def _lines(adapter: StorageAdapter, files: list[tuple[str, int]], stats: Stats, *, headers: bool,
            on_bytes, check, on_file=None):
     """(is_header, line) for every line of every file, without its line ending; ``on_file`` is
@@ -276,23 +416,28 @@ def _lines(adapter: StorageAdapter, files: list[tuple[str, int]], stats: Stats, 
             stats.skip(path, exc.code or "unreadable")
             continue
         try:
-            sample = handle.read(_SAMPLE)
-            encoding = detect_encoding(sample)
+            encoding = encoding_of(handle)
             if encoding is None:
                 stats.skip(path, "binary")
                 continue
-            handle.seek(0)
             stats.files += 1
             stats.encodings[encoding] = stats.encodings.get(encoding, 0) + 1
             if on_file is not None:
                 on_file(path)
             if headers:
                 yield True, f"==> {path} <=="
-            reader = io.TextIOWrapper(counted(handle, on_bytes), encoding=encoding, errors="replace", newline=None)
-            for count, line in enumerate(reader):
-                if count % 50_000 == 0:
-                    check()
-                yield False, line[:-1] if line.endswith("\n") else line
+            if encoding == "utf-16":
+                reader = io.TextIOWrapper(counted(handle, on_bytes), encoding=encoding, errors="replace", newline=None)
+                for count, line in enumerate(reader):
+                    if count % 50_000 == 0:
+                        check()
+                    yield False, line[:-1] if line.endswith("\n") else line
+                continue
+            for data in _whole_lines(handle, on_bytes):
+                check()
+                for line in decode_lines(data, encoding):
+                    yield False, line
+                encoding = "utf-8" if encoding == "utf-8-sig" else encoding  # the mark is only at the start
         finally:
             handle.close()
 
