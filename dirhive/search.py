@@ -69,7 +69,7 @@ def to_ns(value: datetime | None) -> int | None:
     return None if value is None else int(value.timestamp() * 1_000_000_000)
 
 
-def _like_pattern(term: str) -> str:
+def like_pattern(term: str) -> str:
     escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{escaped}%"
 
@@ -84,7 +84,7 @@ def conditions(dialect: str, location_id: int, f: Filters) -> list:
         # name is in the name index, the path in none of these.
         where.append(Entry.name != "")
     for term in f.terms:
-        pattern = _like_pattern(term)
+        pattern = like_pattern(term)
         # SQLite's LIKE already ignores ASCII case, and lower() would not do more.
         where.append(Entry.name.like(pattern, escape="\\") if dialect == "sqlite"
                      else Entry.name.ilike(pattern, escape="\\"))

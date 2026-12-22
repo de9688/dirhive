@@ -99,7 +99,7 @@ const merge = reactive({
   checkKeep: 'valid' as 'valid' | 'invalid',
 })
 const FORMATS = ['email', 'phone', 'mobile_cn', 'integer', 'number', 'url', 'address', 'ipv4', 'date', 'hex', 'letters_digits', 'regex'] as const
-const SEPARATORS = [':', '：', '----', '\t', ',', '，', ';', '；', '|', ' ']
+const SEPARATORS: string[] = [':', '：', '----', '\t', ',', '，', ';', '；', '|', ' ']
 const separatorLabel = (s: string) => (s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
 const separatorOption = (s: string) => t('textTools.separatorIs', { s: separatorLabel(s) })
 const separator = computed(() => (merge.separator === 'custom' ? merge.customSeparator : merge.separator))
@@ -178,6 +178,7 @@ const sample = computed(() => props.entries.find((e) => e.kind === 'file')?.name
 interface Detected {
   found: boolean; unsure?: boolean; separator: string | null; columns: number; matching: number; share: number; lines: number
   samples: string[][]; types: string[]; candidates: { separator: string; columns: number; share: number }[]
+  others: number; other_names: string[]
 }
 /** Each file's own structure, put together by separator and columns (detect with each). */
 interface ShapeGroup { separator: string; columns: number; files: number; lines: number; matching: number; share: number; types: string[]; samples: string[][]; names: string[] }
@@ -255,6 +256,22 @@ watch(() => [tool.value, structure.sepChoice, eachMode.value], (now, before) => 
   if (now[1] === 'custom' && before?.[1] !== 'custom') return // typeSep looks after the typing
   if (tool.value === 'structure') void detect()
 }, { immediate: true })
+/** Other separators a click can choose when none, or not surely, was found by itself. */
+const candidates = computed(() => {
+  const d = detected.value
+  return d && !d.found && structure.sepChoice === 'auto' ? d.candidates.filter((c) => c.share >= 0.2).slice(0, 4) : []
+})
+function useSeparator(s: string) {
+  clearTimeout(typing)
+  if (SEPARATORS.includes(s)) {
+    structure.customSep = ''
+    structure.sepChoice = s // the watch above looks at the lines again
+    return
+  }
+  structure.customSep = s
+  structure.sepChoice = 'custom'
+  void detect()
+}
 const pct = (share: number) => `${Math.round(share * 1000) / 10}%`
 const sepName = (s: string | null) => (s === null ? '' : s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
 
@@ -843,6 +860,17 @@ const title = computed(() => {
               <p v-else class="error-text" role="alert">
                 {{ detected.unsure ? t('structure.unsure', { sep: sepName(detected.separator), n: detected.columns, pct: pct(detected.share) }) : detected.separator ? t('structure.notFound', { sep: sepName(detected.separator), n: detected.columns, pct: pct(detected.share) }) : structure.sepChoice === 'custom' ? t('structure.manualNone', { sep: structureSep }) : t('structure.nothing') }}
               </p>
+              <div v-if="candidates.length" class="tt-row tt-candidates">
+                <span class="muted">{{ t('structure.useOne') }}</span>
+                <button v-for="c in candidates" :key="c.separator" type="button" class="btn btn-sm" :disabled="detecting" @click="useSeparator(c.separator)">
+                  {{ t('structure.candidate', { sep: sepName(c.separator), n: c.columns, pct: pct(c.share) }) }}
+                </button>
+              </div>
+              <p v-if="detected.found && detected.share < 0.6" class="tt-warn">{{ t('structure.fewFit', { pct: pct(1 - detected.share) }) }}</p>
+              <div v-if="detected.others" class="tt-warn">
+                {{ t('structure.others', { n: detected.others, names: detected.other_names.map(baseName).join(t('byLength.comma')) }) }}
+                <button v-if="!single" type="button" class="btn btn-sm" @click="structure.how = 'each'">{{ t('structure.othersSwitch') }}</button>
+              </div>
               <div v-if="detected.samples.length" class="table-wrap">
                 <table class="table tt-sample">
                   <thead><tr><th v-for="(type, i) in detected.types" :key="i">

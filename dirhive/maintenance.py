@@ -2,7 +2,8 @@
 # Copyright (C) 2026 DirHive contributors
 """Housekeeping, run by the worker every few minutes (and by ``dirhive maintenance``).
 
-- Trash older than ``DIRHIVE_TRASH_DAYS`` days is deleted for good (0 keeps it).
+- Trash older than ``DIRHIVE_TRASH_DAYS`` days is deleted for good (0 keeps it), and what
+  is left of a trash that was emptied.
 - Resumable uploads that nobody added to for ``DIRHIVE_UPLOAD_EXPIRE_HOURS`` are dropped,
   with their temporary files.
 - Thumbnails not shown for ``DIRHIVE_THUMBNAIL_DAYS`` days, and those of deleted
@@ -12,7 +13,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import time
 from datetime import timedelta
 
 from sqlalchemy import select
@@ -32,6 +35,7 @@ _BATCH = 200
 def run(sessions: sessionmaker[Session], settings) -> dict:
     return {
         "trash_purged": purge_old_trash(sessions, settings.trash_days),
+        "trash_discarded": _delete_discarded(sessions),
         "uploads_expired": expire_uploads(sessions, settings.upload_expire_hours),
         "thumbnails_purged": purge_thumbnails(sessions, settings),
         "notifications_purged": _purge_notifications(sessions),
@@ -58,9 +62,31 @@ def purge_thumbnails(sessions: sessionmaker[Session], settings) -> int:
     return purge(settings, location_ids)
 
 
-def purge_old_trash(sessions: sessionmaker[Session], days: int) -> int:
-    if days <= 0:
-        return 0
+def _delete_discarded(sessions: sessionmaker[Session]) -> int:
+    """What is left of a trash that was emptied, when the server stopped before it was done."""
+    with sessions() as s:
+        locations = s.scalars(select(Location).where(Location.enabled.is_(True))).all()
+    count = 0
+    for location in locations:
+        with contextlib.suppress(StorageError):
+            count += adapter_for(location).delete_discarded(older=3600)  # not one being deleted now
+    return count
+
+
+def purge_old_trash(sessions: sessionmaker[Session], days: int, seconds: float = 20.0) -> int:
+    """Deletes what has been in the trash for longer than ``days``, for about ``seconds`` at
+    most: a job may put many thousands of files there in a day, and the next run goes on."""
+    until = time.monotonic() + seconds
+    purged = 0
+    while days > 0:
+        gone = _purge_some(sessions, days)
+        purged += gone
+        if gone < _BATCH or time.monotonic() > until:
+            break
+    return purged
+
+
+def _purge_some(sessions: sessionmaker[Session], days: int) -> int:
     cutoff = utcnow() - timedelta(days=days)
     purged = 0
     with sessions() as s:

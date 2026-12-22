@@ -4,9 +4,9 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
-import { formatCount, formatDate, formatSize } from '../format'
+import { formatCount, formatDate, formatDuration, formatSize } from '../format'
 import { hasKey, t } from '../i18n'
-import { FINISHED, jobProgress, jobError } from '../jobs'
+import { FINISHED, jobError, jobPace, jobProgress, noteProgress } from '../jobs'
 import { can, locationById, refreshLocations, session } from '../session'
 import { notifyError } from '../toast'
 import type { AppendResult, CleanResult, CompareResult, ConvertResult, ExtractResult, Job, JobEvent, JoinResult, JobState, MergeResult, EditResult, PackResult, Page, SplitResult, StatsResult, TransferResult } from '../types'
@@ -28,6 +28,7 @@ async function load(more = false) {
     const page = await api.get<Page<Job>>('/jobs', {
       state: state.value, limit: 50, before_id: more ? nextBefore.value : undefined,
     })
+    page.items.forEach(noteProgress)
     jobs.value = more ? [...jobs.value, ...page.items] : page.items
     nextBefore.value = page.next_before_id ?? null
   } catch (e) {
@@ -130,8 +131,7 @@ function target(job: Job): string {
 function duration(job: Job): string {
   if (!job.started_at) return '—'
   const end = job.finished_at ? new Date(job.finished_at) : new Date()
-  const seconds = Math.max(0, Math.round((end.getTime() - new Date(job.started_at).getTime()) / 1000))
-  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+  return formatDuration((end.getTime() - new Date(job.started_at).getTime()) / 1000)
 }
 
 function summary(job: Job): string {
@@ -261,7 +261,7 @@ onBeforeUnmount(() => window.clearTimeout(timer))
                 <div class="progress" :class="{ indeterminate: jobProgress(job) === null }">
                   <div :style="{ width: `${jobProgress(job) ?? 0}%` }" />
                 </div>
-                <span class="faint" style="font-size: 12px">{{ job.progress.message }}</span>
+                <span class="faint" style="font-size: 12px">{{ [job.progress.message, jobPace(job)].filter(Boolean).join(' · ') }}</span>
               </div>
               <div v-else-if="job.state === 'failed'" class="error-text">{{ jobError(job) }}</div>
               <div v-else-if="summary(job)" class="faint" style="font-size: 12px">{{ summary(job) }}</div>

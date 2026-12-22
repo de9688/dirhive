@@ -1131,6 +1131,16 @@ DETECT_SHARE = 0.6  # lines that must have the structure for it to count as foun
 # When every column is plain text (words of a sentence look like that too), found on its
 # own only with this many; never with spaces, which any sentence has.
 DETECT_SHARE_TEXT = 0.9
+DETECT_SHARE_CHOSEN = 0.2  # with the separator chosen by hand, whose share is shown
+# Text has these hardly ever, so DETECT_SHARE is enough with them even in columns of text.
+_CLEAR = {"----", "|", "\t", "｜", "||", "::", "##", "@@", "$$", "&&", "^^"}
+# In web addresses, dates and passwords too: tried when none of the others is found.
+_DASH = " - "
+_LAST_SEPARATORS = ("｜", "#", "=", "/", "~", "^", "*", "&", "\\", "、", _DASH)
+# Signs one after the other, such as "---", "||", "=>" or "#|#", are tried when many lines have them.
+_SIGNS = re.compile(r"[-|:=~*#/\\&+^@$%<>｜：—]{2,20}")
+_ARROWS = {"->", "=>", "-->", "==>", "<>"}
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://")
 # A file with more than can be looked at is read in three places, its start, its middle and its
 # end (a third of the lines and of the bytes from each), so that a header, notes or lines of
 # another kind at its start do not decide its structure alone.
@@ -1157,8 +1167,10 @@ def guess_type(values: list[str]) -> str:
 def _shape(lines: list[str], separator: str) -> dict:
     counts: dict[int, int] = {}
     for line in lines:
-        n = len(tm.split_fields(line, separator))
-        counts[n] = counts.get(n, 0) + 1
+        fields = tm.split_fields(line, separator)
+        n = len(fields)
+        if n < 2 or any(fields):  # not a ruler ("--------")
+            counts[n] = counts.get(n, 0) + 1
     columns, matching = max(((n, c) for n, c in counts.items() if n >= 2), key=lambda x: (x[1], x[0]),
                             default=(1, 0))
     return {"separator": separator, "columns": columns, "matching": matching,
@@ -1171,7 +1183,7 @@ def _thirds(count: int) -> tuple[int, int, int]:
     return third + (extra > 0), third + (extra > 1), third
 
 
-def _spread(rows: list, wanted: int) -> list:
+def spread(rows: list, wanted: int) -> list:
     """``rows``, or when there are more than ``wanted``, that many of them: about a third
     each from their start, their middle and their end, in their order."""
     if len(rows) <= wanted:
@@ -1228,7 +1240,7 @@ def _part(handle, size: int, width: int, where: str, want: int, codec: str, unit
 
 def _file_lines(handle, encoding: str, wanted: int, budget: int) -> tuple[list[str], int]:
     """Up to ``wanted`` lines of an open file, from at most ``budget`` of its bytes: all of
-    them when it is small, else as many from its start, its middle and its end (_spread);
+    them when it is small, else as many from its start, its middle and its end (spread);
     and how many bytes were looked at."""
     size = handle.seek(0, io.SEEK_END)
     handle.seek(0)
@@ -1236,7 +1248,7 @@ def _file_lines(handle, encoding: str, wanted: int, budget: int) -> tuple[list[s
         data = handle.read()
         lines = _LINE_END.split(data.decode(encoding, "replace")) if encoding == "utf-16" else \
             tm.decode_lines(data, encoding)
-        return _spread(_rows(lines), wanted), size
+        return spread(_rows(lines), wanted), size
     # Past its start a file has no byte order mark: what the middle and the end are read as.
     later, unit = encoding, 1
     if encoding == "utf-8-sig":
@@ -1254,13 +1266,16 @@ def _file_lines(handle, encoding: str, wanted: int, budget: int) -> tuple[list[s
     return lines, used
 
 
-def _sample(adapter, files: list[tuple[str, int]], stats, max_lines: int, max_bytes: int) -> list[str]:
-    """The lines looked at to find the structure of ``files``: of each in turn, up to the
-    lines and bytes the ones before left (_file_lines), from its start, middle and end."""
-    lines: list[str] = []
-    budget = max_bytes
-    for path, _size in files:
-        if len(lines) >= max_lines or budget <= 0:
+def _sample(adapter, files: list[tuple[str, int]], stats, max_lines: int, max_bytes: int) -> list[list[str]]:
+    """The lines looked at to find the structure of ``files``, those of each file by itself:
+    all get the same share of the lines and bytes, and what the small ones do not need goes to
+    the bigger ones; of each from its start, middle and end (_file_lines)."""
+    found: list[list[str]] = [[] for _ in files]
+    lines_left, budget = max_lines, max_bytes
+    by_size = sorted(range(len(files)), key=lambda i: files[i][1])
+    for done, i in enumerate(by_size):
+        path, rest = files[i][0], len(files) - done
+        if not lines_left or budget <= 0:
             break
         try:
             handle = adapter.open_read(path)
@@ -1274,48 +1289,123 @@ def _sample(adapter, files: list[tuple[str, int]], stats, max_lines: int, max_by
                 continue
             stats.files += 1
             stats.encodings[encoding] = stats.encodings.get(encoding, 0) + 1
-            got, used = _file_lines(handle, encoding, max_lines - len(lines), budget)
+            found[i], used = _file_lines(handle, encoding, -(-lines_left // rest), -(-budget // rest))
         finally:
             handle.close()
-        lines.extend(got)
+        lines_left -= len(found[i])
         budget -= used
-    return lines
+    return found
+
+
+def _separators(lines: list[str]) -> list[str]:
+    """What to try by itself: the usual separators and signs one after the other that many of
+    ``lines`` have, without the ones that are only a part of those ("|" when it is "||")."""
+    count: dict[str, int] = {}
+    for line in lines:
+        for run in set(_SIGNS.findall(_SCHEME.sub("", line))):
+            if len(set(run)) == 1 or run in _ARROWS or (len(run) > 2 and run == run[::-1]):
+                count[run] = count.get(run, 0) + 1
+    runs = [run for run, n in sorted(count.items(), key=lambda x: -x[1])[:5] if n >= 0.2 * len(lines)]
+    tried = list(DETECT_SEPARATORS)
+    if sum(_DASH in line for line in lines) >= DETECT_SHARE * len(lines):  # "a - b": not the spaces
+        tried[tried.index(" ")] = _DASH
+    for run in runs:
+        having = [line.replace(run, "\0") for line in lines if run in line]
+        for part in [t for t in tried if t in run and t != run]:
+            if sum(part in line for line in having) < 0.2 * len(having):
+                tried.remove(part)
+        if run not in tried:
+            tried.append(run)
+    return tried
+
+
+def _best(tried: list[dict]) -> dict | None:
+    if not tried:
+        return None
+    top = max(t["share"] for t in tried)
+    near = [t for t in tried if t["share"] >= top - 0.05]
+    if any(t["separator"] in _CLEAR for t in near):  # "a|two words": not the space
+        near = [t for t in near if t["separator"] != " "]
+    # Of the separators about as good as the best, the one giving the most columns
+    # ("https://a.com|user|pw" has one ":" in every line too, but "|" gives 3 columns).
+    return max(near, key=lambda t: (t["columns"], t["share"]))
+
+
+def _judged(lines: list[str], shape: dict, last: bool = False) -> dict:
+    """``shape`` with its columns' types, some lines split up, and whether it counts as found
+    by itself: enough lines have it, and more must when it might be ordinary text."""
+    separator, columns = shape["separator"], shape["columns"]
+    fitting = [row for row in (tm.split_fields(line, separator) for line in lines)
+               if len(row) == columns and any(row)]
+    # The types and the examples come from all over the lines too, not only their start.
+    typed = spread(fitting, _TYPE_ROWS)
+    types = [guess_type([row[i] for row in typed]) for i in range(columns)]
+    plain = all(t == "text" for t in types)
+    if last:
+        needed = 2.0 if plain else DETECT_SHARE_TEXT
+    elif not plain or separator in _CLEAR or (len(separator) > 2 and separator != _DASH):
+        needed = DETECT_SHARE
+    else:
+        needed = 2.0 if separator == " " else DETECT_SHARE_TEXT
+    found = shape["share"] >= needed
+    return {**shape, "types": types, "found": found, "unsure": shape["share"] >= DETECT_SHARE and not found,
+            "samples": [[part[:200] for part in row] for row in spread(fitting, 5)]}
+
+
+def _find(lines: list[str]) -> tuple[dict | None, list[dict]]:
+    """The structure of ``lines`` found by itself (_judged; None when no separator is in
+    them), and all that were tried."""
+    tried = [t for t in (_shape(lines, sep) for sep in _separators(lines)) if t["matching"]]
+    best = _best(tried)
+    judged = _judged(lines, best) if best else None
+    if judged and judged["found"]:
+        return judged, tried
+    # A list of addresses or dates has no columns.
+    if lines and guess_type(spread(lines, _TYPE_ROWS)) == "text":
+        more = [t for t in (_shape(lines, sep) for sep in _LAST_SEPARATORS) if t["matching"]]
+        other = _best(more)
+        tried += more
+        if other and (judged is None or other["share"] > judged["share"] or not judged["unsure"]):
+            second = _judged(lines, other, last=True)
+            if second["found"] or judged is None or (second["unsure"] and not judged["unsure"]):
+                judged = second
+    return judged, tried
 
 
 def detect_structure(adapter, files: list[tuple[str, int]], separator: str | None = None, *,
-                     max_lines: int = DETECT_LINES, max_bytes: int = DETECT_BYTES) -> dict:
-    """The separator and number of columns most of the lines looked at of ``files`` have (of a
-    file bigger than what is read, lines of its start, its middle and its end: _sample), how
-    many lines have them, some of them split up and a guess of each column's type. With
-    ``separator`` only that one is tried. ``found`` is False when too few lines fit, and
-    (``unsure``) when found by itself in columns of plain text only, which might be words."""
+                     max_lines: int = DETECT_LINES, max_bytes: int = DETECT_BYTES,
+                     enough: float = DETECT_SHARE_CHOSEN) -> dict:
+    """The separator and number of columns most of the lines looked at of ``files`` have (some
+    of each file, of a bigger one from its start, its middle and its end: _sample), how many
+    lines have them, some of them split up and a guess of each column's type. With
+    ``separator`` only that one is tried, and found when ``enough`` lines fit. ``found`` is
+    False when too few lines fit, and (``unsure``) when they might be ordinary text.
+    ``others``: the files that have another structure of their own."""
     stats = tm.Stats()
-    lines = _sample(adapter, files, stats, max_lines, max_bytes)
-    tried = [_shape(lines, sep) for sep in ((separator,) if separator else DETECT_SEPARATORS)]
-    tried = [t for t in tried if t["matching"]]
-    best = None
-    if tried:
-        top = max(t["share"] for t in tried)
-        # Of the separators about as good as the best, the one giving the most columns
-        # ("https://a.com|user|pw" has one ":" in every line too, but "|" gives 3 columns).
-        best = max((t for t in tried if t["share"] >= top - 0.05), key=lambda t: (t["columns"], t["share"]))
+    sampled = _sample(adapter, files, stats, max_lines, max_bytes)
+    lines = [line for part in sampled for line in part]
+    if separator:
+        shape = _shape(lines, separator)
+        tried = [shape] if shape["matching"] else []
+        best = _judged(lines, shape) if tried else None
+        if best:
+            best.update(found=best["share"] >= enough, unsure=False)
+    else:
+        best, tried = _find(lines)
     out: dict = {"lines": len(lines), "files": stats.files, "skipped": stats.skipped[:20],
                  "candidates": sorted(tried, key=lambda t: -t["share"])[:5], "found": False,
                  "separator": None, "columns": 0, "matching": 0, "share": 0.0, "samples": [], "types": [],
-                 "unsure": False}
+                 "unsure": False, "others": 0, "other_names": []}
     if best is None:
         return out
-    fitting = [tm.split_fields(line, best["separator"]) for line in lines
-               if len(tm.split_fields(line, best["separator"])) == best["columns"]]
-    # The types and the examples come from all over the lines too, not only their start.
-    typed = _spread(fitting, _TYPE_ROWS)
-    types = [guess_type([row[i] for row in typed]) for i in range(best["columns"])]
-    enough = best["share"] >= DETECT_SHARE
-    plain = all(t == "text" for t in types)
-    strict = best["share"] >= DETECT_SHARE_TEXT and best["separator"] != " "
-    found = enough if separator or not plain else strict
-    out.update(best, found=found, unsure=enough and not found, types=types,
-               samples=[[part[:200] for part in row] for row in _spread(fitting, 5)])
+    out.update(best)
+    if stats.files > 1 and not separator:
+        others = []
+        for (path, _size), part in zip(files, sampled, strict=True):
+            own = _find(part)[0] if part else None
+            if own and own["found"] and (own["separator"], own["columns"]) != (best["separator"], best["columns"]):
+                others.append(path)
+        out.update(others=len(others), other_names=others[:5])
     return out
 
 
@@ -1327,7 +1417,8 @@ EACH_FILES = 300  # files whose structures are shown before a job (the job finds
 def detect_one(adapter, path: str, size: int, separator: str | None = None) -> dict:
     """detect_structure of one file, from fewer of its lines (of its start, middle and end):
     what a job checks it against when every file has a structure of its own."""
-    return detect_structure(adapter, [(path, size)], separator, max_lines=EACH_LINES, max_bytes=EACH_BYTES)
+    return detect_structure(adapter, [(path, size)], separator, max_lines=EACH_LINES, max_bytes=EACH_BYTES,
+                            enough=DETECT_SHARE)
 
 
 def detect_each(adapter, files: list[tuple[str, int]], separator: str | None = None, more: bool = False) -> dict:

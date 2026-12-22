@@ -396,6 +396,8 @@ class Queue:
 class JobContext:
     """What a handler gets: its parameters, database sessions, progress and stop checks."""
 
+    alone = False  # True in a helper process that does one part of a job by itself
+
     def __init__(self, worker: Worker, job: Job):
         self.worker = worker
         self.job_id = job.id

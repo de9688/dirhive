@@ -283,6 +283,14 @@ export interface TrashItem {
   deleted_at: string
 }
 
+export interface TrashPage {
+  items: TrashItem[]
+  next_before_id: number | null
+  total: number // of all that was looked for, not only of this page
+  size: number
+  retention_days: number
+}
+
 /** api: the REST API (and WebDAV); dav: WebDAV only; dav_read: WebDAV, reading only. */
 export type TokenScope = 'api' | 'dav' | 'dav_read'
 

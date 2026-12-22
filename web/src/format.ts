@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { locale } from './i18n'
+import { locale, t } from './i18n'
 
 export function localeTag(): string {
   return locale.value === 'zh' ? 'zh-CN' : 'en'
@@ -22,6 +22,15 @@ export function formatSize(bytes: number | null | undefined): string {
 export function formatCount(n: number | null | undefined): string {
   if (n === null || n === undefined) return '—'
   return new Intl.NumberFormat(localeTag()).format(n)
+}
+
+/** "1h 44m", "5m 3s": the two biggest units. */
+export function formatDuration(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds))
+  if (s < 60) return t('time.s', { s })
+  if (s < 3600) return t('time.ms', { m: Math.floor(s / 60), s: s % 60 })
+  if (s < 86400) return t('time.hm', { h: Math.floor(s / 3600), m: Math.floor((s % 3600) / 60) })
+  return t('time.dh', { d: Math.floor(s / 86400), h: Math.floor((s % 86400) / 3600) })
 }
 
 export function formatDate(iso: string | null | undefined): string {
