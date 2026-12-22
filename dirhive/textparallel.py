@@ -154,25 +154,19 @@ def task_read(fds, *, pieces, params, workdir, piece_id, groups, deduping, direc
     lines: list[str] = []
     lines_in = 0
     plain = _plain(params)
-    step = None if plain else tm.line_steps(params, stats)
+    step = None if plain else tm.bulk_steps(params, stats)
     steps: dict = {}
     fits: list[list[int]] = []  # each part's lines and how many the structure step dropped
     for n, (fd, (offset, length, encoding)) in enumerate(zip(fds, pieces, strict=True)):
         if structures is not None:
             key = repr(structures[n])
             if key not in steps:
-                steps[key] = tm.line_steps({**params, "structure": structures[n]}, stats)
+                steps[key] = tm.bulk_steps({**params, "structure": structures[n]}, stats)
             plain, step = False, steps[key]
         got = tm.decode_lines(_read(fd, offset, length), encoding)
         lines_in += len(got)
         dropped = stats.structure
-        if plain:
-            lines.extend(got)
-        else:
-            for line in got:
-                line = step(line)
-                if line is not None:
-                    lines.append(line)
+        lines.extend(got if plain else step(got))
         fits.append([len(got), stats.structure - dropped])
         del got
     result = {"lines_in": lines_in, "kept": len(lines), "fits": fits, **{n: getattr(stats, n) for n in _COUNTS}}
@@ -180,13 +174,19 @@ def task_read(fds, *, pieces, params, workdir, piece_id, groups, deduping, direc
         result["bytes"] = _write_out(os.path.join(workdir, f"o-{piece_id}"), lines, newline, prefix, suffix)
         return result
     if deduping:
-        key_of = tm.key_function(params)
         idx = [array.array("I") for _ in range(groups)]
         keys: list[list[bytes]] = [[] for _ in range(groups)]
-        for i, line in enumerate(lines):
-            key = key_of(line)
-            if key is not None:
-                g = int.from_bytes(key[:4], "little") % groups
+        if params.get("dedupe_key") or params.get("ignore_case"):
+            for i, key in enumerate(map(tm.key_function(params), lines)):
+                if key is not None:
+                    g = _group_of(key, groups)
+                    idx[g].append(i)
+                    keys[g].append(key)
+        else:  # the same for whole lines, written out: this is most of the work
+            hashed = hashlib.blake2b
+            for i, line in enumerate(lines):
+                key = hashed(line.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+                g = (key[0] | key[1] << 8) % groups
                 idx[g].append(i)
                 keys[g].append(key)
         _write_blocks(os.path.join(workdir, f"k-{piece_id}"),
@@ -197,9 +197,31 @@ def task_read(fds, *, pieces, params, workdir, piece_id, groups, deduping, direc
         rng = random.Random()  # nosec B311 - only where to cut the sort into ranges
         picked = sorted(rng.sample(range(len(lines)), min(sample, len(lines))))
         result["sample"] = [(i, lines[i]) for i in picked]
-    with open(os.path.join(workdir, f"l-{piece_id}"), "wb") as f:
-        pickle.dump(lines, f, protocol=5)
+    _save_lines(os.path.join(workdir, f"l-{piece_id}"), lines)
     return result
+
+
+def _save_lines(path: str, lines: list[str]) -> None:
+    """Lines set aside until a later step: as one text, many times quicker than a pickled
+    list; that only when a replacement has put a line end into one."""
+    text = "\n".join(lines)
+    with open(path, "wb") as f:
+        if lines and text.count("\n") == len(lines) - 1:
+            f.write(b"T")
+            f.write(text.encode("utf-8", "surrogatepass"))
+        else:
+            f.write(b"P")
+            pickle.dump(lines, f, protocol=5)
+
+
+def _saved_lines(path: str) -> list[str]:
+    """The lines _save_lines wrote, and the file deleted."""
+    with open(path, "rb") as f:
+        as_text = f.read(1) == b"T"
+        lines = f.read().decode("utf-8", "surrogatepass").split("\n") if as_text else \
+            pickle.load(f)  # nosec B301 - written by an earlier step of this same job
+    os.unlink(path)
+    return lines
 
 
 def task_repeats(fds, *, group, pieces, workdir, keep_last):
@@ -234,10 +256,7 @@ def task_repeats(fds, *, group, pieces, workdir, keep_last):
 def _load_lines(workdir: str, piece_id: int, position: int, groups: int) -> list[str]:
     """A piece's lines from step 1, without the repeats step 2 found (position: the piece's
     place among those step 2 went through, or -1 when repeats were not removed)."""
-    path = os.path.join(workdir, f"l-{piece_id}")
-    with open(path, "rb") as f:
-        lines = pickle.load(f)  # nosec B301 - written by step 1 of this same job
-    os.unlink(path)
+    lines = _saved_lines(os.path.join(workdir, f"l-{piece_id}"))
     if position < 0:
         return lines
     drop: set[int] = set()
@@ -669,12 +688,50 @@ def task_hash(fds, *, root, files, quick):
     return hash_files(_STORAGES[root], files, quick)
 
 
+def task_whole(fds, *, root, path, size, params, workdir, memory):
+    """One file tidied on its own into the new file ``fds[0]`` (textmerge._tidy_one): its
+    Stats, or the error of a file to be skipped. Says how far it is as it goes."""
+    from .storage.local import LocalStorage
+
+    if root not in _STORAGES:
+        _STORAGES[root] = LocalStorage(root)
+    read, told = 0, time.monotonic()
+
+    def on_bytes(n: int) -> None:
+        nonlocal read, told
+        read += n
+        if time.monotonic() - told > 0.5:
+            _tell(read)
+            told = time.monotonic()
+
+    try:
+        return {"stats": tm._tidy_one(_Alone(memory), _STORAGES[root], path, size, params, tm.Stats(),
+                                      tm._FdOut(fds[0]), workdir, on_bytes)}
+    except tm.StorageError as exc:
+        return {"error": [exc.path, exc.message, exc.code, exc.status]}
+
+
+class _Alone:
+    """What the steps need of a job, in a helper that does all of them by itself."""
+
+    alone = True
+
+    class settings:
+        text_workers = 1
+
+    def __init__(self, memory: int):
+        self.memory = memory
+
+    def check(self) -> None:
+        """A helper is stopped from outside."""
+
+
 TASKS = {"read": task_read, "repeats": task_repeats, "write": task_write, "route": task_route,
          "order": task_order, "keys": task_keys, "lines": task_lines, "against": task_against,
          "kept": task_kept, "table": task_table, "match": task_match, "joined": task_joined,
          "count": task_count, "tally": task_tally, "split": task_split,
          "gather": task_gather, "deflate": task_deflate,
-         "hash": task_hash}
+         "hash": task_hash, "whole": task_whole}
 
 
 # -- the helper processes ------------------------------------------------------------------
@@ -707,13 +764,23 @@ def _recv(sock: socket.socket):
     return pickle.loads(_recv_exact(sock, n)), fds  # nosec B301 - from the job or its own helpers
 
 
+def _tell(what) -> None:
+    """Sends word of a task still running to Helpers.run's ``on_word``."""
+    if _SOCKET:
+        _send(_SOCKET[0], ("word", what))
+
+
+_SOCKET: list[socket.socket] = []
+
+
 def main() -> int:
     sock = socket.socket(fileno=int(sys.argv[1]))
+    _SOCKET.append(sock)
     while True:
         try:
             (name, kwargs), fds = _recv(sock)
         except EOFError:
-            return 0
+            os._exit(0)  # nothing is left to do, and taking the interpreter down takes a while
         try:
             reply = ("ok", TASKS[name](fds, **kwargs))
         except BaseException:
@@ -768,10 +835,11 @@ class Helpers:
             self.check()
             time.sleep(0.01)
 
-    def run(self, tasks, on_done) -> None:
+    def run(self, tasks, on_done, on_word=None) -> None:
         """Runs ``tasks`` ((name, kwargs, fds, tag), as they come) and calls on_done(tag,
-        result) for each, in the order they finish. ``tasks`` may yield None for "nothing
-        more for now": it is asked again once a task has finished."""
+        result) for each, in the order they finish, and on_word(tag, what) for what one says
+        meanwhile. ``tasks`` may yield None for "nothing more for now": it is asked again
+        once a task has finished."""
         sel = selectors.DefaultSelector()
         idle = [sock for _, sock in self.procs]
         busy: dict[socket.socket, object] = {}
@@ -804,6 +872,10 @@ class Helpers:
                         raise HelperError("a helper process stopped") from None
                     for fd in fds:
                         os.close(fd)
+                    if status == "word":
+                        if on_word is not None:
+                            on_word(busy[sock], result)
+                        continue
                     sel.unregister(sock)
                     tag = busy.pop(sock)
                     idle.append(sock)

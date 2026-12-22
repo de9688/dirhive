@@ -69,19 +69,25 @@ texttools.py builds splitting, comparing and counting on the same pieces.
 
 from __future__ import annotations
 
+import bisect
 import codecs
 import contextlib
 import hashlib
 import heapq
 import io
+import itertools
+import json
 import logging
 import os
+import pathlib
 import random
 import re
 import shutil
 import struct
 import uuid
 from dataclasses import dataclass, field
+
+from sqlalchemy.exc import IntegrityError
 
 from . import events, index_ops
 from .jobs import JobCancelled, JobContext, JobInterrupted, register
@@ -116,6 +122,9 @@ MAX_FILES = 100_000
 MAX_LENGTHS = 200  # files of one length each made from one result (by_length)
 MAX_SPAN = 100  # with each, the longest length is at most this much above the shortest
 MEMORY_LIMIT = 64 * 1024 * 1024  # bytes of input handled in memory; more goes through bucket files
+# With each, a bigger file is still worked on in memory when its lines take at most this many
+# bytes there, or up to three times as many while the server has memory to spare.
+LINES_MEMORY = 1024 * 1024 * 1024
 BUCKET_BYTES = 32 * 1024 * 1024  # input bytes per bucket (or sorted run), roughly
 MAX_BUCKETS = 256
 MAX_RUNS = 1000  # sorted runs merged at once
@@ -405,10 +414,9 @@ def _whole_lines(handle, on_bytes):
         yield b"".join(parts)
 
 
-def _lines(adapter: StorageAdapter, files: list[tuple[str, int]], stats: Stats, *, headers: bool,
-           on_bytes, check, on_file=None):
-    """(is_header, line) for every line of every file, without its line ending; ``on_file`` is
-    told the path of each file read, before its lines."""
+def _pieces(adapter: StorageAdapter, files: list[tuple[str, int]], stats: Stats, on_bytes, check):
+    """(path, lines without their ends) for piece after piece of every file that can be read;
+    (path, None) first, when a file begins."""
     for path, _size in files:
         try:
             handle = adapter.open_read(path)
@@ -422,24 +430,34 @@ def _lines(adapter: StorageAdapter, files: list[tuple[str, int]], stats: Stats, 
                 continue
             stats.files += 1
             stats.encodings[encoding] = stats.encodings.get(encoding, 0) + 1
+            yield path, None
+            if encoding == "utf-16":
+                reader = io.TextIOWrapper(counted(handle, on_bytes), encoding=encoding, errors="replace", newline=None)
+                while lines := list(itertools.islice(reader, 20_000)):
+                    check()
+                    yield path, [line[:-1] if line.endswith("\n") else line for line in lines]
+                continue
+            for data in _whole_lines(handle, on_bytes):
+                check()
+                yield path, decode_lines(data, encoding)
+                encoding = "utf-8" if encoding == "utf-8-sig" else encoding  # the mark is only at the start
+        finally:
+            handle.close()
+
+
+def _lines(adapter: StorageAdapter, files: list[tuple[str, int]], stats: Stats, *, headers: bool,
+           on_bytes, check, on_file=None):
+    """(is_header, line) for every line of every file, without its line ending; ``on_file`` is
+    told the path of each file read, before its lines."""
+    for path, lines in _pieces(adapter, files, stats, on_bytes, check):
+        if lines is None:
             if on_file is not None:
                 on_file(path)
             if headers:
                 yield True, f"==> {path} <=="
-            if encoding == "utf-16":
-                reader = io.TextIOWrapper(counted(handle, on_bytes), encoding=encoding, errors="replace", newline=None)
-                for count, line in enumerate(reader):
-                    if count % 50_000 == 0:
-                        check()
-                    yield False, line[:-1] if line.endswith("\n") else line
-                continue
-            for data in _whole_lines(handle, on_bytes):
-                check()
-                for line in decode_lines(data, encoding):
-                    yield False, line
-                encoding = "utf-8" if encoding == "utf-8-sig" else encoding  # the mark is only at the start
-        finally:
-            handle.close()
+            continue
+        for line in lines:
+            yield False, line
 
 
 def _key(line: str, ignore_case: bool) -> bytes:
@@ -779,6 +797,28 @@ def line_steps(params: dict, stats: Stats):
     return step
 
 
+def bulk_steps(params: dict, stats: Stats):
+    """line_steps for many lines at a time: a function taking a list of lines and giving the
+    list of those left."""
+    trim, drop_empty = bool(params.get("trim")), bool(params.get("drop_empty"))
+    if any(params.get(k) for k in ("column", "replace", "filter", "check", "structure")) \
+            or (params.get("case") or "none") != "none" \
+            or params.get("min_length") is not None or params.get("max_length") is not None:
+        step = line_steps(params, stats)
+        return lambda lines: [done for line in lines if (done := step(line)) is not None]
+
+    def steps(lines: list[str]) -> list[str]:
+        if trim:
+            lines = [line.strip() for line in lines]
+        if drop_empty:
+            filled = [line for line in lines if line.strip()]
+            stats.empty += len(lines) - len(filled)
+            lines = filled
+        return lines
+
+    return steps
+
+
 def sort_key(numeric: bool, ignore_case: bool):
     def key(line: str):
         text = line.casefold() if ignore_case else line
@@ -1011,11 +1051,30 @@ def tmp_space(ctx: JobContext, dest: str, needed: int) -> None:
                         "this much text", "not_enough_space", 507)
 
 
-def tmp_needed(total: int, deduping: bool, sorting: bool) -> int:
-    """About how many bytes of work files a large merge writes: its lines once, the key of
-    each line when removing repeats, and the lines once more (with their sort keys) when
-    sorting; the pieces written out before they are copied to the new file."""
-    return total * (2 + 2 * deduping + 2 * sorting)
+_LOOKED = 100  # files whose lines are counted, about, to know how much room a merge needs
+
+
+def tmp_needed(adapter: StorageAdapter, files: list[tuple[str, int]], params: dict) -> int:
+    """About how many bytes of work files a large merge writes at most: the lines, for each a
+    key or its place when removing repeats or sorting, and the lines once more when sorting.
+    Short lines need more than long ones: how many there are is told from some of ``files``.
+    (Measured: one and a half times the input for lines of 45 characters, 2.7 times for 12.)"""
+    total = sum(size for _, size in files)
+    deduping, sorting = bool(params.get("dedupe", True)), params.get("sort") in ("asc", "desc", "shuffle")
+    if not deduping and not sorting:
+        return total
+    some = sorted(files, key=lambda f: -f[1])[:_LOOKED // 2]  # the biggest, and some of all the others
+    some += files[::max(1, len(files) // (_LOOKED // 2))]
+    looked = lines = text = 0.0
+    for path, size in some:
+        with contextlib.suppress(StorageError):
+            ends, grows = _line_ends(adapter, path, size)
+            lines += size * ends
+            text += size * grows
+            looked += size
+    if not looked:
+        lines, text, looked = 1, 10, 10
+    return int(1.15 * total / looked * (text * (1 + sorting) + 32 * lines))
 
 
 def dest_space(adapter: StorageAdapter, dest: str, needed: int) -> None:
@@ -1057,6 +1116,154 @@ def failing(handler):
 # -- the merge job ---------------------------------------------------------------------------
 
 
+class _FdOut:
+    def __init__(self, fd: int):
+        self.fd = fd
+
+    def write(self, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(self.fd, view):]
+
+    def restart(self) -> None:
+        os.ftruncate(self.fd, 0)
+        os.lseek(self.fd, 0, os.SEEK_SET)
+
+
+class _TooManyLines(Exception):
+    """The lines of a file take more memory than its size and its samples suggested."""
+
+
+def _bulk(params: dict, headers: bool = False) -> bool:
+    """Whether the steps can be done on many lines at a time (_tidy_bulk)."""
+    return not headers and (params.get("sort") or "none") == "none" and params.get("structures") is None
+
+
+def _tidy_bulk(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]], params: dict, stats: Stats,
+               out, on_bytes, most: int | None = None) -> int:
+    """_tidy when nothing is sorted and the lines fit in memory (``most`` bytes of them, else
+    _TooManyLines): the same lines written, worked on a piece of a file at a time."""
+    steps = bulk_steps(params, stats)
+    deduping, last = bool(params.get("dedupe", True)), params.get("keep") == "last"
+    key_of = key_function(params) if params.get("dedupe_key") else str.casefold if params.get("ignore_case") else None
+    prefix, suffix = params.get("prefix") or "", params.get("suffix") or ""
+    newline = "\r\n" if params.get("newline") == "crlf" else "\n"
+    seen: set = set()
+    held: list[str] = []
+    used = written = 0
+
+    def write(lines: list[str]) -> None:
+        nonlocal written
+        if lines:
+            if prefix or suffix:
+                lines = [prefix + line + suffix for line in lines]
+            out.write((newline.join(lines) + newline).encode("utf-8", "replace"))
+            written += len(lines)
+
+    def fresh(lines: list[str]) -> list[str]:
+        """The lines not seen before, each once."""
+        if key_of is None:
+            new = [line for line in dict.fromkeys(lines) if line not in seen]
+            seen.update(new)
+            return new
+        new = []
+        for line in lines:
+            key = key_of(line)
+            if key is not None:
+                if key in seen:
+                    continue
+                seen.add(key)
+            new.append(line)
+        return new
+
+    for path, lines in _pieces(adapter, files, stats, on_bytes, ctx.check):
+        if lines is None:
+            continue
+        count, dropped = len(lines), stats.structure
+        stats.lines_in += count
+        lines = steps(lines)
+        fits = stats.fits.setdefault(path, [0, 0])
+        fits[0] += count
+        fits[1] += stats.structure - dropped
+        if not deduping:
+            write(lines)
+            continue
+        if last:
+            held.extend(lines)
+        else:
+            new = fresh(lines)
+            stats.duplicates += len(lines) - len(new)
+            write(new)
+            lines = new
+        if most is not None:
+            used += sum(map(len, lines)) + _LINE_MEMORY * len(lines)
+            if used > most:
+                raise _TooManyLines
+    if held:  # the last copy of each: the first one met going backwards
+        held.reverse()
+        new = fresh(held)
+        stats.duplicates += len(held) - len(new)
+        new.reverse()
+        for i in range(0, len(new), 50_000):
+            ctx.check()
+            write(new[i:i + 50_000])
+    return written
+
+
+_LINE_MEMORY = 110  # bytes a line kept to find its repeats takes, besides its characters
+
+
+def _line_ends(adapter: StorageAdapter, path: str, size: int) -> tuple[float, float]:
+    """About how many lines a file has for each of its bytes, and how many bytes in UTF-8 each
+    is, going by its start, middle and end."""
+    with contextlib.closing(adapter.open_read(path)) as handle:
+        ends = read = 0
+        for at in (0, (size - _SAMPLE) // 2, size - _SAMPLE):
+            handle.seek(max(0, at))
+            data = handle.read(_SAMPLE)
+            read += len(data)
+            ends += max(data.count(b"\n"), data.count(b"\r"))
+        grows = 1.5 if encoding_of(handle) in ("gb18030", "utf-16") else 1.0  # Chinese: 2 bytes, not 3
+    return ends / max(1, read), grows
+
+
+def _lines_fit(adapter: StorageAdapter, path: str, size: int, params: dict, memory: int) -> bool:
+    """Whether the lines of a file bigger than MEMORY_LIMIT may be kept in ``memory`` bytes to
+    find the repeated ones."""
+    if not params.get("dedupe", True):
+        return True
+    if params.get("keep") == "last" or size > memory:
+        return False
+    return size * (1 + _LINE_MEMORY * _line_ends(adapter, path, size)[0]) <= memory
+
+
+def _tidy_one(ctx: JobContext, adapter: StorageAdapter, path: str, size: int, params: dict, stats: Stats, out: _FdOut,
+              workdir: str, on_bytes) -> Stats:
+    """One file through every step into ``out``: its Stats, with ``lines_out``. Raises a
+    TextError "skipped" when there is nothing to write in its place. Run by the job, or by
+    a helper process that has the file to itself."""
+    if per_file(params):
+        shape = file_structure(adapter, path, size, params)
+        if shape is None:
+            raise TextError(path, "no_structure", "skipped")  # kept as it is
+        params = {**params, "structure": shape}
+    bulk = size > MEMORY_LIMIT and ctx.alone and _bulk(params) and _lines_fit(adapter, path, size, params, ctx.memory)
+    if bulk:
+        try:
+            stats.lines_out = _tidy_bulk(ctx, adapter, [(path, size)], params, stats, out, on_bytes, 2 * ctx.memory)
+        except _TooManyLines:
+            bulk, stats = False, Stats()
+            out.restart()
+    if not bulk:
+        stats.lines_out = _tidy(ctx, adapter, [(path, size)], size, params, stats, out, workdir, on_bytes, False)
+    if stats.files == 0:
+        raise TextError(path, stats.skipped[0][1] if stats.skipped else "unreadable", "skipped")
+    if stats.lines_out == 0:
+        raise TextError(path, "empty", "skipped")  # no line fit: no empty file is written
+    os.fsync(out.fd)
+    return stats
+
+
 def _tidy(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]], total: int, params: dict,
           stats: Stats, out, workdir: str, on_bytes, headers: bool) -> int:
     """Read ``files`` through every step into ``out`` (anything with write(bytes)); the
@@ -1065,6 +1272,8 @@ def _tidy(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]]
 
     if textparallel.can_run(ctx, adapter, total):
         return textparallel.tidy(ctx, adapter, files, total, params, stats, out, workdir, on_bytes, headers)
+    if total <= MEMORY_LIMIT and _bulk(params, headers):
+        return _tidy_bulk(ctx, adapter, files, params, stats, out, on_bytes)
     sorting = params.get("sort") in ("asc", "desc", "shuffle")
     shapes = params.get("structures")  # with per_file: the structure of each path
     step = line_steps(params, stats)
@@ -1146,11 +1355,11 @@ def merge(ctx: JobContext, params: dict) -> dict:
         with contextlib.suppress(StorageError):
             adapter.remove_staging(old[0], old[1])
     walk_skipped: list[tuple[str, str]] = []
+    if params.get("each"):
+        return _each(ctx, location, adapter, params)
     files = gather(adapter, params.get("paths") or [], extensions_of(params), bool(params.get("recursive", True)),
                    walk_skipped)
     check_steps(params)
-    if params.get("each"):
-        return _each(ctx, location, adapter, files, walk_skipped, params)
     dest = folder_of(adapter, params.get("dest") or "")
     if not files:
         raise TextError(dest, "no text file was found in what was chosen", "no_text_files")
@@ -1161,12 +1370,9 @@ def merge(ctx: JobContext, params: dict) -> dict:
     passes = 2 if rest else 1  # the lines of another length are found by reading the files again
     dest_space(adapter, dest, total)
     sorting = params.get("sort") in ("asc", "desc", "shuffle")
-    deduping = bool(params.get("dedupe", True))
-    if total > MEMORY_LIMIT:
-        tmp_space(ctx, dest, tmp_needed(total, deduping, sorting))
     by_length = bool(params.get("by_length"))
-    if by_length and total > MEMORY_LIMIT:
-        tmp_space(ctx, dest, tmp_needed(total, deduping, sorting) + 2 * total)
+    if total > MEMORY_LIMIT:
+        tmp_space(ctx, dest, tmp_needed(adapter, files, params) + (2 * total if by_length else 0))
     headers = bool(params.get("headers")) and not sorting and not by_length
 
     stats = Stats()
@@ -1360,180 +1566,416 @@ def _length_rest(ctx: JobContext, location: Location, adapter: StorageAdapter, f
             "rest_duplicates": stats.duplicates}
 
 
-class _FdOut:
-    def __init__(self, fd: int):
-        self.fd = fd
-
-    def write(self, data: bytes) -> None:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(self.fd, view):]
-
-
 _NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
-def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, files: list[tuple[str, int]],
-          walk_skipped: list[tuple[str, str]], params: dict) -> dict:
+_WHOLE_MOST = 1024 * 1024 * 1024  # the biggest file one helper process tidies by itself
+_PER_HELPER = 4 * 1024 * 1024  # bytes of files worth starting one more helper for
+_SUMS = ("lines_in", "lines_out", "duplicates", "empty", "no_column", "filtered", "by_length", "invalid",
+         "structure", "replaced")
+_SHOWN = 50  # files listed in the result
+
+
+def _each_list(ctx: JobContext, adapter: StorageAdapter, params: dict) -> tuple[list[tuple[str, int]], list]:
+    """The files of an ``each`` job and what was skipped while looking for them. Kept in a
+    file until the job ends: a job that goes on after a restart must not take the files it
+    has written for others to tidy, nor lose count of those it has done."""
+    kept = _list_path(ctx)
+    with contextlib.suppress(OSError, ValueError):
+        saved = json.loads(kept.read_text("utf-8"))
+        return [(path, size) for path, size in saved["files"]], [tuple(x) for x in saved["skipped"]]
+    skipped: list[tuple[str, str]] = []
+    files = gather(adapter, params.get("paths") or [], extensions_of(params), bool(params.get("recursive", True)),
+                   skipped)
+    if not ctx.resume:  # one that began before there was such a list goes by the folder, as it did
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        new = kept.with_suffix(".new")
+        new.write_text(json.dumps({"files": files, "skipped": skipped}), "utf-8")
+        os.replace(new, kept)
+    return files, skipped
+
+
+def _list_path(ctx: JobContext) -> pathlib.Path:
+    return pathlib.Path(ctx.settings.data_dir) / "tmp" / f"each-{ctx.job_id}.json"
+
+
+def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, params: dict) -> dict:
     """Every file tidied on its own, into a new file next to it or in its place. A file that
     cannot be read, or that has no line left once the steps are done (none fit the structure,
     say), is skipped and listed: its original is kept as it is, never replaced by or written
     as an empty file. The others go on."""
-    from .archives import record_trashed
-    from .tasks import free_name
+    try:
+        files, skipped = _each_list(ctx, adapter, params)
+        check_steps(params)
+        if not files:
+            raise TextError("", "no text file was found in what was chosen", "no_text_files")
+        result = _EachFile(ctx, location, adapter, files, skipped, params).run()
+    except JobInterrupted:
+        raise  # it goes on later, with the same list
+    except BaseException:
+        _list_path(ctx).unlink(missing_ok=True)
+        raise
+    _list_path(ctx).unlink(missing_ok=True)
+    return result
 
-    if not files:
-        raise TextError("", "no text file was found in what was chosen", "no_text_files")
-    replace = params.get("each_mode") == "replace"
-    name_suffix = params.get("name_suffix")
-    if name_suffix is None:
-        name_suffix = " (tidy)"
-    total = sum(size for _, size in files)
-    start = int(ctx.resume.get("next") or 0)
-    old = ctx.resume.get("staging")
-    if old:
-        with contextlib.suppress(StorageError):
-            adapter.remove_staging(old[0], old[1])
-    totals = Stats()
-    for path, why in walk_skipped:
-        totals.skip(path, why)
-    outputs: list[list] = list(ctx.resume.get("outputs") or [])
-    trashed = int(ctx.resume.get("trashed") or 0)
-    done_files = int(ctx.resume.get("done_files") or 0)
-    by_length = bool(params.get("by_length"))
-    length_files = int(ctx.resume.get("length_files") or 0)
-    done = sum(size for _, size in files[:start])
 
-    def on_bytes(n: int) -> None:
-        nonlocal done
-        done += n
-        ctx.progress(done=done, total=max(total, done), message=f"{done_files + 1}/{len(files)}")
+@dataclass
+class _Work:
+    """One file being tidied."""
+    index: int
+    path: str
+    size: int
+    folder: str
+    name: str
+    before: EntryInfo
+    workdir: str
+    needs: int  # bytes of work files, about
+    fd: int = -1  # the new file, in the folder's staging folder
+    read: int = 0
 
-    for index in range(start, len(files)):
-        path, size = files[index]
-        ctx.check()
-        folder, base = split(path)
-        stem, ext = os.path.splitext(base)
-        if not stem:
-            stem, ext = base, ""
-        stats = Stats()
-        workdir = workdir_for(ctx, "merge")
+
+class _EachFile:
+    """The files of an ``each`` job. Those small enough are given whole to helper processes,
+    many at a time; the job itself puts each new file in its place as soon as it is written.
+    The others come after, one at a time, each with as many helpers as it can use."""
+
+    def __init__(self, ctx: JobContext, location: Location, adapter: StorageAdapter, files: list[tuple[str, int]],
+                 walk_skipped: list[tuple[str, str]], params: dict):
+        self.ctx, self.location, self.adapter, self.files, self.params = ctx, location, adapter, files, params
+        self.replace = params.get("each_mode") == "replace"
+        self.by_length = bool(params.get("by_length"))
+        suffix = params.get("name_suffix")
+        self.suffix = " (tidy)" if suffix is None else suffix
+        self.total = sum(size for _, size in files)
+        self.stagings: dict[str, list] = {}  # folder: [name, descriptor, new files in it]
+        self.at_work: dict[int, _Work] = {}
+        self.memory = 0  # what the lines of a file may take in a helper that has it to itself
+        resume = ctx.resume
+        self.done: list[list[int]] = [list(x) for x in resume.get("done") or []]  # [first, after the last], in order
+        if not self.done and resume.get("next"):
+            self.done = [[0, min(int(resume["next"]), len(files))]]
+        self.outputs: list[list] = [x if isinstance(x[0], int) else [i, *x]
+                                    for i, x in enumerate(resume.get("outputs") or [])]
+        self.trashed = int(resume.get("trashed") or 0)
+        self.done_files = int(resume.get("done_files") or 0)
+        self.length_files = int(resume.get("length_files") or 0)
+        self.sums = dict.fromkeys(_SUMS, 0) | dict(resume.get("sums") or {})
+        self.encodings: dict[str, int] = dict(resume.get("encodings") or {})
+        self.skipped: list[list] = list(resume.get("skipped") or [])
+        self.skipped_why: dict[str, int] = dict(resume.get("skipped_why") or {})
+        for folder, staging in resume.get("stagings") or []:  # an earlier attempt stopped half-way
+            with contextlib.suppress(StorageError):
+                adapter.remove_staging(folder, staging)
+        if not self.skipped_why:
+            for path, why in walk_skipped:
+                self.skip(-1, path, why)
+        self.done_bytes = sum(files[i][1] for first, after in self.done for i in range(first, after))
+
+    # -- how far it is
+
+    def is_done(self, index: int) -> bool:
+        at = bisect.bisect_right(self.done, [index, len(self.files) + 1]) - 1
+        return at >= 0 and index < self.done[at][1]
+
+    def finished(self, index: int) -> None:
+        """Notes that a file needs nothing more, whatever became of it."""
+        at = bisect.bisect_right(self.done, [index, 0])
+        self.done.insert(at, [index, index + 1])
+        if at + 1 < len(self.done) and self.done[at + 1][0] == index + 1:
+            self.done[at][1] = self.done.pop(at + 1)[1]
+        if at and self.done[at - 1][1] == index:
+            self.done[at - 1][1] = self.done.pop(at)[1]
+        self.done_bytes += self.files[index][1]
+        # A file replaced twice after a crash is no harm; one written next to it twice is.
+        self.save(every=1.0 if self.replace and not self.by_length else 0.0)
+
+    def save(self, *more: list[str], every: float = 0.0) -> None:
+        stagings = [[folder, staging[0]] for folder, staging in self.stagings.items()]
+        self.ctx.checkpoint({
+            "done": self.done, "stagings": [*stagings, *more], "outputs": self.outputs, "trashed": self.trashed,
+            "done_files": self.done_files, "length_files": self.length_files, "sums": self.sums,
+            "encodings": self.encodings, "skipped": self.skipped, "skipped_why": self.skipped_why}, every=every)
+
+    def progress(self) -> None:
+        done = self.done_bytes + sum(min(w.read, w.size) for w in self.at_work.values())
+        count = sum(after - first for first, after in self.done)
+        self.ctx.progress(done=done, total=max(self.total, done),
+                          message=f"{min(count + 1, len(self.files))}/{len(self.files)}")
+
+    def skip(self, index: int, path: str, why: str) -> None:
+        self.skipped_why[why] = self.skipped_why.get(why, 0) + 1
+        bisect.insort(self.skipped, [index, path, why])
+        del self.skipped[_SHOWN:]
+
+    def add(self, index: int, path: str, made: str, stats: Stats) -> None:
+        self.done_files += 1
+        for name in _SUMS:
+            self.sums[name] += getattr(stats, name)
+        for encoding, n in stats.encodings.items():
+            self.encodings[encoding] = self.encodings.get(encoding, 0) + n
+        bisect.insort(self.outputs, [index, path, made, stats.lines_in, stats.lines_out])
+        del self.outputs[_SHOWN:]
+
+    def left_out(self, index: int, exc: StorageError) -> None:
+        """Skips a file for what went wrong with it, or stops the job."""
+        if isinstance(exc, TextError) and exc.code == "skipped":
+            why = exc.message
+        elif exc.code in (("changed", "not_enough_space") if isinstance(exc, TextError)
+                          else ("not_found", "permission_denied")):
+            why = exc.code
+        else:
+            raise exc
+        self.skip(index, self.files[index][0], why)
+
+    # -- one file
+
+    def begin(self, index: int) -> _Work:
+        path, size = self.files[index]
+        folder, name = split(path)
+        needs = 0
+        busy = sum(w.size for w in self.at_work.values())
+        dest_space(self.adapter, folder, size + busy)
+        if size > MEMORY_LIMIT and not (self.memory and _bulk(self.params)
+                                        and _lines_fit(self.adapter, path, size, self.params, self.memory)):
+            needs = tmp_needed(self.adapter, [(path, size)], self.params)
+            tmp_space(self.ctx, folder, needs + busy + sum(w.needs for w in self.at_work.values()))
+        work = _Work(index, path, size, folder, name, self.adapter.stat(path), workdir_for(self.ctx, "merge"), needs)
+        if folder not in self.stagings:
+            self.close_stagings(idle=True)
+            self.stagings[folder] = [*self.adapter.create_staging(folder), 0]
+            self.save()
+        staging = self.stagings[folder]
+        work.fd = os.open(f"{index}", _NEW_FILE, 0o644, dir_fd=staging[1])
+        staging[2] += 1
+        self.at_work[index] = work
+        return work
+
+    def close_stagings(self, idle: bool = False) -> None:
+        for folder, (name, fd, count) in list(self.stagings.items()):
+            if not idle or not count:
+                del self.stagings[folder]
+                os.close(fd)
+                with contextlib.suppress(StorageError):
+                    self.adapter.remove_staging(folder, name)
+
+    def end(self, work: _Work) -> None:
+        """Clears away what a file needed while it was tidied."""
+        if self.at_work.pop(work.index, None) is None:
+            return
+        os.close(work.fd)
+        shutil.rmtree(work.workdir, ignore_errors=True)
+        staging = self.stagings[work.folder]
+        staging[2] -= 1
+        with contextlib.suppress(OSError):  # gone when it was put in its place
+            os.unlink(f"{work.index}", dir_fd=staging[1])
+
+    def place(self, work: _Work, stats: Stats) -> None:
+        """Puts the new file where it belongs, the original in the trash with ``replace``."""
+        from .tasks import free_name
+
+        staging = self.stagings[work.folder][0]
+        item = f"{work.index}"
+        if self.replace:
+            now = self.adapter.stat(work.path)
+            if (now.size, now.mtime_ns) != (work.before.size, work.before.mtime_ns):
+                raise TextError(work.path, "the file changed while it was read", "changed", 409)
+            trash_path = self.adapter.move_to_trash(work.path)
+            try:
+                info = self.adapter.adopt_staging(work.folder, staging, item, work.name)
+            except StorageError:
+                self.adapter.restore_from_trash(trash_path, work.path)
+                raise
+            self.replaced(work, trash_path, info)
+            self.trashed += 1
+        else:
+            stem, ext = _stem(work.name)
+            name = free_name(self.adapter, work.folder, f"{stem}{self.suffix}{ext}", False)
+            info = self.adapter.adopt_staging(work.folder, staging, item, name)
+            created(self.ctx, self.location, info)
+        self.add(work.index, work.path, info.path, stats)
+
+    def replaced(self, work: _Work, trash_path: str, info: EntryInfo) -> None:
+        """The index, trash list and events of a file whose new version took its place, all
+        in one go: with thousands of small files this is most of the work."""
+        from .models import TrashItem
+        from .types import utcnow
+
+        def trashed() -> TrashItem:
+            return TrashItem(location_id=self.location.id, original_path=work.path, trash_path=trash_path, kind="file",
+                             size=work.before.size, files=1, deleted_by=self.ctx.created_by, deleted_at=utcnow())
+
+        with self.ctx.sessions() as s:
+            try:
+                index_ops.record_created(s, self.location.id, info)
+                s.add(trashed())
+                s.commit()
+            except IntegrityError:  # an index run found the file at the same moment
+                s.rollback()
+                s.add(trashed())  # the original must be found in the trash whatever happens
+                s.commit()
+        about = {"location_id": self.location.id, "path": work.path, "user_id": self.ctx.created_by}
+        events.emit("file.removed", **about, trashed=True)
+        events.emit("file.created", **about, kind=info.kind)
+
+    def run(self) -> dict:
+        todo = [i for i in range(len(self.files)) if not self.is_done(i)]
+        whole, count = self.for_helpers(todo)
         try:
-            fparams = params
+            if whole:
+                self.together(whole, count)
+            for index in todo:
+                if not self.is_done(index):
+                    (self.one_by_length if self.by_length else self.one)(index)
+                    self.finished(index)
+        except JobInterrupted:
+            self.save()
+            raise
+        finally:
+            for work in list(self.at_work.values()):
+                self.end(work)
+            self.close_stagings()
+        return self.result()
+
+    def one(self, index: int) -> None:
+        self.ctx.check()
+        try:
+            work = self.begin(index)
+
+            def on_bytes(n: int) -> None:
+                work.read += n
+                self.progress()
+
+            try:
+                self.place(work, _tidy_one(self.ctx, self.adapter, work.path, work.size, self.params, Stats(),
+                                           _FdOut(work.fd), work.workdir, on_bytes))
+            finally:
+                self.end(work)
+        except StorageError as exc:
+            self.left_out(index, exc)
+
+    # -- many files at a time
+
+    def for_helpers(self, todo: list[int]) -> tuple[list[int], int]:
+        """The files given whole to helper processes, and how many helpers. A file is small
+        enough when the others keep the helpers busy for as long as it takes one of them."""
+        from . import textparallel
+        from .storage.local import LocalStorage
+
+        workers = textparallel.workers_for(self.ctx.settings)
+        if self.by_length or workers < 2 or not isinstance(self.adapter, LocalStorage):
+            return [], 0
+        amount = sum(self.files[i][1] for i in todo)
+        most = max(MEMORY_LIMIT, amount // workers, 4 * MEMORY_LIMIT if _bulk(self.params) else 0)
+        whole = [i for i in todo if self.files[i][1] <= min(most, _WHOLE_MOST)]
+        amount = sum(self.files[i][1] for i in whole)
+        count = min(workers, len(whole), amount // _PER_HELPER)
+        return (whole, count) if count > 1 else ([], 0)
+
+    def together(self, indexes: list[int], count: int) -> None:
+        from . import textparallel
+
+        spare = (textparallel._available_memory() or 0) // 2 // count
+        self.memory = min(max(LINES_MEMORY, spare), 3 * LINES_MEMORY)
+
+        def tasks():
+            for index in indexes:
+                try:
+                    work = self.begin(index)
+                except StorageError as exc:
+                    self.left_out(index, exc)
+                    self.finished(index)
+                    continue
+                yield ("whole", {"root": self.location.root, "path": work.path, "size": work.size,
+                                 "params": self.params, "workdir": work.workdir, "memory": self.memory},
+                       [work.fd], work)
+
+        def told(work: _Work, read: int) -> None:
+            work.read = read
+            self.progress()
+
+        def done(work: _Work, reply: dict) -> None:
+            try:
+                if "error" in reply:
+                    raise (TextError if reply["error"][2] in ("skipped", "changed") else StorageError)(
+                        *reply["error"][:2], code=reply["error"][2], status=reply["error"][3])
+                self.place(work, reply["stats"])
+            except StorageError as exc:
+                self.left_out(work.index, exc)
+            finally:
+                self.end(work)
+            self.finished(work.index)
+            self.progress()
+
+        textparallel._with_helpers(count, self.ctx.check, lambda helpers: helpers.run(tasks(), done, told))
+        self.memory = 0
+
+    # -- a file per length
+
+    def one_by_length(self, index: int) -> None:
+        from .archives import record_trashed
+
+        ctx, adapter = self.ctx, self.adapter
+        path, size = self.files[index]
+        folder, base = split(path)
+        ctx.check()
+        stats = Stats()
+        read = 0
+
+        def on_bytes(n: int) -> None:
+            nonlocal read
+            read += n
+            ctx.progress(done=self.done_bytes + min(read, size), total=self.total,
+                         message=f"{min(index + 1, len(self.files))}/{len(self.files)}")
+
+        try:
+            params = self.params
             if per_file(params):
                 shape = file_structure(adapter, path, size, params)
                 if shape is None:
                     raise TextError(path, "no_structure", "skipped")  # kept as it is
-                fparams = {**params, "structure": shape}
+                params = {**params, "structure": shape}
             dest_space(adapter, folder, size)
             if size > MEMORY_LIMIT:
-                tmp_space(ctx, folder, tmp_needed(size, bool(params.get("dedupe", True)),
-                                                  params.get("sort") in ("asc", "desc", "shuffle")))
+                tmp_space(ctx, folder, tmp_needed(adapter, [(path, size)], params) + 2 * size)
             before = adapter.stat(path)
-            made: list = []
-            if by_length:
-                state = {"next": index, "outputs": outputs[:50], "trashed": trashed, "done_files": done_files,
-                         "length_files": length_files}
-                made = _lengths(ctx, adapter, [(path, size)], size, fparams, stats, folder, base, on_bytes,
-                                lambda staging, state=state, folder=folder: ctx.checkpoint(
-                                    {**state, "staging": [folder, staging]}))
-                if not made:
-                    raise TextError(path, stats.skipped[0][1] if stats.skipped else "empty", "skipped")
-                info = made[0][1]
-                length_files += len(made)
-                if replace:  # its lines are all written: now the file itself may go
-                    try:
-                        now = adapter.stat(path)
-                        if (now.size, now.mtime_ns) != (before.size, before.mtime_ns):
-                            raise StorageError(path, "the file changed while it was read", code="changed")
-                        record_trashed(ctx, location, [(path, adapter.move_to_trash(path), before)])
-                        trashed += 1
-                    except StorageError as exc:
-                        totals.skip(path, exc.code or "not moved to the trash")
-            elif replace:
-                staging, sfd = adapter.create_staging(folder)
-                ctx.checkpoint({"next": index, "staging": [folder, staging], "outputs": outputs[:50],
-                                "trashed": trashed, "done_files": done_files})
+            made = _lengths(ctx, adapter, [(path, size)], size, params, stats, folder, base, on_bytes,
+                            lambda staging: self.save([folder, staging]))
+            if not made:
+                raise TextError(path, stats.skipped[0][1] if stats.skipped else "empty", "skipped")
+            self.length_files += len(made)
+            if self.replace:  # its lines are all written: now the file itself may go
                 try:
-                    fd = os.open("out", _NEW_FILE, 0o644, dir_fd=sfd)
-                    try:
-                        stats.lines_out = _tidy(ctx, adapter, [(path, size)], size, fparams, stats, _FdOut(fd),
-                                                workdir, on_bytes, False)
-                    finally:
-                        os.close(fd)
-                    os.close(sfd)
-                    sfd = -1
-                    if stats.files == 0:
-                        raise TextError(path, stats.skipped[0][1] if stats.skipped else "unreadable", "skipped")
-                    if stats.lines_out == 0:
-                        raise TextError(path, "empty", "skipped")  # no line fit; keep the original
                     now = adapter.stat(path)
                     if (now.size, now.mtime_ns) != (before.size, before.mtime_ns):
-                        raise TextError(path, "the file changed while it was read", "changed", 409)
-                    trash_path = adapter.move_to_trash(path)
-                    try:
-                        info = adapter.adopt_staging(folder, staging, "out", base)
-                    except StorageError:
-                        adapter.restore_from_trash(trash_path, path)
-                        raise
-                    adapter.remove_staging(folder, staging)
-                except BaseException:
-                    if sfd >= 0:
-                        os.close(sfd)
-                    with contextlib.suppress(StorageError):
-                        adapter.remove_staging(folder, staging)
-                    raise
-                record_trashed(ctx, location, [(path, trash_path, before)])
-                trashed += 1
-            else:
-                name = free_name(adapter, folder, f"{stem}{name_suffix}{ext}", False)
-                pending = adapter.begin_write(join(folder, name))
-                try:
-                    stats.lines_out = _tidy(ctx, adapter, [(path, size)], size, fparams, stats, pending, workdir,
-                                            on_bytes, False)
-                    if stats.files == 0:
-                        raise TextError(path, stats.skipped[0][1] if stats.skipped else "unreadable", "skipped")
-                    if stats.lines_out == 0:
-                        raise TextError(path, "empty", "skipped")  # no line fit; write no empty file
-                    info = pending.commit()
-                except BaseException:
-                    pending.abort()
-                    raise
-        except TextError as exc:
-            if exc.code not in ("skipped", "changed", "not_enough_space"):
-                raise
-            totals.skip(path, exc.message if exc.code == "skipped" else exc.code)
-            continue
+                        raise StorageError(path, "the file changed while it was read", code="changed")
+                    record_trashed(ctx, self.location, [(path, adapter.move_to_trash(path), before)])
+                    self.trashed += 1
+                except StorageError as exc:
+                    self.skip(index, path, exc.code or "not moved to the trash")
         except StorageError as exc:
-            if exc.code in ("not_found", "permission_denied"):
-                totals.skip(path, exc.code)
-                continue
-            raise
-        finally:
-            shutil.rmtree(workdir, ignore_errors=True)
-        for item in [i for _, i, _ in made] or [info]:
-            created(ctx, location, item)
-        done_files += 1
-        for name in ("lines_in", "lines_out", "duplicates", "empty", "no_column", "filtered", "by_length", "invalid",
-                     "structure", "replaced"):
-            setattr(totals, name, getattr(totals, name) + getattr(stats, name))
-        for enc, n in stats.encodings.items():
-            totals.encodings[enc] = totals.encodings.get(enc, 0) + n
-        if len(outputs) < 50:
-            outputs.append([path, info.path, stats.lines_in, stats.lines_out])
-        ctx.checkpoint({"next": index + 1, "outputs": outputs[:50], "trashed": trashed, "done_files": done_files,
-                        "length_files": length_files})
-    if not done_files and totals.skipped and all(why == "no_structure" for _, why in totals.skipped):
-        raise TextError("", "no structure was found in any of the files", "no_structure")
-    if not done_files:
-        raise TextError("", "none of the files could be read"
-                        + (f": {totals.skipped[0][0]} ({totals.skipped[0][1]})" if totals.skipped else ""),
-                        "no_text_files")
-    ctx.progress(done=total, total=total, message="done", force=True)
-    return {
-        "each": True, "replace": replace, "files": done_files, "path": outputs[0][1] if outputs else "",
-        "outputs": outputs, "lines_in": totals.lines_in, "lines_out": totals.lines_out, **_counts(totals),
-        **({"length_files": length_files} if by_length else {}),
-        "trashed": trashed, "encodings": totals.encodings, "skipped": totals.skipped,
-        "skipped_count": totals.skipped_count, "skipped_why": totals.skipped_why,
-    }
+            self.left_out(index, exc)
+            return
+        for _length, item, _count in made:
+            created(ctx, self.location, item)
+        self.add(index, path, made[0][1].path, stats)
+
+    def result(self) -> dict:
+        skipped = [[path, why] for _, path, why in self.skipped]
+        if not self.done_files and set(self.skipped_why) == {"no_structure"}:
+            raise TextError("", "no structure was found in any of the files", "no_structure")
+        if not self.done_files:
+            raise TextError("", "none of the files could be read"
+                            + (f": {skipped[0][0]} ({skipped[0][1]})" if skipped else ""), "no_text_files")
+        self.ctx.progress(done=self.total, total=self.total, message="done", force=True)
+        return {
+            "each": True, "replace": self.replace, "files": self.done_files, "path": self.outputs[0][2],
+            "outputs": [x[1:] for x in self.outputs], **self.sums,
+            **({"length_files": self.length_files} if self.by_length else {}),
+            "trashed": self.trashed, "encodings": self.encodings, "skipped": skipped,
+            "skipped_count": sum(self.skipped_why.values()), "skipped_why": self.skipped_why,
+        }
+
+
+def _stem(name: str) -> tuple[str, str]:
+    stem, ext = os.path.splitext(name)
+    return (stem, ext) if stem else (name, "")
