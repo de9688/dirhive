@@ -43,6 +43,13 @@ upgrades the database).
 
 ### Archives and text files
 
+- By structure: the separator, columns and column types are found from lines of the start,
+  the middle and the end of a file with more than is read (5000 lines or 8 MB, or with each
+  file by its own structure 500 lines or 256 KB; a third from each), where before only its
+  first lines were read. A file whose first lines are a header, notes or another format had
+  the wrong structure found, or none and was skipped when each file has its own. Only whole
+  lines are read, in UTF-8, GB18030 and UTF-16 alike; the sample lines shown come from all
+  three places too.
 - By structure: the separator can be typed straight into a box beside the list (up to 20
   characters, such as `##` or `#|#`; `\t` is a Tab), with no need to pick "another
   separator" first. The lines are looked at again a moment after the last key (or on Enter),

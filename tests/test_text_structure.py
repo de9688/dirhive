@@ -2,9 +2,13 @@
 # Copyright (C) 2026 DirHive contributors
 """Finding the structure of lines (separator, columns, types) and keeping or removing them."""
 
+import codecs
+import io
+
 import pytest
 
-from dirhive.textmerge import structure_check
+from dirhive import texttools
+from dirhive.textmerge import detect_encoding, structure_check
 from dirhive.texttools import guess_type
 
 import test_texttools
@@ -385,3 +389,111 @@ def test_dropping_a_structure_skips_no_file(client, db, settings, box):
     assert job["state"] == "succeeded", job
     assert job["result"]["skipped"] == [] and job["result"]["skipped_why"] == {}
     assert (box / "all.txt").read_text().splitlines() == ["junk line", "x1----y1", "x2----y2"]
+
+
+# -- lines of the start, middle and end of a file ---------------------------------------------
+# Every file here is made by the test, in its own temporary folder.
+
+def test_spread_takes_the_start_middle_and_end():
+    rows = list(range(100))
+    assert texttools._spread(rows, 100) == rows
+    assert texttools._spread(rows, 10) == [0, 1, 2, 3, 48, 49, 50, 97, 98, 99]
+    for wanted in range(1, 13):
+        for count in range(wanted + 1, 40):
+            got = texttools._spread(list(range(count)), wanted)
+            # As many as wanted, none twice, in order, the first and (from 3 on) the last.
+            assert len(got) == wanted and got == sorted(set(got)) and got[0] == 0
+            assert wanted < 3 or got[-1] == count - 1
+
+
+def _record(i: int) -> str:
+    """A line of its own (its number in it), of a length that varies, with characters of 2 and
+    3 bytes in UTF-8 and GB18030, so the parts start and end inside lines and characters."""
+    return f"用户{i}----密码{'é' * (i % 7)}{'x' * (i % 13)}{i}"
+
+
+ENCODINGS = {"utf-8": "utf-8", "utf-8-sig": "utf-8-sig", "gb18030": "gb18030",
+             "utf-16-le": "utf-16", "utf-16-be": "utf-16"}
+
+
+def _encoded(text: str, name: str) -> bytes:
+    if name == "utf-16-le":
+        return codecs.BOM_UTF16_LE + text.encode("utf-16-le")
+    if name == "utf-16-be":
+        return codecs.BOM_UTF16_BE + text.encode("utf-16-be")
+    return text.encode(name)
+
+
+@pytest.mark.parametrize("name", list(ENCODINGS))
+@pytest.mark.parametrize("eol", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize("last_eol", [True, False])
+def test_parts_are_whole_lines_of_the_start_middle_and_end(monkeypatch, name, eol, last_eol):
+    # Read in three parts even when small, a little at a time, to cut at many places.
+    monkeypatch.setattr(texttools, "_WHOLE", 0)
+    monkeypatch.setattr(texttools, "_CHUNK", 64)
+    rows = [_record(i) for i in range(2000)]
+    data = _encoded(eol.join(rows) + (eol if last_eol else ""), name)
+    encoding = detect_encoding(data[:65536])
+    assert encoding == ENCODINGS[name]
+    where = {row: i for i, row in enumerate(rows)}
+    for wanted in (3, 7, 30, 301):
+        for budget in (*range(700, 30_000, 1543), len(data) + 1):
+            got, used = texttools._file_lines(io.BytesIO(data), encoding, wanted, budget)
+            assert used <= budget
+            # Whole lines only, each read right: every one is a line of the file.
+            assert all(line in where for line in got), (wanted, budget, [x for x in got if x not in where][:3])
+            at = [where[line] for line in got]
+            assert at == sorted(set(at)) and len(at) <= wanted
+            # Runs of lines one after the other: the first lines, some around the middle, the last.
+            runs, start = [], 0
+            for k in range(1, len(at) + 1):
+                if k == len(at) or at[k] != at[k - 1] + 1:
+                    runs.append(at[start:k])
+                    start = k
+            assert runs[0][0] == 0 and runs[-1][-1] == len(rows) - 1, (wanted, budget, runs)
+            if len(runs) == 3:
+                middle = runs[1]
+                assert abs((middle[0] + middle[-1]) / 2 - len(rows) / 2) < len(rows) / 6
+            if budget > len(data):
+                assert len(at) == wanted  # with enough to read, as many lines as wanted
+                head, _middle, tail = texttools._thirds(wanted)
+                assert at[:head] == list(range(head))
+                assert at[len(at) - tail:] == list(range(len(rows) - tail, len(rows)))
+
+
+NOTES = [f"# exported by the old tool, note {i}: nothing here, see the end" for i in range(4000)]
+RECORDS = [f"u{i}@x.com----p{i}" for i in range(30_000)]
+
+
+def _long_header(box, name="dump", encoding="utf-8"):
+    """A file whose first 4000 lines are notes and the rest records: before, only its first
+    lines were looked at and no structure was found."""
+    (box / name).mkdir()
+    (box / name / "big.txt").write_bytes(_encoded("\n".join(NOTES + RECORDS) + "\n", encoding))
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "gb18030", "utf-16-le"])
+def test_detect_finds_the_structure_past_a_long_header(client, box, encoding):
+    c, loc = client
+    _long_header(box, encoding=encoding)
+    # All the files by one structure: 5000 lines, a third from the start (notes only).
+    d = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["dump"]}).json()
+    assert (d["found"], d["separator"], d["columns"], d["types"]) == (True, "----", 2, ["email", "text"])
+    assert d["lines"] == 5000 and d["matching"] == 3333
+    assert d["samples"][-1] == ["u29999@x.com", "p29999"]  # the examples come from the end too
+    # Each file by its own: 500 lines of the start, middle and end of a file bigger than 256 KB.
+    d = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["dump"], "each": True}).json()
+    assert d["found"] and d["none"] == 0, d
+    (group,) = d["groups"]
+    assert (group["separator"], group["columns"], group["types"]) == ("----", 2, ["email", "text"])
+    assert group["lines"] == 500 and group["matching"] == 333
+
+
+def test_merge_each_keeps_the_records_of_a_file_with_a_long_header(client, db, settings, box):
+    c, loc = client
+    _long_header(box)
+    job = _job(c, db, settings, loc, "merge", paths=["dump"], dest="dump", name="all.txt", dedupe=False,
+               structure={"each": True})
+    assert job["state"] == "succeeded", job
+    assert job["result"]["skipped"] == []
+    assert (box / "dump" / "all.txt").read_text().splitlines() == RECORDS
