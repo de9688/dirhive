@@ -68,6 +68,9 @@ upgrades the database).
   notes at the start or end are no hindrance. With one structure for several files, lines of up
   to 20 files from all over the selection are looked at, not only the first big one, and files
   of another format are named (`others`).
+- A text with a few zero bytes in it, or in UTF-16 without a byte order mark, is no longer
+  skipped as "binary" by the text tools. Archives, images, databases and the like still are.
+- The jobs page says how many files a text job skipped, and why.
 - When no structure is found for sure, the likely separators can be chosen with a click, with
   how many lines fit each; one chosen by hand is taken from 20% of the lines on, with a note
   of how many do not fit.

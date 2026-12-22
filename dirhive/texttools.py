@@ -136,13 +136,13 @@ def split_file(ctx: JobContext, params: dict) -> dict:
             raise tm.TextError(path, "this does not look like a text file", "binary_file")
         reader = tm.counted(handle, on_bytes)
         part_bytes = -(-total // count) if by == "parts" else count
-        if encoding != "utf-16":
+        if not encoding.startswith("utf-16"):
             lines = _split_chunks(ctx, path, reader, by, count, part_bytes, folder, adapter, names, parts,
                                   lambda: ctx.progress(done=done, total=max(total, done),
                                                        message=f"{len(parts)} files"))
             reader = iter(())
         else:  # its line ends are two bytes: read it as text
-            reader = io.BufferedReader(_Utf8(io.TextIOWrapper(reader, encoding="utf-16", newline="")))
+            reader = io.BufferedReader(_Utf8(io.TextIOWrapper(reader, encoding=encoding, newline="")))
         pending = None
         in_part = 0  # lines or bytes in the current part
 
@@ -381,8 +381,9 @@ def _split_by_rule(ctx: JobContext, location, adapter, info, params: dict) -> di
             if encoding is None:
                 raise tm.TextError(path, "this does not look like a text file", "binary_file")
             reader = tm.counted(handle, on_bytes)
-            decode = "utf-8" if encoding in ("utf-16", "utf-8-sig") else encoding
-            if encoding != "utf-16" and textparallel.can_run(ctx, adapter, total):
+            utf16 = encoding.startswith("utf-16")
+            decode = "utf-8" if utf16 or encoding == "utf-8-sig" else encoding
+            if not utf16 and textparallel.can_run(ctx, adapter, total):
                 tm.tmp_space(ctx, dest, total)
                 workdir = tm.workdir_for(ctx, "split")
                 try:
@@ -393,8 +394,8 @@ def _split_by_rule(ctx: JobContext, location, adapter, info, params: dict) -> di
                 finally:
                     shutil.rmtree(workdir, ignore_errors=True)
             else:
-                if encoding == "utf-16":
-                    reader = io.BufferedReader(_Utf8(io.TextIOWrapper(reader, encoding="utf-16", newline="")))
+                if utf16:
+                    reader = io.BufferedReader(_Utf8(io.TextIOWrapper(reader, encoding=encoding, newline="")))
                 buffers: dict[str, list[bytes]] = {}
                 buffered = 0
                 for raw in reader:
@@ -1246,7 +1247,7 @@ def _file_lines(handle, encoding: str, wanted: int, budget: int) -> tuple[list[s
     handle.seek(0)
     if size <= min(budget, _WHOLE):
         data = handle.read()
-        lines = _LINE_END.split(data.decode(encoding, "replace")) if encoding == "utf-16" else \
+        lines = _LINE_END.split(data.decode(encoding, "replace")) if encoding.startswith("utf-16") else \
             tm.decode_lines(data, encoding)
         return spread(_rows(lines), wanted), size
     # Past its start a file has no byte order mark: what the middle and the end are read as.
@@ -1255,6 +1256,8 @@ def _file_lines(handle, encoding: str, wanted: int, budget: int) -> tuple[list[s
         later = "utf-8"
     elif encoding == "utf-16":
         later, unit = ("utf-16-le" if handle.read(2) == codecs.BOM_UTF16_LE else "utf-16-be"), 2
+    elif encoding.startswith("utf-16"):
+        unit = 2
     width = min(budget, size) // 3 // unit * unit
     lines: list[str] = []
     used = 0

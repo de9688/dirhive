@@ -5,8 +5,13 @@ line by line, so files that change encoding on the way or have a wrong byte are 
 
 import codecs
 import dataclasses
+import gzip
 import io
+import math
 import random
+import struct
+import tarfile
+import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -45,6 +50,14 @@ FILES = {
     "mostly-gb": (_bytes(CHINESE[:4000], "gb18030") + _bytes(CHINESE[4000:]), CHINESE, "gb18030"),
     "mark-then-gb": (codecs.BOM_UTF8 + _bytes(CHINESE[:3000]) + _bytes(CHINESE[3000:], "gb18030"), CHINESE,
                      "utf-8-sig"),
+    # A few zero bytes, or UTF-16 without its mark, used to make a file "binary".
+    "one-zero": (_bytes(["a\0b", *ASCII]), ["a\0b", *ASCII], "utf-8"),
+    "some-zeros": (_bytes(f"{x}\0" if i % 40 == 9 else x for i, x in enumerate(CHINESE)),
+                   [f"{x}\0" if i % 40 == 9 else x for i, x in enumerate(CHINESE)], "utf-8"),
+    "gb-zero": (_bytes([*CHINESE[:20], "\0", *CHINESE[20:]], "gb18030"), [*CHINESE[:20], "\0", *CHINESE[20:]],
+                "gb18030"),
+    "utf16-le-no-mark": (_bytes(ASCII + CHINESE, "utf-16-le"), ASCII + CHINESE, "utf-16-le"),
+    "utf16-be-no-mark": (_bytes(CHINESE + ASCII, "utf-16-be"), CHINESE + ASCII, "utf-16-be"),
     # Characters lost before: they are read as they are, not as GB18030 ("锟斤拷").
     "lost-before": (_bytes([LOST, *CHINESE]), [LOST, *CHINESE], "utf-8"),
 }
@@ -135,6 +148,53 @@ def test_structure_found_of_a_file_that_starts_in_ascii(box):
     found = texttools.detect_structure(adapter, [("a.txt", (box / "a.txt").stat().st_size)], "|")
     assert (found["separator"], found["columns"]) == ("|", 3)
     assert all(row in {tuple(r.split("|")) for r in rows} for row in map(tuple, found["samples"]))
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_unmarked_utf16_in_the_other_tools(run, box, encoding, eol):
+    rows = [f"用户{i}|密码{i}|{'红蓝'[i % 2]}" for i in range(9000)]
+    (box / "in" / "u.txt").write_bytes(_bytes(rows, encoding, eol))
+    result = run("split", path="in/u.txt", by="rule", rule="column", separator="|", field=3)
+    for k, colour in enumerate("红蓝"):
+        assert (box / result["path"] / f"{colour}.txt").read_text(encoding="utf-8").splitlines() == rows[k::2]
+    result = run("split", path="in/u.txt", by="lines", count=4000)
+    parts = sorted((box / result["path"]).iterdir())
+    assert [x for p in parts for x in p.read_text(encoding="utf-8").splitlines()] == rows and len(parts) == 3
+    size = (box / "in" / "u.txt").stat().st_size
+    for most in (texttools.DETECT_BYTES, 60_000):  # the whole file, and parts of it
+        found = texttools.detect_structure(LocalStorage(str(box)), [("in/u.txt", size)], max_bytes=most)
+        assert (found["found"], found["separator"], found["columns"], found["share"]) == (True, "|", 3, 1.0)
+    (box / "in" / "new.txt").write_bytes(_bytes([*rows[:9], "新的"]))
+    result = run("append", target="in/u.txt", paths=["in/new.txt"])
+    assert (result["added"], result["already"]) == (1, 9)
+    assert (box / "in" / "u.txt").read_text(encoding="utf-8").splitlines() == [*rows, "新的"]
+
+
+def _packed(kind: str) -> bytes:
+    text, out = _bytes(ASCII), io.BytesIO()
+    if kind in ("stored zip", "zip"):
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED if kind == "stored zip" else zipfile.ZIP_DEFLATED) as z:
+            z.writestr("a.txt", text)
+    elif kind == "tar":
+        with tarfile.open(fileobj=out, mode="w") as t:
+            info = tarfile.TarInfo("a.txt")
+            info.size = len(text)
+            t.addfile(info, io.BytesIO(text))
+    return out.getvalue() or {
+        "gzip": gzip.compress(text), "stored gzip": gzip.compress(text, 0),
+        "random": random.Random(1).randbytes(200_000), "int32": struct.pack("<20000i", *range(20_000)),
+        "int16": struct.pack("<20000h", *(i % 300 for i in range(20_000))),
+        "sound": struct.pack("<20000h", *(int(9000 * math.sin(i / 20)) for i in range(20_000))),
+        "sqlite": b"SQLite format 3\0" + bytes(84) + text, "zeros": bytes(90_000),
+        "image": b"\x89PNG\0\0\0\rIHDR" + bytes(9),
+        "text, then zeros": text[:30_000] + bytes(4096), "one zero": b"\0", "short": b"ab\0"}[kind]
+
+
+@pytest.mark.parametrize("kind", ["stored zip", "zip", "tar", "gzip", "stored gzip", "random", "int32", "int16",
+                                  "sound", "sqlite", "zeros", "image", "text, then zeros", "one zero", "short"])
+def test_other_files_are_still_told_from_text(kind):
+    assert encoding_of(io.BytesIO(_packed(kind))) is None
 
 
 def test_detect_encoding_of_several_pieces():

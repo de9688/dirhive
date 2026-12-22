@@ -134,6 +134,17 @@ function duration(job: Job): string {
   return formatDuration((end.getTime() - new Date(job.started_at).getTime()) / 1000)
 }
 
+/** "3 files skipped (2 not text, 1 no structure found)" */
+function skippedText(m: MergeResult): string {
+  if (!m.skipped_count) return ''
+  const why = Object.entries(m.skipped_why ?? {}).map(([code, n]) => {
+    const key = `jobs.skipped.${code}`
+    return `${hasKey(key) ? t(key) : t('jobs.skipped.other')} ${formatCount(n)}`
+  })
+  const text = t('jobs.skippedFiles', { n: m.skipped_count, count: formatCount(m.skipped_count) })
+  return why.length ? t('jobs.skippedWhy', { text, why: why.join(t('byLength.comma')) }) : text
+}
+
 function summary(job: Job): string {
   if (job.kind === 'transfer') {
     const tr = job.result as TransferResult | null
@@ -158,7 +169,8 @@ function summary(job: Job): string {
     const m = job.result as MergeResult | null
     if (!m || job.state !== 'succeeded') return ''
     const text = t('jobs.mergeSummary', { files: formatCount(m.files ?? 0), lines: formatCount(m.lines_out ?? 0), duplicates: formatCount(m.duplicates ?? 0) })
-    return m.rest_path ? `${text} · ${t('merge.lengthRestDone', { path: m.rest_path, n: formatCount(m.rest_lines ?? 0) })}` : text
+    const rest = m.rest_path ? t('merge.lengthRestDone', { path: m.rest_path, n: formatCount(m.rest_lines ?? 0) }) : ''
+    return [text, rest, skippedText(m)].filter(Boolean).join(' · ')
   }
   if (job.kind === 'archive_edit') {
     const r = job.result as EditResult | null
