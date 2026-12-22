@@ -16,14 +16,14 @@ import secrets
 from datetime import timedelta
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from ... import events, index_ops
+from ... import events, index_ops, search
 from ...archives import archive_format
 from ...preview import preview_kind, thumb_source
 from ...jobs import enqueue
@@ -418,13 +418,26 @@ def _trash_item(s: Session, location_id: int, item_id: int) -> TrashItem:
 
 
 @router.get("/{location_id}/trash")
-def list_trash(location_id: int, request: Request, p: Principal = Depends(principal),
-               s: Session = Depends(db_session)):
+def list_trash(location_id: int, request: Request, q: str = Query(default="", max_length=200),
+               limit: int = Query(default=200, ge=1, le=1000), before_id: int | None = None,
+               p: Principal = Depends(principal), s: Session = Depends(db_session)):
+    """What is in the location's trash, the last deleted first, a page at a time; with ``q``
+    only what had all of its words in its path. ``total`` and ``size`` are of all of it."""
     location, _ = load_location(s, p, location_id, "read")
-    items = s.scalars(select(TrashItem).where(TrashItem.location_id == location.id)
-                      .order_by(TrashItem.deleted_at.desc(), TrashItem.id.desc()))
-    return {"items": [_trash_out(i) for i in items],
-            "retention_days": request.app.state.settings.trash_days}
+    try:
+        words = search.split_terms(q)
+    except search.SearchError as exc:
+        raise ApiError(400, "invalid_search", str(exc)) from exc
+    where = [TrashItem.location_id == location.id]
+    where += [TrashItem.original_path.ilike(search.like_pattern(word), escape="\\") for word in words]
+    total, size = s.execute(select(func.count(TrashItem.id), func.coalesce(func.sum(TrashItem.size), 0))
+                            .where(*where)).one()
+    if before_id is not None:
+        where.append(TrashItem.id < before_id)
+    items = list(s.scalars(select(TrashItem).where(*where).order_by(TrashItem.id.desc()).limit(limit + 1)))
+    more, items = len(items) > limit, items[:limit]
+    return {"items": [_trash_out(i) for i in items], "next_before_id": items[-1].id if more else None,
+            "total": total, "size": int(size), "retention_days": request.app.state.settings.trash_days}
 
 
 @router.post("/{location_id}/trash/{item_id}/restore")
@@ -459,17 +472,20 @@ def purge(location_id: int, item_id: int, request: Request,
 
 
 @router.delete("/{location_id}/trash")
-def empty_trash(location_id: int, request: Request,
+def empty_trash(location_id: int, request: Request, background: BackgroundTasks,
                 p: Principal = Depends(principal), s: Session = Depends(db_session)):
-    """Delete everything in the location's trash for good."""
+    """Delete everything in the location's trash for good. It is out of the trash at once;
+    the files themselves, which may be very many, are deleted after the answer is sent."""
     location, _ = load_location(s, p, location_id, "manage")
     count, size = s.execute(select(func.count(TrashItem.id), func.coalesce(func.sum(TrashItem.size), 0))
                             .where(TrashItem.location_id == location.id)).one()
-    adapter_for(location).clear_trash()
+    adapter = adapter_for(location)
+    adapter.discard_trash()
     s.execute(delete(TrashItem).where(TrashItem.location_id == location.id))
     audit(request, s, "file.empty_trash", p.user, target_type="location", target_id=location.id,
           details={"items": int(count), "size": int(size)})  # PostgreSQL sums are Decimal
     s.commit()
+    background.add_task(adapter.delete_discarded)
     return {"purged": count}
 
 

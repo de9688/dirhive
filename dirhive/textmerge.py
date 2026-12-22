@@ -56,7 +56,9 @@ With ``each`` every file is tidied on its own instead: into a new file next to i
 "stem" + ``name_suffix`` + ext ("each_mode": "new"), or in its place, the original going to
 the trash ("replace"; the new file is written out of sight first). A file that cannot be read, or
 that has no line left (none fit), is skipped and listed with its original untouched; the
-others go on.
+others go on. Many files are worked on at once, a helper process each, and the job puts every new file in
+its place (_EachFile); what is done is saved, with the list of the files, so that after a
+restart it goes on where it was.
 
 Small inputs are deduplicated and sorted in memory. Larger ones are spread over bucket
 files by a hash of each line, each bucket is deduplicated on its own and the buckets are

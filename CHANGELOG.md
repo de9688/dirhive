@@ -23,6 +23,14 @@ upgrades the database).
 
 ### Files
 
+- The trash opens at once however much is in it: the list comes a page at a time (200,000
+  items: 0.4 seconds instead of 10), with the number of items and their size, and can be
+  searched by name or folder. `GET /api/locations/{id}/trash` takes `q`, `limit` (200, at most
+  1,000) and `before_id`, and answers `next_before_id`, `total` and `size`: programs that read
+  the whole list must follow the pages.
+- Emptying the trash answers at once and deletes the files afterwards.
+- Old trash is deleted as fast as it comes in: the housekeeping took at most 200 items every ten
+  minutes, less than a job can put there.
 - A right click on a file or folder opens a menu with what the selection bar offers: open,
   edit, download, share, favourite, copy to, rename, move to, and move to the trash. A file
   not ticked becomes the selection on its own; a ticked one keeps the selection, so the menu
@@ -43,6 +51,26 @@ upgrades the database).
 
 ### Archives and text files
 
+- Tidying many files each on its own ("each file separately", as new files or in place) is
+  much faster: files are worked on at the same time by helper processes
+  (`DIRHIVE_TEXT_WORKERS`) instead of one after the other, and lines many at a time. On
+  generated files with 16 helpers: files of 1 MB from 9 to 79 MB/s, files of 70 MB from 12 to
+  86 MB/s; the files written are the same. After a restart such a job keeps to its list of
+  files, so new files are not taken for more input, and its counts go on.
+- A merge no longer refuses to start for lack of space when there is enough: what its
+  temporary files need is worked out from how long the lines are, not taken as four to six
+  times the input.
+- The jobs page shows how much of a text job is done, its speed now and about how long it
+  will take; times over an hour are shown in hours and minutes.
+- The structure of lines is found in more files: signs such as `---`, `--`, `||`, `::`, `#`,
+  `=`, `/`, `~`, `=>`, `#|#` and ` - ` are tried too; columns of plain text split by a clear
+  sign (`----`, `|`, Tab, ...) are found when 60% of the lines have them, 90% before, so long
+  notes at the start or end are no hindrance. With one structure for several files, lines of up
+  to 20 files from all over the selection are looked at, not only the first big one, and files
+  of another format are named (`others`).
+- When no structure is found for sure, the likely separators can be chosen with a click, with
+  how many lines fit each; one chosen by hand is taken from 20% of the lines on, with a note
+  of how many do not fit.
 - By structure: the separator, columns and column types are found from lines of the start,
   the middle and the end of a file with more than is read (5000 lines or 8 MB, or with each
   file by its own structure 500 lines or 256 KB; a third from each), where before only its

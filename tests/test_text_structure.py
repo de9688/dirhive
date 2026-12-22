@@ -195,7 +195,8 @@ def test_detect_each_groups_the_files(client, box):
     c, loc = client
     _mixed(box, big=True)
     one = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["m"]}).json()
-    assert one["found"] and one["separator"] == "|" and one["files"] == 1  # the big file alone was seen
+    assert one["found"] and one["separator"] == "|" and one["files"] == 4  # some lines of every file
+    assert one["others"] == 2  # and two of them have a structure of their own
     r = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["m"], "each": True})
     assert r.status_code == 200, r.text
     d = r.json()
@@ -396,11 +397,11 @@ def test_dropping_a_structure_skips_no_file(client, db, settings, box):
 
 def test_spread_takes_the_start_middle_and_end():
     rows = list(range(100))
-    assert texttools._spread(rows, 100) == rows
-    assert texttools._spread(rows, 10) == [0, 1, 2, 3, 48, 49, 50, 97, 98, 99]
+    assert texttools.spread(rows, 100) == rows
+    assert texttools.spread(rows, 10) == [0, 1, 2, 3, 48, 49, 50, 97, 98, 99]
     for wanted in range(1, 13):
         for count in range(wanted + 1, 40):
-            got = texttools._spread(list(range(count)), wanted)
+            got = texttools.spread(list(range(count)), wanted)
             # As many as wanted, none twice, in order, the first and (from 3 on) the last.
             assert len(got) == wanted and got == sorted(set(got)) and got[0] == 0
             assert wanted < 3 or got[-1] == count - 1

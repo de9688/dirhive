@@ -72,6 +72,9 @@ curl -H "$H" -T notes.txt "$DIRHIVE/api/locations/1/upload?path=Docs/notes.txt"
 curl -H "$H" -H "Content-Type: application/json" -d '{"path": "Docs/2026"}' $DIRHIVE/api/locations/1/folders
 curl -H "$H" -H "Content-Type: application/json" -d '{"path": "Docs/2026", "name": "Archive 2026"}' $DIRHIVE/api/locations/1/rename
 curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["Docs/old.txt"]}' $DIRHIVE/api/locations/1/trash
+# What is in the trash, the last deleted first (q= finds by name or folder); next_before_id
+# goes into before_id for the next page, total and size are of everything found
+curl -H "$H" "$DIRHIVE/api/locations/1/trash?limit=200&q=report"
 # Moving and trashing take up to 1,000 paths a request (they are done while it waits);
 # send more in several requests. Copying, a background job, takes up to 10,000.
 
@@ -653,14 +656,19 @@ with work files in the data folder; the file and result are the same as with one
 
 `POST /api/locations/{id}/text/detect` with `{"paths", "extensions", "recursive",
 "separator"}` answers right away (it needs only read access): it reads 5000
-non-empty lines (at most 8 MB) of the first 20 text files chosen, the files in turn; of a
+non-empty lines (at most 8 MB) of up to 20 of the text files chosen (from the start, the
+middle and the end of the list), shared out between them; of a
 file with more, a third of them (and of the bytes) from its start, its middle and its end,
-whole lines only. It tries `----`, `|`, Tab,
-`;`, `,`, `:` and space (or only `separator`), and gives the one most lines split the same
-way with (of those about as common, the one with most columns): `separator`, `columns`,
-`matching`, `lines`, `share`, `found` (at least 60% of the lines; when every column is
-plain text and the separator was not given, 90%, and never with spaces: `unsure` then), `samples` (up to 5 lines
-split up), `types` (each column's likely format, or `text`) and `candidates`. The web page
+whole lines only. It tries `----`, `|`, Tab, `;`, `,`, `:` and space, signs one after the
+other that many lines have (`---`, `||`, `=>`, `#|#`), and when none of these is found `#`,
+`=`, `/`, `~`, `^`, `*`, `&`, `\` and ` - ` (or only `separator`), and gives the one most
+lines split the same way with (of those about as common, the one with most columns):
+`separator`, `columns`, `matching`, `lines`, `share`, `found`, `samples` (up to 5 lines
+split up), `types` (each column's likely format, or `text`), `candidates` (the best five
+tried) and `others` with `other_names` (files that have another structure of their own).
+`found` needs 60% of the lines. When every column is plain text and the separator is one
+that ordinary text has too (`,`, `:`, ...) it needs 90%, and is never so with spaces:
+`unsure` then. With `separator` given 20% will do, or 60% with `each`. The web page
 starts a structure merge only once `found` is true.
 
 ### Saved settings

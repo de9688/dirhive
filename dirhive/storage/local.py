@@ -16,6 +16,7 @@ import fcntl
 import os
 import shutil
 import stat
+import time
 import uuid
 from datetime import datetime, UTC
 from typing import BinaryIO
@@ -174,6 +175,8 @@ def _check_target(pfd: int, name: str, rel: str, overwrite: bool) -> os.stat_res
         raise UnsafePath(rel, "only regular files can be replaced")
     return st
 
+
+_DISCARDED = "discarded-"  # in DirHive's own folder: a trash emptied, to be deleted
 
 class LocalStorage(StorageAdapter):
     kind = "local"
@@ -408,7 +411,55 @@ class LocalStorage(StorageAdapter):
             os.close(fd)
 
 
+    def discard_trash(self) -> None:
+        """Takes the whole trash out of the way in one step, however much it holds;
+        delete_discarded deletes it."""
+        try:
+            fd = self._open_dir([RESERVED_DIR])
+        except StorageError as exc:
+            if exc.code == "not_found":
+                return
+            raise
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.rename("trash", f"{_DISCARDED}{uuid.uuid4().hex[:12]}", src_dir_fd=fd, dst_dir_fd=fd)
+        except OSError as exc:
+            raise _translate(exc, f"{RESERVED_DIR}/trash") from exc
+        finally:
+            os.close(fd)
+
+    def delete_discarded(self, older: float = 0.0) -> int:
+        """Deletes for good what discard_trash took away (at least ``older`` seconds ago),
+        also what an earlier try left when it was stopped: how many it found."""
+        try:
+            fd = self._open_dir([RESERVED_DIR], listable=True)
+        except StorageError as exc:
+            if exc.code == "not_found":
+                return 0
+            raise
+        try:
+            found = [name for name in os.listdir(fd) if name.startswith(_DISCARDED)
+                     and time.time() - os.stat(name, dir_fd=fd, follow_symlinks=False).st_ctime >= older]
+            for name in found:
+                shutil.rmtree(name, ignore_errors=True, dir_fd=fd)
+        except OSError as exc:
+            raise _translate(exc, RESERVED_DIR) from exc
+        finally:
+            os.close(fd)
+        if found:
+            self._drop_empty_reserved()
+        return len(found)
+
+    def _drop_empty_reserved(self) -> None:
+        fd = self._open_dir([])
+        try:
+            with contextlib.suppress(OSError):  # not empty: something else of ours is there
+                os.rmdir(RESERVED_DIR, dir_fd=fd)
+        finally:
+            os.close(fd)
+
     def clear_trash(self) -> None:
+        self.delete_discarded()
         fd = self._open_dir([])
         try:
             try:

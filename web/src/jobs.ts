@@ -2,7 +2,7 @@
 // Follow a job until it ends. Polling for now; server-sent events are planned.
 import { reactive } from 'vue'
 import { api, ApiError } from './api'
-import { formatCount, formatSize } from './format'
+import { formatCount, formatDuration, formatSize } from './format'
 import { errorText, t } from './i18n'
 import { notify } from './toast'
 import type { AppendResult, CleanResult, CompareResult, ConvertResult, EditResult, ExtractResult, Job, JoinResult, MergeResult, PackResult, SplitResult, TransferResult } from './types'
@@ -34,6 +34,40 @@ export function followJob(id: number, onUpdate: (job: Job) => void, everyMs = 20
 export function jobProgress(job: Job): number | null {
   const { done, total } = job.progress
   return done !== null && total ? Math.min(100, Math.round((100 * done) / total)) : null
+}
+
+// How far each running job was when the page heard of it, over the last minute: its speed
+// now, which says more about the time left than the average since it started.
+const heard = new Map<number, { at: number; done: number }[]>()
+const PACE_MS = 60_000
+
+export function noteProgress(job: Job): void {
+  const { done } = job.progress
+  if (job.state !== 'running' || done === null) {
+    heard.delete(job.id)
+    return
+  }
+  const now = Date.now()
+  let points = heard.get(job.id) ?? []
+  if (points.length && done < points[points.length - 1].done) points = [] // it began again
+  points = points.filter((p) => now - p.at < PACE_MS)
+  points.push({ at: now, done })
+  heard.set(job.id, points)
+}
+
+/** "3.6 GB / 922 GB · 150 MB/s · about 1h 44m left" for a job that goes through text. */
+export function jobPace(job: Job): string {
+  const { done, total } = job.progress
+  if (job.state !== 'running' || done === null || !total || done >= total || !job.kind.startsWith('text_')) return ''
+  const parts = [t('jobs.amount', { done: formatSize(done), total: formatSize(total) })]
+  const points = heard.get(job.id) ?? []
+  const first = points[0]
+  const last = points[points.length - 1]
+  if (first && last.at - first.at >= 8000 && last.done > first.done) {
+    const speed = (last.done - first.done) / ((last.at - first.at) / 1000)
+    parts.push(t('jobs.speed', { speed: formatSize(speed) }), t('jobs.timeLeft', { time: formatDuration((total - done) / speed) }))
+  }
+  return parts.join(' · ')
 }
 
 // -- copies and moves running in the background ---------------------------------------

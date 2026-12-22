@@ -21,14 +21,15 @@ from ...paths import normalize, split
 from ...storage import adapter_for
 from ...textmerge import TEXT_MERGE, _wanted, check_steps, extensions_of
 from ...texttools import (EACH_FILES, MAX_PARTS, MAX_TOP, TEXT_APPEND, TEXT_COMPARE, TEXT_JOIN, TEXT_SPLIT, TEXT_STATS,
-                          check_key, detect_each, detect_structure)
+                          check_key, detect_each, detect_structure, spread)
 from ..deps import Principal, audit, db_session, load_location, principal
 from ..errors import ApiError
 from ..out import job_out
 from .files import _name
 
 router = APIRouter(prefix="/api/locations", tags=["files"])
-DETECT_FILES = 20  # files sampled to find the structure of lines
+DETECT_FILES = 20  # files sampled to find the structure of lines, from among the first
+DETECT_AMONG = 2000
 presets_router = APIRouter(prefix="/api", tags=["text"])
 
 Text = Field(default="", max_length=1000)
@@ -240,16 +241,17 @@ class DetectIn(Sources):
 @router.post("/{location_id}/text/detect")
 def detect(location_id: int, body: DetectIn, p: Principal = Depends(principal), s: Session = Depends(db_session)):
     """The separator and columns most of the lines looked at of the chosen files have (5000
-    lines or 8 MB, right away; of a bigger file, lines of its start, middle and end), some
-    lines split up and each column's likely type: e-mail, url, address, ... or text.
-    ``found`` says whether enough lines fit."""
+    lines or 8 MB, right away, shared out between up to 20 of the files; of a bigger file,
+    lines of its start, middle and end), some lines split up and each column's likely type:
+    e-mail, url, address, ... or text. ``found`` says whether enough lines fit, ``others``
+    how many of the files have another structure."""
     location, _ = load_location(s, p, location_id, "read")
     adapter = adapter_for(location)
     extensions = extensions_of(body.model_dump())
     if body.each:
         return _detect_each(adapter, body, extensions)
     files: list[tuple[str, int]] = []
-    for path in _paths(body.paths):  # a sample is enough: stop at the first files found
+    for path in _paths(body.paths):  # a sample is enough
         info = adapter.stat(path)
         if info.kind == "file":
             files.append((info.path, info.size))
@@ -258,13 +260,13 @@ def detect(location_id: int, body: DetectIn, p: Principal = Depends(principal), 
             for item in below:
                 if item.kind == "file" and _wanted(item.name, extensions):
                     files.append((item.path, item.size))
-                    if len(files) >= DETECT_FILES:
+                    if len(files) >= DETECT_AMONG:
                         break
-        if len(files) >= DETECT_FILES:
+        if len(files) >= DETECT_AMONG:
             break
     if not files:
         raise ApiError(400, "no_text_files", "no text file was found in what was chosen")
-    return detect_structure(adapter, files, body.separator)
+    return detect_structure(adapter, spread(files, DETECT_FILES), body.separator)
 
 
 def _detect_each(adapter, body: DetectIn, extensions: list[str]) -> dict:
