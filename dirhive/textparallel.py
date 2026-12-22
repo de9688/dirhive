@@ -936,9 +936,10 @@ def _cuts(fd: int, size: int, piece: int, unit: bytes) -> list[tuple[int, int]]:
     return out
 
 
-def _utf16(sample: bytes) -> tuple[bytes, str]:
-    """The bytes of a line end and the codec of the pieces after the first, by the BOM."""
-    if sample.startswith(b"\xff\xfe"):
+def _utf16(encoding: str, sample: bytes) -> tuple[bytes, str]:
+    """The bytes of a line end and the codec of the pieces after the first, by the encoding
+    found or, for "utf-16", the byte order mark."""
+    if encoding == "utf-16-le" or (encoding == "utf-16" and sample.startswith(b"\xff\xfe")):
         return b"\n\x00", "utf-16-le"
     return b"\x00\n", "utf-16-be"
 
@@ -992,8 +993,8 @@ def _plan(adapter, files, stats: tm.Stats, piece_bytes: int, headers: bool, piec
                 continue
             stats.files += 1
             stats.encodings[encoding] = stats.encodings.get(encoding, 0) + 1
-            if encoding == "utf-16":
-                unit, later = _utf16(os.pread(fd, 2, 0))
+            if encoding.startswith("utf-16"):
+                unit, later = _utf16(encoding, os.pread(fd, 2, 0))
             else:
                 unit, later = b"\n", ("utf-8" if encoding == "utf-8-sig" else encoding)
             cuts = _cuts(fd, size, piece_bytes, unit)

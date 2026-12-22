@@ -21,7 +21,7 @@ params: {"location_id", "paths": [...], "dest": folder, "name": file name,
          "sort_numeric": bool, "prefix": str, "suffix": str, "headers": bool, "newline": "lf" | "crlf"}
 
 Files are read in the order given (a folder's files sorted by path), each decoded on its
-own (UTF-16 with a byte order mark, otherwise UTF-8 or GB18030, whichever most lines of its
+own (UTF-16, otherwise UTF-8 or GB18030, whichever most lines of its
 start, middle and end are in; a line that is not in it is read in the other), and written as UTF-8 into a
 new file: nothing is ever replaced, a taken name gets a number. Each line goes through the
 steps in the order listed above: trimmed, kept or dropped by its structure (``structure``:
@@ -192,9 +192,38 @@ def _votes(lines: list[bytes]) -> tuple[int, int]:
     return utf8, other
 
 
+# Bytes text has none of; a stray one is no reason to take a file for something else.
+_CONTROLS = bytes(sorted({*range(32), 127} - set(b"\t\n\f\r\x1b")))
+
+
+def _stray_zeros(sample: bytes) -> bool:
+    """Whether ``sample``, which has zero bytes, is text all the same: just a few of them, and
+    not at its start, where archives and the like (which may hold plain text) have many."""
+    for part in (sample[:512], sample):
+        controls = len(part) - len(part.translate(None, _CONTROLS))
+        if controls > (max(1, len(part) // 100) if len(part) >= 20 else 0):
+            return False  # compressed data has about 11 in 100
+    return bytes(16) not in sample
+
+
+def _utf16_unmarked(sample: bytes) -> str | None:
+    """"utf-16-le" or "utf-16-be" when ``sample`` is that without a byte order mark: ASCII
+    characters, line ends at least, have a zero byte on one side only, and it reads as text."""
+    size = len(sample) // 2
+    even, odd = sample[:2 * size:2], sample[1:2 * size:2]
+    for high, low, encoding in ((odd, even, "utf-16-le"), (even, odd, "utf-16-be")):
+        if high.count(0) * 50 >= size > 0 and low.count(0) * 100 <= size:
+            text = sample[:2 * size].decode(encoding, "replace")
+            strange = sum(not c.isprintable() and c not in "\t\r\n\u3000\xa0\ufeff" for c in text) + text.count(_BAD)
+            if strange * 100 <= len(text):
+                return encoding
+    return None
+
+
 def detect_encoding(sample: bytes, *more: bytes) -> str | None:
     """The encoding of a file starting with ``sample``, or None when it looks binary. Without
-    a byte order mark it is the one most lines are in, of the sample and of the pieces from
+    a byte order mark it is UTF-16 when every other byte says so ("utf-16-le", "utf-16-be"),
+    else the one most lines are in, of the sample and of the pieces from
     further on (``more``, whose first and last lines may be cut): a file may start with
     ASCII only, or have a wrong byte in a line or two."""
     if sample.startswith(codecs.BOM_UTF8):
@@ -202,7 +231,10 @@ def detect_encoding(sample: bytes, *more: bytes) -> str | None:
     if sample.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         return "utf-16"
     if b"\0" in sample:
-        return None
+        if unmarked := _utf16_unmarked(sample):
+            return unmarked
+        if not _stray_zeros(sample):
+            return None
     utf8, other = _votes(_split_raw(sample))
     for piece in more:
         u, o = _votes(_split_raw(piece)[1:-1])
@@ -433,7 +465,7 @@ def _pieces(adapter: StorageAdapter, files: list[tuple[str, int]], stats: Stats,
             stats.files += 1
             stats.encodings[encoding] = stats.encodings.get(encoding, 0) + 1
             yield path, None
-            if encoding == "utf-16":
+            if encoding.startswith("utf-16"):
                 reader = io.TextIOWrapper(counted(handle, on_bytes), encoding=encoding, errors="replace", newline=None)
                 while lines := list(itertools.islice(reader, 20_000)):
                     check()
@@ -1225,7 +1257,7 @@ def _line_ends(adapter: StorageAdapter, path: str, size: int) -> tuple[float, fl
             data = handle.read(_SAMPLE)
             read += len(data)
             ends += max(data.count(b"\n"), data.count(b"\r"))
-        grows = 1.5 if encoding_of(handle) in ("gb18030", "utf-16") else 1.0  # Chinese: 2 bytes, not 3
+        grows = 1.5 if (encoding_of(handle) or "").startswith(("gb", "utf-16")) else 1.0  # Chinese: 2 bytes, not 3
     return ends / max(1, read), grows
 
 
