@@ -44,6 +44,7 @@ text_stats   {"location_id", "paths", "recursive", "extensions", "ignore_case", 
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import heapq
 import io
@@ -1134,6 +1135,14 @@ DETECT_SHARE = 0.6  # lines that must have the structure for it to count as foun
 # When every column is plain text (words of a sentence look like that too), found on its
 # own only with this many; never with spaces, which any sentence has.
 DETECT_SHARE_TEXT = 0.9
+# A file with more than can be looked at is read in three places, its start, its middle and its
+# end (a third of the lines and of the bytes from each), so that a header, notes or lines of
+# another kind at its start do not decide its structure alone.
+_WHOLE = 1024 * 1024  # a file no bigger than this (and than the bytes left) is read whole
+_CHUNK = 32 * 1024  # read of a part at first; four times more each time it holds too few lines
+_LINE_END = re.compile(r"\r\n|\r|\n")  # the line ends io.TextIOWrapper(newline=None) knows
+_LINE_END_BYTES = re.compile(rb"\r\n|\r|\n")
+_TYPE_ROWS = 500  # fitting lines the types are guessed from
 # Column types guessed, the first that most values have.
 _GUESSES = ("email", "url", "address", "ipv4", "date", "mobile_cn", "integer", "number", "phone")
 
@@ -1160,26 +1169,129 @@ def _shape(lines: list[str], separator: str) -> dict:
             "share": round(matching / len(lines), 4) if lines else 0.0}
 
 
+def _thirds(count: int) -> tuple[int, int, int]:
+    """``count`` shared out between a start, a middle and an end, the start first."""
+    third, extra = divmod(count, 3)
+    return third + (extra > 0), third + (extra > 1), third
+
+
+def _spread(rows: list, wanted: int) -> list:
+    """``rows``, or when there are more than ``wanted``, that many of them: about a third
+    each from their start, their middle and their end, in their order."""
+    if len(rows) <= wanted:
+        return rows
+    head, middle, tail = _thirds(wanted)
+    at = (len(rows) - middle) // 2
+    return rows[:head] + rows[at:at + middle] + rows[len(rows) - tail:]
+
+
+def _rows(text: str) -> list[str]:
+    """The lines of ``text`` that are not empty, stripped."""
+    return [line for line in (part.strip() for part in _LINE_END.split(text)) if line]
+
+
+def _part(handle, size: int, width: int, where: str, want: int, codec: str, unit: int) -> tuple[list[str], int]:
+    """Up to ``want`` whole lines of a file of ``size`` bytes, from at most ``width`` bytes
+    of its start, around its middle or of its end (``where``); and how many bytes they took.
+    A little is read first, more only while that holds too few lines. ``unit``: the bytes of
+    a code unit (2 in UTF-16), which every offset is a multiple of."""
+    got = min(width, _CHUNK)
+    while True:
+        at = 0 if where == "start" else size - got if where == "end" else (size - got) // 2
+        at -= at % unit
+        # One code unit before ``at`` too: when it is a line end, the line at ``at`` is whole.
+        lead = min(at, unit)
+        handle.seek(at - lead)
+        data = handle.read(got + lead)
+        cut_start, cut_end = at > 0, at - lead + len(data) < size
+        if unit == 1:
+            # In UTF-8 and GB18030 a line end is a byte no other character has, so cutting
+            # there before decoding never splits a character.
+            if cut_start:
+                m = _LINE_END_BYTES.search(data)
+                data = data[m.end():] if m else b""
+            if cut_end:
+                data = data[:max(data.rfind(b"\n"), data.rfind(b"\r"), 0)]
+            rows = _rows(data.decode(codec, errors="replace"))
+        else:
+            text = data.decode(codec, errors="replace")
+            if cut_start:
+                m = _LINE_END.search(text)
+                text = text[m.end():] if m else ""
+            if cut_end:
+                text = text[:max(text.rfind("\n"), text.rfind("\r"), 0)]
+            rows = _rows(text)
+        if len(rows) >= want or got >= width:
+            break
+        got = min(width, got * 4)
+    if len(rows) > want:
+        start = 0 if where == "start" else len(rows) - want if where == "end" else (len(rows) - want) // 2
+        rows = rows[start:start + want]
+    return rows, got
+
+
+def _file_lines(handle, encoding: str, wanted: int, budget: int) -> tuple[list[str], int]:
+    """Up to ``wanted`` lines of an open file, from at most ``budget`` of its bytes: all of
+    them when it is small, else as many from its start, its middle and its end (_spread);
+    and how many bytes were looked at."""
+    size = handle.seek(0, io.SEEK_END)
+    handle.seek(0)
+    if size <= min(budget, _WHOLE):
+        return _spread(_rows(handle.read().decode(encoding, errors="replace")), wanted), size
+    # Past its start a file has no byte order mark: what the middle and the end are read as.
+    later, unit = encoding, 1
+    if encoding == "utf-8-sig":
+        later = "utf-8"
+    elif encoding == "utf-16":
+        later, unit = ("utf-16-le" if handle.read(2) == codecs.BOM_UTF16_LE else "utf-16-be"), 2
+    width = min(budget, size) // 3 // unit * unit
+    lines: list[str] = []
+    used = 0
+    for where, want in zip(("start", "middle", "end"), _thirds(wanted), strict=True):
+        if want and width:
+            rows, read = _part(handle, size, width, where, want, encoding if where == "start" else later, unit)
+            lines.extend(rows)
+            used += read
+    return lines, used
+
+
+def _sample(adapter, files: list[tuple[str, int]], stats, max_lines: int, max_bytes: int) -> list[str]:
+    """The lines looked at to find the structure of ``files``: of each in turn, up to the
+    lines and bytes the ones before left (_file_lines), from its start, middle and end."""
+    lines: list[str] = []
+    budget = max_bytes
+    for path, _size in files:
+        if len(lines) >= max_lines or budget <= 0:
+            break
+        try:
+            handle = adapter.open_read(path)
+        except StorageError as exc:
+            stats.skip(path, exc.code or "unreadable")
+            continue
+        try:
+            encoding = tm.detect_encoding(handle.read(tm._SAMPLE))
+            if encoding is None:
+                stats.skip(path, "binary")
+                continue
+            stats.files += 1
+            stats.encodings[encoding] = stats.encodings.get(encoding, 0) + 1
+            got, used = _file_lines(handle, encoding, max_lines - len(lines), budget)
+        finally:
+            handle.close()
+        lines.extend(got)
+        budget -= used
+    return lines
+
+
 def detect_structure(adapter, files: list[tuple[str, int]], separator: str | None = None, *,
                      max_lines: int = DETECT_LINES, max_bytes: int = DETECT_BYTES) -> dict:
-    """The separator and number of columns most of the first lines of ``files`` have, how
+    """The separator and number of columns most of the lines looked at of ``files`` have (of a
+    file bigger than what is read, lines of its start, its middle and its end: _sample), how
     many lines have them, some of them split up and a guess of each column's type. With
     ``separator`` only that one is tried. ``found`` is False when too few lines fit, and
     (``unsure``) when found by itself in columns of plain text only, which might be words."""
     stats = tm.Stats()
-    read = 0
-    lines: list[str] = []
-
-    def on_bytes(n: int) -> None:
-        nonlocal read
-        read += n
-
-    for _header, line in tm._lines(adapter, files, stats, headers=False, on_bytes=on_bytes, check=lambda: None):
-        line = line.strip()
-        if line:
-            lines.append(line)
-        if len(lines) >= max_lines or read >= max_bytes:
-            break
+    lines = _sample(adapter, files, stats, max_lines, max_bytes)
     tried = [_shape(lines, sep) for sep in ((separator,) if separator else DETECT_SEPARATORS)]
     tried = [t for t in tried if t["matching"]]
     best = None
@@ -1196,13 +1308,15 @@ def detect_structure(adapter, files: list[tuple[str, int]], separator: str | Non
         return out
     fitting = [tm.split_fields(line, best["separator"]) for line in lines
                if len(tm.split_fields(line, best["separator"])) == best["columns"]]
-    types = [guess_type([row[i] for row in fitting[:500]]) for i in range(best["columns"])]
+    # The types and the examples come from all over the lines too, not only their start.
+    typed = _spread(fitting, _TYPE_ROWS)
+    types = [guess_type([row[i] for row in typed]) for i in range(best["columns"])]
     enough = best["share"] >= DETECT_SHARE
     plain = all(t == "text" for t in types)
     strict = best["share"] >= DETECT_SHARE_TEXT and best["separator"] != " "
     found = enough if separator or not plain else strict
     out.update(best, found=found, unsure=enough and not found, types=types,
-               samples=[[part[:200] for part in row] for row in fitting[:5]])
+               samples=[[part[:200] for part in row] for row in _spread(fitting, 5)])
     return out
 
 
@@ -1212,8 +1326,8 @@ EACH_FILES = 300  # files whose structures are shown before a job (the job finds
 
 
 def detect_one(adapter, path: str, size: int, separator: str | None = None) -> dict:
-    """detect_structure of one file, from its first lines only: what a job checks it against
-    when every file has a structure of its own."""
+    """detect_structure of one file, from fewer of its lines (of its start, middle and end):
+    what a job checks it against when every file has a structure of its own."""
     return detect_structure(adapter, [(path, size)], separator, max_lines=EACH_LINES, max_bytes=EACH_BYTES)
 
 

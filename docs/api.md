@@ -651,8 +651,10 @@ with work files in the data folder; the file and result are the same as with one
 ### Finding the structure of lines
 
 `POST /api/locations/{id}/text/detect` with `{"paths", "extensions", "recursive",
-"separator"}` answers right away (it needs only read access): it reads the first 5000
-non-empty lines (at most 8 MB) of the first 20 text files chosen, tries `----`, `|`, Tab,
+"separator"}` answers right away (it needs only read access): it reads 5000
+non-empty lines (at most 8 MB) of the first 20 text files chosen, the files in turn; of a
+file with more, a third of them (and of the bytes) from its start, its middle and its end,
+whole lines only. It tries `----`, `|`, Tab,
 `;`, `,`, `:` and space (or only `separator`), and gives the one most lines split the same
 way with (of those about as common, the one with most columns): `separator`, `columns`,
 `matching`, `lines`, `share`, `found` (at least 60% of the lines; when every column is

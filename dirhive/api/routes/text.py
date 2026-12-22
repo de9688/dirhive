@@ -239,9 +239,10 @@ class DetectIn(Sources):
 
 @router.post("/{location_id}/text/detect")
 def detect(location_id: int, body: DetectIn, p: Principal = Depends(principal), s: Session = Depends(db_session)):
-    """The separator and columns most of the first lines of the chosen files have (the first
-    5000 lines or 8 MB are read, right away), some lines split up and each column's likely
-    type: e-mail, url, address, ... or text. ``found`` says whether enough lines fit."""
+    """The separator and columns most of the lines looked at of the chosen files have (5000
+    lines or 8 MB, right away; of a bigger file, lines of its start, middle and end), some
+    lines split up and each column's likely type: e-mail, url, address, ... or text.
+    ``found`` says whether enough lines fit."""
     location, _ = load_location(s, p, location_id, "read")
     adapter = adapter_for(location)
     extensions = extensions_of(body.model_dump())
