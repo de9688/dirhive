@@ -478,8 +478,9 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["lists/a.txt"], 
 ```
 
 Files are read in the order given, a folder's files (`extensions`, default `["txt"]`;
-`["*"]` for all; `recursive`, default true) sorted by path. Each is decoded on its own
-(UTF-8, UTF-16 with a byte order mark, otherwise GB18030); files that look binary are
+`["*"]` for all; `recursive`, default true) sorted by path. Each is decoded on its own:
+UTF-16 with a byte order mark, otherwise UTF-8 or GB18030, whichever most lines of its
+start, middle and end are in, and a line that is not in it is read in the other; files that look binary are
 skipped and listed in the result. The result is a new UTF-8 file in `dest` (default: the
 folder of the first path) with `newline` `lf` (default) or `crlf`; a taken name gets a
 number and nothing is replaced. `dedupe` (default true) keeps the first copy of each line,

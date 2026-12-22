@@ -50,6 +50,12 @@ upgrades the database).
   the wrong structure found, or none and was skipped when each file has its own. Only whole
   lines are read, in UTF-8, GB18030 and UTF-16 alike; the sample lines shown come from all
   three places too.
+- Text tools: files whose encoding is not the same all the way are read right. The encoding
+  was told from the first 64 KB alone, so in a GB18030 file that starts with plain English
+  text every Chinese character after that was lost, and one wrong byte near the start of a
+  UTF-8 file turned all of its Chinese into other characters. It is now told from the start,
+  the middle and the end, and each line that is not in it is read in the other one (UTF-8 or
+  GB18030); a wrong byte costs only the character it is in. Reading UTF-8 files is faster too.
 - By structure: the separator can be typed straight into a box beside the list (up to 20
   characters, such as `##` or `#|#`; `\t` is a Tab), with no need to pick "another
   separator" first. The lines are looked at again a moment after the last key (or on Enter),

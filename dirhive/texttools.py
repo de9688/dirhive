@@ -131,11 +131,9 @@ def split_file(ctx: JobContext, params: dict) -> dict:
 
     handle = adapter.open_read(path)
     try:
-        sample = handle.read(tm._SAMPLE)
-        encoding = tm.detect_encoding(sample)
+        encoding = tm.encoding_of(handle)
         if encoding is None:
             raise tm.TextError(path, "this does not look like a text file", "binary_file")
-        handle.seek(0)
         reader = tm.counted(handle, on_bytes)
         part_bytes = -(-total // count) if by == "parts" else count
         if encoding != "utf-16":
@@ -379,11 +377,9 @@ def _split_by_rule(ctx: JobContext, location, adapter, info, params: dict) -> di
     handle = adapter.open_read(path)
     try:
         try:
-            sample = handle.read(tm._SAMPLE)
-            encoding = tm.detect_encoding(sample)
+            encoding = tm.encoding_of(handle)
             if encoding is None:
                 raise tm.TextError(path, "this does not look like a text file", "binary_file")
-            handle.seek(0)
             reader = tm.counted(handle, on_bytes)
             decode = "utf-8" if encoding in ("utf-16", "utf-8-sig") else encoding
             if encoding != "utf-16" and textparallel.can_run(ctx, adapter, total):
@@ -404,7 +400,7 @@ def _split_by_rule(ctx: JobContext, location, adapter, info, params: dict) -> di
                 for raw in reader:
                     if lines == 0 and raw.startswith(b"\xef\xbb\xbf"):
                         raw = raw[3:]
-                    text = raw.decode(decode, errors="replace").rstrip("\r\n")
+                    text = tm.line_text(raw, decode).rstrip("\r\n")
                     name = group_name(key_of(text), ext)
                     if name not in counts:
                         if len(counts) >= MAX_GROUPS:
@@ -832,9 +828,9 @@ def append(ctx: JobContext, params: dict) -> dict:
     handle = adapter.open_read(target)
     try:
         sample = handle.read(tm._SAMPLE)
+        encoding = tm.encoding_of(handle)
     finally:
         handle.close()
-    encoding = tm.detect_encoding(sample)
     if encoding is None:
         raise tm.TextError(target, "the master file is not a text file", "binary", 400)
     newline = "\r\n" if b"\r\n" in sample else "\n"
@@ -1185,9 +1181,9 @@ def _spread(rows: list, wanted: int) -> list:
     return rows[:head] + rows[at:at + middle] + rows[len(rows) - tail:]
 
 
-def _rows(text: str) -> list[str]:
-    """The lines of ``text`` that are not empty, stripped."""
-    return [line for line in (part.strip() for part in _LINE_END.split(text)) if line]
+def _rows(lines: list[str]) -> list[str]:
+    """The ``lines`` that are not empty, stripped."""
+    return [line for line in (part.strip() for part in lines) if line]
 
 
 def _part(handle, size: int, width: int, where: str, want: int, codec: str, unit: int) -> tuple[list[str], int]:
@@ -1212,7 +1208,7 @@ def _part(handle, size: int, width: int, where: str, want: int, codec: str, unit
                 data = data[m.end():] if m else b""
             if cut_end:
                 data = data[:max(data.rfind(b"\n"), data.rfind(b"\r"), 0)]
-            rows = _rows(data.decode(codec, errors="replace"))
+            rows = _rows(tm.decode_lines(data, codec))
         else:
             text = data.decode(codec, errors="replace")
             if cut_start:
@@ -1220,7 +1216,7 @@ def _part(handle, size: int, width: int, where: str, want: int, codec: str, unit
                 text = text[m.end():] if m else ""
             if cut_end:
                 text = text[:max(text.rfind("\n"), text.rfind("\r"), 0)]
-            rows = _rows(text)
+            rows = _rows(_LINE_END.split(text))
         if len(rows) >= want or got >= width:
             break
         got = min(width, got * 4)
@@ -1237,7 +1233,10 @@ def _file_lines(handle, encoding: str, wanted: int, budget: int) -> tuple[list[s
     size = handle.seek(0, io.SEEK_END)
     handle.seek(0)
     if size <= min(budget, _WHOLE):
-        return _spread(_rows(handle.read().decode(encoding, errors="replace")), wanted), size
+        data = handle.read()
+        lines = _LINE_END.split(data.decode(encoding, "replace")) if encoding == "utf-16" else \
+            tm.decode_lines(data, encoding)
+        return _spread(_rows(lines), wanted), size
     # Past its start a file has no byte order mark: what the middle and the end are read as.
     later, unit = encoding, 1
     if encoding == "utf-8-sig":
@@ -1269,7 +1268,7 @@ def _sample(adapter, files: list[tuple[str, int]], stats, max_lines: int, max_by
             stats.skip(path, exc.code or "unreadable")
             continue
         try:
-            encoding = tm.detect_encoding(handle.read(tm._SAMPLE))
+            encoding = tm.encoding_of(handle)
             if encoding is None:
                 stats.skip(path, "binary")
                 continue

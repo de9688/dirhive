@@ -125,17 +125,6 @@ def _read(fd: int, offset: int, length: int) -> bytes:
     return b"".join(parts)
 
 
-def _split_lines(data: bytes, encoding: str) -> list[str]:
-    """The lines of a piece, as io.TextIOWrapper(newline=None) gives them, without ends."""
-    text = data.decode(encoding, errors="replace")
-    if "\r" in text:
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = text.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    return lines
-
-
 def _write_blocks(path: str, blocks: list[bytes], counts: list[int]) -> None:
     """A file of blocks with a table of where each starts, so one block is read alone."""
     with open(path, "wb") as f:
@@ -174,7 +163,7 @@ def task_read(fds, *, pieces, params, workdir, piece_id, groups, deduping, direc
             if key not in steps:
                 steps[key] = tm.line_steps({**params, "structure": structures[n]}, stats)
             plain, step = False, steps[key]
-        got = _split_lines(_read(fd, offset, length), encoding)
+        got = tm.decode_lines(_read(fd, offset, length), encoding)
         lines_in += len(got)
         dropped = stats.structure
         if plain:
@@ -334,7 +323,7 @@ def _tool_lines(fds, parts, trim: bool) -> list[str]:
     """The lines of a piece as the other text tools read them (ends removed, trimmed)."""
     lines: list[str] = []
     for fd, (offset, length, encoding) in zip(fds, parts, strict=True):
-        got = _split_lines(_read(fd, offset, length), encoding)
+        got = tm.decode_lines(_read(fd, offset, length), encoding)
         lines.extend([line.strip() for line in got] if trim else got)
         del got
     return lines
@@ -610,7 +599,7 @@ def task_split(fds, *, parts, rule, ext, decode, first, workdir, piece_id, max_g
         del data
         last = raws.pop()
         for raw in raws:
-            name = group_name(key_of(raw.decode(decode, errors="replace").rstrip("\r\n")), ext)
+            name = group_name(key_of(tm.line_text(raw, decode).rstrip("\r\n")), ext)
             got = groups.get(name)
             if got is None:
                 if len(groups) >= max_groups:
@@ -618,7 +607,7 @@ def task_split(fds, *, parts, rule, ext, decode, first, workdir, piece_id, max_g
                 got = groups[name] = []
             got.append(raw + b"\n")
         if last:
-            name = group_name(key_of(last.decode(decode, errors="replace").rstrip("\r\n")), ext)
+            name = group_name(key_of(tm.line_text(last, decode).rstrip("\r\n")), ext)
             if name not in groups and len(groups) >= max_groups:
                 return {"too_many": True}
             groups.setdefault(name, []).append(last)
@@ -923,8 +912,7 @@ def _plan(adapter, files, stats: tm.Stats, piece_bytes: int, headers: bool, piec
             open_handles.append(handle)
             fd = handle.fileno()
             size = os.fstat(fd).st_size
-            sample = os.pread(fd, tm._SAMPLE, 0)
-            encoding = tm.detect_encoding(sample)
+            encoding = tm.encoding_of(handle)
             if encoding is None:
                 stats.skip(path, "binary")
                 open_handles.remove(handle)
@@ -933,7 +921,7 @@ def _plan(adapter, files, stats: tm.Stats, piece_bytes: int, headers: bool, piec
             stats.files += 1
             stats.encodings[encoding] = stats.encodings.get(encoding, 0) + 1
             if encoding == "utf-16":
-                unit, later = _utf16(sample)
+                unit, later = _utf16(os.pread(fd, 2, 0))
             else:
                 unit, later = b"\n", ("utf-8" if encoding == "utf-8-sig" else encoding)
             cuts = _cuts(fd, size, piece_bytes, unit)

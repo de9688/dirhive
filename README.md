@@ -62,7 +62,7 @@ web interface and a REST API, for several users with access per folder.
   e-mail, phone number, number, web address, IP address, date or match a pattern; save
   the settings of a tool under a name to use them again. Lines of one structure, such as
   `address|account|password`, can be extracted or removed: the separator and columns are
-  found from lines of the start, middle and end of the files (or chosen), shown with examples, and used once found. GB18030 and UTF-16 files are read correctly, and memory
+  found from lines of the start, middle and end of the files (or chosen), shown with examples, and used once found. GB18030 and UTF-16 files are read correctly, also when only part of a file is in GB18030, and memory
   stays bounded for files of any size.
 - **Duplicate files**: a background search per location finds files with the same
   contents. Only files that share a size are read, first their start and end, and in full
