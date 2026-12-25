@@ -129,6 +129,8 @@ def test_split_fields_keeps_the_url():
     assert split_fields("https\t//a.com\tuser\tpw", "\t") == ["https://a.com", "user", "pw"]
     assert split_fields("https||//a.com||user||pw", "||") == ["https://a.com", "user", "pw"]
     assert split_fields("https://a.com/:first last:pw", ":") == ["https://a.com/", "firstlast", "pw"]
+    assert split_fields("https://a.com/path user:pw", " ") == ["https://a.com/path", "user", "pw"]
+    assert split_fields("https://a.com/:first last:pw", " ") == ["https://a.com/", "firstlast", "pw"]
 
 
 @pytest.mark.parametrize("separator", ["\t", "||"])
@@ -157,6 +159,28 @@ def test_merge_url_user_password_with_spaced_username(client, db, settings, box)
         f"https://1-king-450.online/:muhammed{i}amuri:kfw!ydt$9esah6a{i}"
         for i in range(12)
     ]
+
+
+def test_merge_mixed_url_user_password_rows_as_three_columns(client, db, settings, box):
+    c, loc = client
+    rows = [
+        f"https://a{i}.example/path user{i}:pw{i}" if i % 2 == 0 else
+        f"https://b{i}.example/:first{i} last:pw{i}"
+        for i in range(12)
+    ]
+    (box / "mixed-creds.txt").write_text("\n".join(rows) + "\n")
+    job = test_texttools._job(
+        c, db, settings, loc, "merge", paths=["mixed-creds.txt"], name="three.txt",
+        structure={"separator": " ", "columns": 3}, column={"separator": " ", "fields": "1-3"},
+        dedupe=False,
+    )
+    assert job["state"] == "succeeded", job
+    expected = [
+        f"https://a{i}.example/path user{i} pw{i}" if i % 2 == 0 else
+        f"https://b{i}.example/ first{i}last pw{i}"
+        for i in range(12)
+    ]
+    assert (box / "three.txt").read_text().splitlines() == expected
 
 
 def test_detect_colon_url_user_pass(client, box):
