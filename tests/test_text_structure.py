@@ -126,6 +126,21 @@ def test_split_fields_keeps_the_url():
     assert split_fields("https://only.example.com", ":") == ["https://only.example.com"]  # no credentials
     assert split_fields("a:b:c", ":") == ["a", "b", "c"]
     assert split_fields("https://a.com/x|u|p", "|") == ["https://a.com/x", "u", "p"]  # other separators unchanged
+    assert split_fields("https\t//a.com\tuser\tpw", "\t") == ["https://a.com", "user", "pw"]
+    assert split_fields("https||//a.com||user||pw", "||") == ["https://a.com", "user", "pw"]
+
+
+@pytest.mark.parametrize("separator", ["\t", "||"])
+def test_structure_merge_keeps_a_scheme_split_by_its_separator(client, db, settings, box, separator):
+    c, loc = client
+    rows = [f"https{separator}//site{i}.example{separator}user{i}{separator}pw{i}" for i in range(12)]
+    (box / "split-scheme.txt").write_text("\n".join(rows) + "\n")
+    job = test_texttools._job(
+        c, db, settings, loc, "merge", paths=["split-scheme.txt"], name="urls.txt",
+        structure={"separator": separator, "columns": 3}, column={"separator": separator, "fields": "1"},
+    )
+    assert job["state"] == "succeeded", job
+    assert (box / "urls.txt").read_text().splitlines() == [f"https://site{i}.example" for i in range(12)]
 
 
 def test_detect_colon_url_user_pass(client, box):

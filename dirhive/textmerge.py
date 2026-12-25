@@ -107,13 +107,20 @@ log = logging.getLogger("dirhive.textmerge")
 # scheme's "://" and a ":port" are not taken as separators — credential dumps are usually
 # "url:user:password", and about half the URLs carry a scheme or a port.
 _URL_PREFIX = re.compile(r"[a-z][a-z0-9+.\-]*://[^\s:/?#]+(?::\d+)?", re.I)
+_URI_SCHEME_NAME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
 
 
 def split_fields(line: str, separator: str) -> list[str]:
     """``line`` split by ``separator`` into columns. With ":" a leading web address keeps its
     own colons: "https://a.com:8443/p:user:pw" becomes ["https://a.com:8443/p", "user", "pw"].
+    A separator just before ``//`` after a URI scheme is its missing colon ("https<TAB>//a.com").
     The address runs to the first ":" after it (its path is kept, a path with a ":" is rare)."""
-    if separator != ":" or "://" not in line:
+    if separator != ":":
+        head, found, tail = line.partition(separator)
+        if found and _URI_SCHEME_NAME.fullmatch(head) and tail.startswith("//"):
+            line = f"{head}:{tail}"
+        return line.split(separator)
+    if "://" not in line:
         return line.split(separator)
     m = _URL_PREFIX.match(line)
     if m is None:
