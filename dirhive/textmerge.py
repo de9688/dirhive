@@ -127,7 +127,14 @@ def split_fields(line: str, separator: str) -> list[str]:
         return line.split(":")
     head, found, tail = line[m.end():].partition(":")
     url = line[:m.end()] + head
-    return [url, *tail.split(":")] if found else [url]
+    if not found:
+        return [url]
+    fields = tail.split(":")
+    if len(fields) > 1:
+        # Credential usernames cannot contain spaces in this format. Some dumps split one
+        # username across whitespace, as in "url/:first last:password".
+        fields[0] = "".join(fields[0].split())
+    return [url, *fields]
 
 TEXT_MERGE = "text_merge"
 MAX_FILES = 100_000
