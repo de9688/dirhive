@@ -117,6 +117,25 @@ def test_detects_url_username_password_when_username_has_spaces():
     assert found["samples"][0] == ["https://1-king-450.online/", "muhammedamuri", "kfw!ydt$9esah6a"]
 
 
+def test_detect_each_detects_mixed_url_credential_rows_as_three_columns(client, box):
+    c, loc = client
+    (box / "url-creds").mkdir()
+    for file_no in range(6):
+        rows = [
+            f"https://a{file_no}-{i}.example/path user{i}:pw{i}" if i % 2 == 0 else
+            f"https://b{file_no}-{i}.example/:first{i} last:pw{i}"
+            for i in range(40)
+        ]
+        (box / "url-creds" / f"{file_no}.txt").write_text("\n".join(rows) + "\n")
+    response = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["url-creds"], "each": True})
+    assert response.status_code == 200, response.text
+    detected = response.json()
+    assert detected["found"] and detected["groups"][0]["separator"] == " "
+    assert detected["groups"][0]["columns"] == 3 and detected["groups"][0]["files"] == 6
+    assert detected["groups"][0]["types"][0] == "url"
+    assert ["https://b0-1.example/", "first1last", "pw1"] in detected["groups"][0]["samples"]
+
+
 def test_detect_each_groups_pipe_records_when_values_contain_double_pipes(client, box):
     c, loc = client
     (box / "pipes").mkdir()

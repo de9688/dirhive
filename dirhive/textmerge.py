@@ -113,8 +113,25 @@ _URI_SCHEME_NAME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
 def split_fields(line: str, separator: str) -> list[str]:
     """``line`` split by ``separator`` into columns. With ":" a leading web address keeps its
     own colons: "https://a.com:8443/p:user:pw" becomes ["https://a.com:8443/p", "user", "pw"].
+    With a space, a URL followed by ``user:password`` is kept as three columns too when the
+    colon is in the first credential word and appears only once.
     A separator just before ``//`` after a URI scheme is its missing colon ("https<TAB>//a.com").
     The address runs to the first ":" after it (its path is kept, a path with a ":" is rare)."""
+    if separator == " " and "://" in line and _URL_PREFIX.match(line):
+        url_part, found, credentials = line.partition(" ")
+        if found:
+            credentials = credentials.lstrip()
+            user, has_password, password = credentials.partition(":")
+            if has_password and credentials.count(":") == 1 and not any(c.isspace() for c in user):
+                url_fields = split_fields(url_part, ":")
+                if len(url_fields) == 1:
+                    url, url_user = url_part, ""
+                elif len(url_fields) == 2:
+                    url, url_user = url_fields
+                else:
+                    return line.split(separator)
+                username = "".join((url_user + user).split())
+                return [url, username, password]
     if separator != ":":
         head, found, tail = line.partition(separator)
         if found and _URI_SCHEME_NAME.fullmatch(head) and tail.startswith("//"):
