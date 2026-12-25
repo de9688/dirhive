@@ -103,6 +103,13 @@ def test_a_standalone_pipe_column_is_removed_from_plain_text_rows():
     assert _find(rows) == (True, "|", 2)
 
 
+@pytest.mark.parametrize("sep", ["\t", "||"])
+def test_a_separator_between_url_scheme_and_slashes_stays_part_of_the_url(sep):
+    rows = [f"https{sep}//site{i}.example{sep}user{i}{sep}pw{i}" for i in range(100)]
+    found, _tried = texttools._find(rows)
+    assert found and (found["separator"], found["columns"], found["types"][0]) == (sep, 3, "url")
+
+
 def test_detect_each_groups_pipe_records_when_values_contain_double_pipes(client, box):
     c, loc = client
     (box / "pipes").mkdir()
