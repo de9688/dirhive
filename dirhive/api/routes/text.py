@@ -19,7 +19,7 @@ from ...models import TextPreset
 from ...types import utcnow
 from ...paths import normalize, split
 from ...storage import adapter_for
-from ...textmerge import TEXT_MERGE, _wanted, check_steps, extensions_of
+from ...textmerge import TEXT_MERGE, _wanted, check_steps, extensions_of, folder_of
 from ...texttools import (EACH_FILES, MAX_PARTS, MAX_TOP, TEXT_APPEND, TEXT_COMPARE, TEXT_JOIN, TEXT_SPLIT, TEXT_STATS,
                           check_key, detect_each, detect_structure, spread)
 from ..deps import Principal, audit, db_session, load_location, principal
@@ -77,10 +77,13 @@ class StructureIn(BaseModel):
     types: list[ColumnType | None] = Field(default_factory=list, max_length=1000)  # each column's format
     typed: bool = False  # each: every file's columns of the formats found in it
     unmatched_folder: str | None = Field(default=None, min_length=1, max_length=255)
+    unmatched_parent: str | None = Field(default=None, max_length=4096)  # absent: dest, empty: location root
     out: str | None = Field(default=None, min_length=1, max_length=20)  # the columns kept joined by this
 
     @model_validator(mode="after")
     def _shape(self):
+        if self.unmatched_parent is not None and self.unmatched_folder is None:
+            raise ValueError("unmatched_parent requires unmatched_folder")
         if not self.each and (self.separator is None or self.columns is None):
             raise ValueError("give the separator and the number of columns, or each")
         if self.each and (self.columns is not None or self.types):
@@ -221,8 +224,12 @@ def start_merge(location_id: int, body: MergeIn, request: Request,
               **body.model_dump(exclude={"paths", "dest", "name"})}
     if body.length_rest is not None:
         params["length_rest"] = _name(body.length_rest)
+    move: dict[str, str] = {}
     if body.structure and body.structure.unmatched_folder is not None:
-        params["structure"]["unmatched_folder"] = normalize(_name(body.structure.unmatched_folder))
+        move["unmatched_folder"] = normalize(_name(body.structure.unmatched_folder))
+        if body.structure.unmatched_parent is not None:
+            move["unmatched_parent"] = folder_of(adapter_for(location), body.structure.unmatched_parent)
+        params["structure"].update(move)
         # Reject invalid output names before a worker can move any files.
         if not body.each:
             normalize(params["name"])
@@ -235,8 +242,7 @@ def start_merge(location_id: int, body: MergeIn, request: Request,
                   {"count": len(paths), "name": params["name"], "dedupe": body.dedupe, "sort": body.sort,
                    **({"each": body.each_mode} if body.each else {}),
                    **({"trash_sources": True} if body.trash_sources else {}),
-                   **({"unmatched_folder": params["structure"]["unmatched_folder"]}
-                      if body.structure and body.structure.unmatched_folder else {}),
+                   **move,
                    **({"by_length": True} if body.by_length else {}),
                    **({"key": body.dedupe_key.fields} if body.dedupe_key else {})})
 

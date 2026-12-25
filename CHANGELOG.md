@@ -53,8 +53,9 @@ upgrades the database).
 
 - By structure can now move unmatched text files to a new folder before tidying the
   rest. The job checks all files, including those beyond the preview, keeps subfolders
-  and reports how many files moved with a link to the folder. The API accepts
-  `structure.unmatched_folder`. Omitting it keeps the previous behaviour.
+  and reports how many files moved with a link to the folder. Choose where to create
+  this folder independently of the output file. The API accepts `structure.unmatched_folder`
+  and an optional `structure.unmatched_parent` in the same location.
 
 - Tidying many files each on its own ("each file separately", as new files or in place) is
   much faster: files are worked on at the same time by helper processes

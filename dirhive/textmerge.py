@@ -28,7 +28,8 @@ steps in the order listed above: trimmed, kept or dropped by its structure (``st
 exactly that many columns of that separator, of those types; with "out" the columns of a line kept
 are joined by that separator instead; with "each" every file's own structure is found first, from
 lines of its start, middle and end, as texttools.detect_one finds it. An optional
-``structure.unmatched_folder`` moves unmatched files into a new folder before tidying;
+``structure.unmatched_folder`` moves unmatched files into a new folder under
+``structure.unmatched_parent`` (defaulting to ``dest``) before tidying,
 otherwise a file with no structure of its own stays in place), checked (``check``: the chosen columns of the
 line as read, or the whole line, must have a format such as an e-mail address; the lines
 that fail are dropped, or with "keep": "invalid" only they are kept), cut down to some of its columns, find and

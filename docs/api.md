@@ -572,7 +572,8 @@ With `"each": true` the chosen files (and the files in the chosen folders) are t
 by one instead of merged: `"each_mode": "new"` (the default) writes "stem" + `name_suffix`
 + ext next to each, `"replace"` puts the result in the file's place, written out of
 sight first, the original going to the trash (and changed files are skipped). These
-outputs ignore `name` and `dest`. The folder for unmatched files still uses `dest`. Files that cannot be read (binary, gone) are skipped and listed, the
+outputs ignore `name` and `dest`. The folder for unmatched files defaults to being created
+under `dest`. Files that cannot be read (binary, gone) are skipped and listed, the
 others go on; the job fails with `no_text_files` only when none could be read. The result
 has `each`, `replace`, `files`, `outputs` ([source, result, lines in, lines out], the first
 50), the summed counts, `trashed` and `skipped`.
@@ -584,7 +585,7 @@ has `each`, `replace`, `files`, `outputs` ([source, result, lines in, lines out]
   "paths": ["inbox"],
   "dest": "inbox",
   "name": "tidied.txt",
-  "structure": {"each": true, "unmatched_folder": "Unmatched files"}
+  "structure": {"each": true, "unmatched_parent": "review", "unmatched_folder": "Unmatched files"}
 }
 ```
 
@@ -595,8 +596,14 @@ moves those where fewer than 60% of sampled lines have the selected separator an
 column count. Column types and line filters apply later, to individual lines.
 Omit the option to keep the previous behaviour without moving files.
 
-The worker creates the folder under `dest` only when there are both matching and
-unmatched files. A taken name gets a number. Files keep their original contents and
+Use **Choose folder** to select where the new folder goes. In the API, set
+`structure.unmatched_parent` to an existing directory relative to the same location's
+root. Use `""` for the root or omit the field to use `dest`. In the example, the worker
+moves unmatched files to `review/Unmatched files` and writes `inbox/tidied.txt`.
+If the selected directory disappears before the move, the job stops.
+
+The worker creates the folder only when there are both matching and unmatched files.
+A taken name gets a number. Files keep their original contents and
 subfolders relative to `dest` (relative to the location root if any moved file is outside
 `dest`). They are excluded from every output mode and from `trash_sources`. Unreadable and
 binary files stay where they are. If no file matches, the job fails with `no_structure`
