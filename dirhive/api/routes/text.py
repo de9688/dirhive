@@ -76,6 +76,7 @@ class StructureIn(BaseModel):
     mode: Literal["keep", "drop"] = "keep"  # keep only those lines, or remove them
     types: list[ColumnType | None] = Field(default_factory=list, max_length=1000)  # each column's format
     typed: bool = False  # each: every file's columns of the formats found in it
+    unmatched_folder: str | None = Field(default=None, min_length=1, max_length=255)
     out: str | None = Field(default=None, min_length=1, max_length=20)  # the columns kept joined by this
 
     @model_validator(mode="after")
@@ -220,6 +221,12 @@ def start_merge(location_id: int, body: MergeIn, request: Request,
               **body.model_dump(exclude={"paths", "dest", "name"})}
     if body.length_rest is not None:
         params["length_rest"] = _name(body.length_rest)
+    if body.structure and body.structure.unmatched_folder is not None:
+        params["structure"]["unmatched_folder"] = normalize(_name(body.structure.unmatched_folder))
+        # Reject invalid output names before a worker can move any files.
+        if not body.each:
+            normalize(params["name"])
+            normalize(params.get("length_rest"))
     try:
         check_steps(params)
     except ValueError as exc:
@@ -228,6 +235,8 @@ def start_merge(location_id: int, body: MergeIn, request: Request,
                   {"count": len(paths), "name": params["name"], "dedupe": body.dedupe, "sort": body.sort,
                    **({"each": body.each_mode} if body.each else {}),
                    **({"trash_sources": True} if body.trash_sources else {}),
+                   **({"unmatched_folder": params["structure"]["unmatched_folder"]}
+                      if body.structure and body.structure.unmatched_folder else {}),
                    **({"by_length": True} if body.by_length else {}),
                    **({"key": body.dedupe_key.fields} if body.dedupe_key else {})})
 
@@ -273,9 +282,13 @@ def _detect_each(adapter, body: DetectIn, extensions: list[str]) -> dict:
     """detect with each: the first EACH_FILES files, each on its own (texttools.detect_each)."""
     files: list[tuple[str, int]] = []
     more = False
+    seen: set[str] = set()
 
     def add(path: str, size: int) -> bool:
         nonlocal more
+        if path in seen:  # a folder and one of its files can both be selected
+            return True
+        seen.add(path)
         if len(files) >= EACH_FILES:
             more = True
             return False

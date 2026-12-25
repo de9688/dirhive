@@ -522,6 +522,10 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
   default) keeps only those lines, `drop` removes them. Applied first, on the line as
   read; `column` then picks the columns written (`"fields": "3,1"` reorders them). The
   result counts the removed lines in `structure`.
+  With `{"each": true}` inside `structure`, each file uses its own separator and column
+  count. An optional `separator` limits detection to that separator. `typed` checks the
+  detected column types and `out` joins the columns of kept lines with a new separator.
+  The outer `each` setting controls whether each file has its own output.
 - `check`: `{"format", "separator", "fields", "keep", "pattern"}`: the chosen columns of the
   line as read (before `column`; without `separator` the whole line), spaces around them
   ignored, must have `format`: `email`, `phone` (7 to 15 digits, with `+ ( ) -` and
@@ -567,11 +571,38 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
 With `"each": true` the chosen files (and the files in the chosen folders) are tidied one
 by one instead of merged: `"each_mode": "new"` (the default) writes "stem" + `name_suffix`
 + ext next to each, `"replace"` puts the result in the file's place, written out of
-sight first, the original going to the trash (and changed files are skipped). `name` and
-`dest` are not used. Files that cannot be read (binary, gone) are skipped and listed, the
+sight first, the original going to the trash (and changed files are skipped). These
+outputs ignore `name` and `dest`. The folder for unmatched files still uses `dest`. Files that cannot be read (binary, gone) are skipped and listed, the
 others go on; the job fails with `no_text_files` only when none could be read. The result
 has `each`, `replace`, `files`, `outputs` ([source, result, lines in, lines out], the first
 50), the summed counts, `trashed` and `skipped`.
+
+### Moving unmatched files before tidying
+
+```json
+{
+  "paths": ["inbox"],
+  "dest": "inbox",
+  "name": "tidied.txt",
+  "structure": {"each": true, "unmatched_folder": "Unmatched files"}
+}
+```
+
+In a `text/merge` request, `structure.unmatched_folder` is an optional **folder name**.
+The worker checks every selected file before writing any output. With `structure.each`
+it moves the text files for which no structure was found. With a shared structure, it
+moves those where fewer than 60% of sampled lines have the selected separator and
+column count. Column types and line filters apply later, to individual lines.
+Omit the option to keep the previous behaviour without moving files.
+
+The worker creates the folder under `dest` only when there are both matching and
+unmatched files. A taken name gets a number. Files keep their original contents and
+subfolders relative to `dest` (relative to the location root if any moved file is outside
+`dest`). They are excluded from every output mode and from `trash_sources`. Unreadable and
+binary files stay where they are. If no file matches, the job fails with `no_structure`
+before moving anything. If a move fails, tidying does not start. Completed moves remain
+in place. The job reports `moved_count` and the actual location-relative `unmatched_folder`
+separately from `skipped_count` and `trashed`.
 
 ## Splitting, comparing and counting text files
 
@@ -669,8 +700,13 @@ split up), `types` (each column's likely format, or `text`), `candidates` (the b
 tried) and `others` with `other_names` (files that have another structure of their own).
 `found` needs 60% of the lines. When every column is plain text and the separator is one
 that ordinary text has too (`,`, `:`, ...) it needs 90%, and is never so with spaces:
-`unsure` then. With `separator` given 20% will do, or 60% with `each`. The web page
-starts a structure merge only once `found` is true.
+`unsure` then. With `separator` given 20% will do, or 60% with `each`.
+
+With `"each": true` the preview checks up to 300 distinct files individually, sampling
+up to 500 lines or 256 KB per file. It returns `groups`, `checked`, `none` (the number of
+texts without a structure), `none_names` (up to five examples), `skipped`, and `more`.
+If `more` is true, files outside the preview may still match. The preview never moves
+files. The worker makes the decision again for the entire selection when the job runs.
 
 ### Saved settings
 

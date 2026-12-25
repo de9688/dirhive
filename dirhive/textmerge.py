@@ -27,8 +27,9 @@ new file: nothing is ever replaced, a taken name gets a number. Each line goes t
 steps in the order listed above: trimmed, kept or dropped by its structure (``structure``:
 exactly that many columns of that separator, of those types; with "out" the columns of a line kept
 are joined by that separator instead; with "each" every file's own structure is found first, from
-lines of its start, middle and end, as texttools.detect_one finds it, and a file with none is skipped and kept as
-it is), checked (``check``: the chosen columns of the
+lines of its start, middle and end, as texttools.detect_one finds it. An optional
+``structure.unmatched_folder`` moves unmatched files into a new folder before tidying;
+otherwise a file with no structure of its own stays in place), checked (``check``: the chosen columns of the
 line as read, or the whole line, must have a format such as an e-mail address; the lines
 that fail are dropped, or with "keep": "invalid" only they are kept), cut down to some of its columns, find and
 replace, made upper or lower case, kept or dropped by words, by length, empty lines
@@ -691,6 +692,9 @@ def check_steps(params: dict) -> None:
             parse_fields(check.get("fields") or "1")
     structure = params.get("structure")
     if structure:
+        folder = structure.get("unmatched_folder")
+        if folder is not None and (not folder.strip() or "/" in folder or normalize(folder) != folder):
+            raise ValueError("give one name for the folder for unmatched files")
         out = structure.get("out")
         if out is not None and (not out or len(out) > 20 or any(c in out for c in "\r\n")):
             raise ValueError("the separator to write has 1 to 20 characters and no line breaks")
@@ -744,20 +748,37 @@ def check_steps(params: dict) -> None:
             raise ValueError(f"the {what} has at most {MAX_PATTERN} characters and no line breaks")
 
 
+def file_identity(info: EntryInfo) -> list:
+    # The change time is different after a rename.
+    return [info.kind, info.dev, info.inode, info.size, info.mtime_ns]
+
+
+def _original(adapter: StorageAdapter, path: str, originals: dict | None) -> EntryInfo:
+    """Never replace or trash a file that changed while the other files were being checked."""
+    info = adapter.stat(path)
+    if originals is not None and file_identity(info) != originals[path]:
+        raise TextError(path, "the file changed after detection", "changed", 409)
+    return info
+
+
 def per_file(params: dict) -> bool:
     """True when every file is checked against a structure of its own."""
     return bool((params.get("structure") or {}).get("each"))
 
 
 def file_structure(adapter: StorageAdapter, path: str, size: int, params: dict) -> dict | None:
-    """With ``per_file``: the structure found in the file at ``path``, as ``structure`` takes it
-    (with the mode, its types if "typed", the separator to write), or None when none was found."""
+    """The structure to use for this file, or None if it has no matching structure."""
     from .texttools import detect_one
 
     spec = params["structure"]
     found = detect_one(adapter, path, size, spec.get("separator"))
+    if spec.get("unmatched_folder") and found["skipped"] and not found["files"]:
+        why = found["skipped"][0][1]
+        raise TextError(path, why, why)  # an unreadable or binary file must never be moved
     if not found["found"]:
         return None
+    if not spec.get("each"):
+        return spec if found["columns"] == spec["columns"] else None
     return {"separator": found["separator"], "columns": found["columns"], "mode": spec.get("mode") or "keep",
             "types": found["types"] if spec.get("typed") else [], "out": spec.get("out")}
 
@@ -1377,28 +1398,68 @@ def _counts(stats: Stats) -> dict:
 
 
 @register(TEXT_MERGE)
-@failing
 def merge(ctx: JobContext, params: dict) -> dict:
-    from .tasks import free_name
-
     if ctx.resume.get("merged"):
         return ctx.resume["merged"]  # written before the worker stopped; do not merge what is left again
-    location, adapter = open_location(ctx, params)
-    old = ctx.resume.get("staging")
-    if old:  # an earlier attempt stopped half-way
-        with contextlib.suppress(StorageError):
-            adapter.remove_staging(old[0], old[1])
-    walk_skipped: list[tuple[str, str]] = []
-    if params.get("each"):
-        return _each(ctx, location, adapter, params)
-    files = gather(adapter, params.get("paths") or [], extensions_of(params), bool(params.get("recursive", True)),
-                   walk_skipped)
-    check_steps(params)
-    dest = folder_of(adapter, params.get("dest") or "")
-    if not files:
-        raise TextError(dest, "no text file was found in what was chosen", "no_text_files")
-    if per_file(params):
-        files, params = _shaped_files(ctx, adapter, files, params, walk_skipped, dest)
+    separate = bool((params.get("structure") or {}).get("unmatched_folder"))
+    keep_list = False
+    moved: dict = {}
+    try:
+        location, adapter = open_location(ctx, params)
+        old = ctx.resume.get("staging")
+        if old:  # an earlier attempt stopped half-way
+            with contextlib.suppress(StorageError):
+                adapter.remove_staging(old[0], old[1])
+        check_steps(params)
+        dest = params.get("dest") or ""
+        if not params.get("each") or separate:
+            dest = folder_of(adapter, dest)
+        skipped: list[tuple[str, str]] = []
+        originals = None
+        if separate:
+            from .textstructure import prepare
+
+            plan = prepare(ctx, location, adapter, params, dest, _list_path(ctx), moved)
+            files, skipped, originals = plan["files"], plan["skipped"], plan["originals"]
+            if per_file(params):
+                params = {**params, "structures": plan["shapes"]}
+            del plan
+        elif params.get("each"):
+            files, skipped = _each_list(ctx, adapter, params)
+        else:
+            files = gather(adapter, params.get("paths") or [], extensions_of(params),
+                           bool(params.get("recursive", True)), skipped)
+        if not files:
+            raise TextError(dest, "no text file was found in what was chosen", "no_text_files")
+        if params.get("each"):
+            return _EachFile(ctx, location, adapter, files, skipped, params, moved, originals).run()
+        if per_file(params) and not separate:
+            from .textstructure import classify
+
+            files, shapes = classify(ctx, adapter, files, params, skipped, dest)
+            params = {**params, "structures": shapes}
+        return _merge_into_one(ctx, location, adapter, files, params, skipped, dest, moved, originals)
+    except JobInterrupted:
+        keep_list = True
+        raise
+    except StorageError as exc:
+        ctx.checkpoint({**moved, "error": {"code": exc.code, "message": exc.message}})
+        raise
+    except JobCancelled:
+        if moved:
+            ctx.checkpoint(moved)
+        raise
+    finally:
+        if not keep_list and (params.get("each") or separate):
+            _list_path(ctx).unlink(missing_ok=True)
+            _list_path(ctx).with_suffix(".new").unlink(missing_ok=True)
+
+
+def _merge_into_one(ctx: JobContext, location: Location, adapter: StorageAdapter, files: list[tuple[str, int]],
+                    params: dict, walk_skipped: list[tuple[str, str]], dest: str, moved: dict,
+                    originals: dict | None) -> dict:
+    from .tasks import free_name
+
     total = sum(size for _, size in files)
     rest = params.get("length_rest")
     passes = 2 if rest else 1  # the lines of another length are found by reading the files again
@@ -1417,7 +1478,7 @@ def merge(ctx: JobContext, params: dict) -> dict:
     if params.get("trash_sources"):
         for path, _size in files:
             with contextlib.suppress(StorageError):
-                before[path] = adapter.stat(path)
+                before[path] = _original(adapter, path, originals)
 
     def on_bytes(n: int) -> None:
         nonlocal done
@@ -1427,14 +1488,15 @@ def merge(ctx: JobContext, params: dict) -> dict:
     wanted = split(normalize(params["name"]))[1] or "merged.txt"
     if by_length:
         made = _lengths(ctx, adapter, files, total, params, stats, dest, wanted, on_bytes,
-                        lambda staging: ctx.checkpoint({"staging": [dest, staging]}))
+                        lambda staging: ctx.checkpoint({**moved, "staging": [dest, staging]}))
         _no_fit(stats, params)
         if not made:
             raise TextError(dest, "no line was left to write", "no_lines_left")
         for _n, item, _lines_in_it in made:
             created(ctx, location, item)
         return _merged(ctx, location, adapter, files, total, params, before, stats, done, {
-            "path": made[0][1].path, "bytes_out": sum(i.size for _, i, _ in made), "lines_out": stats.lines_out,
+            **moved, "path": made[0][1].path, "bytes_out": sum(i.size for _, i, _ in made),
+            "lines_out": stats.lines_out,
             "lengths": [[n, i.path, count] for n, i, count in made],
         })
     name = free_name(adapter, dest, wanted, False)
@@ -1455,33 +1517,9 @@ def merge(ctx: JobContext, params: dict) -> dict:
     if rest:
         extra = _length_rest(ctx, location, adapter, files, total, params, dest, rest, on_bytes, headers, stats.unread)
     return _merged(ctx, location, adapter, files, total * passes, params, before, stats, first_bytes, {
-        **extra, "path": info.path, "bytes_out": info.size,
+        **moved, **extra, "path": info.path, "bytes_out": info.size,
         "lines_out": stats.lines_out - (stats.files if headers else 0),
     })
-
-
-def _shaped_files(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]], params: dict,
-                  walk_skipped: list[tuple[str, str]], dest: str) -> tuple[list[tuple[str, int]], dict]:
-    """With ``per_file``, into one file: the structure of every file found first; those with
-    none are left out (listed as skipped), the others go on, each checked against its own."""
-    shapes: dict[str, dict] = {}
-    kept: list[tuple[str, int]] = []
-    for n, (path, size) in enumerate(files):
-        ctx.check()
-        ctx.progress(done=0, total=1, message=f"structure {n + 1}/{len(files)}")
-        try:
-            found = file_structure(adapter, path, size, params)
-        except StorageError as exc:
-            walk_skipped.append((path, exc.code or "unreadable"))
-            continue
-        if found is None:
-            walk_skipped.append((path, "no_structure"))
-            continue
-        shapes[path] = found
-        kept.append((path, size))
-    if not kept:
-        raise TextError(dest, "no structure was found in any of the files", "no_structure")
-    return kept, {**params, "structures": shapes}
 
 
 def _merged(ctx: JobContext, location: Location, adapter: StorageAdapter, files: list[tuple[str, int]], total: int,
@@ -1563,7 +1601,7 @@ def _trash_sources(ctx: JobContext, location: Location, adapter: StorageAdapter,
             continue
         try:
             now = adapter.stat(path)
-            if (now.size, now.mtime_ns, now.inode) != (was.size, was.mtime_ns, was.inode):
+            if file_identity(now) != file_identity(was):
                 continue
             trash_path = adapter.move_to_trash(path)
         except StorageError as exc:
@@ -1633,26 +1671,6 @@ def _list_path(ctx: JobContext) -> pathlib.Path:
     return pathlib.Path(ctx.settings.data_dir) / "tmp" / f"each-{ctx.job_id}.json"
 
 
-def _each(ctx: JobContext, location: Location, adapter: StorageAdapter, params: dict) -> dict:
-    """Every file tidied on its own, into a new file next to it or in its place. A file that
-    cannot be read, or that has no line left once the steps are done (none fit the structure,
-    say), is skipped and listed: its original is kept as it is, never replaced by or written
-    as an empty file. The others go on."""
-    try:
-        files, skipped = _each_list(ctx, adapter, params)
-        check_steps(params)
-        if not files:
-            raise TextError("", "no text file was found in what was chosen", "no_text_files")
-        result = _EachFile(ctx, location, adapter, files, skipped, params).run()
-    except JobInterrupted:
-        raise  # it goes on later, with the same list
-    except BaseException:
-        _list_path(ctx).unlink(missing_ok=True)
-        raise
-    _list_path(ctx).unlink(missing_ok=True)
-    return result
-
-
 @dataclass
 class _Work:
     """One file being tidied."""
@@ -1674,8 +1692,11 @@ class _EachFile:
     The others come after, one at a time, each with as many helpers as it can use."""
 
     def __init__(self, ctx: JobContext, location: Location, adapter: StorageAdapter, files: list[tuple[str, int]],
-                 walk_skipped: list[tuple[str, str]], params: dict):
-        self.ctx, self.location, self.adapter, self.files, self.params = ctx, location, adapter, files, params
+                 walk_skipped: list[tuple[str, str]], params: dict, moved: dict, originals: dict | None):
+        self.moved, self.originals = moved, originals
+        self.ctx, self.location, self.adapter, self.files = ctx, location, adapter, files
+        self.shapes = params.get("structures")
+        self.params = {k: v for k, v in params.items() if k != "structures"}
         self.replace = params.get("each_mode") == "replace"
         self.by_length = bool(params.get("by_length"))
         suffix = params.get("name_suffix")
@@ -1726,7 +1747,8 @@ class _EachFile:
     def save(self, *more: list[str], every: float = 0.0) -> None:
         stagings = [[folder, staging[0]] for folder, staging in self.stagings.items()]
         self.ctx.checkpoint({
-            "done": self.done, "stagings": [*stagings, *more], "outputs": self.outputs, "trashed": self.trashed,
+            **self.moved, "done": self.done, "stagings": [*stagings, *more], "outputs": self.outputs,
+            "trashed": self.trashed,
             "done_files": self.done_files, "length_files": self.length_files, "sums": self.sums,
             "encodings": self.encodings, "skipped": self.skipped, "skipped_why": self.skipped_why}, every=every)
 
@@ -1763,6 +1785,12 @@ class _EachFile:
 
     # -- one file
 
+    def steps(self, path: str) -> dict:
+        # Send a helper just this file's structure, never the whole batch.
+        if self.shapes is None:
+            return self.params
+        return {**self.params, "structure": self.shapes[path]}
+
     def begin(self, index: int) -> _Work:
         path, size = self.files[index]
         folder, name = split(path)
@@ -1773,7 +1801,8 @@ class _EachFile:
                                         and _lines_fit(self.adapter, path, size, self.params, self.memory)):
             needs = tmp_needed(self.adapter, [(path, size)], self.params)
             tmp_space(self.ctx, folder, needs + busy + sum(w.needs for w in self.at_work.values()))
-        work = _Work(index, path, size, folder, name, self.adapter.stat(path), workdir_for(self.ctx, "merge"), needs)
+        before = _original(self.adapter, path, self.originals)
+        work = _Work(index, path, size, folder, name, before, workdir_for(self.ctx, "merge"), needs)
         if folder not in self.stagings:
             self.close_stagings(idle=True)
             self.stagings[folder] = [*self.adapter.create_staging(folder), 0]
@@ -1811,7 +1840,7 @@ class _EachFile:
         item = f"{work.index}"
         if self.replace:
             now = self.adapter.stat(work.path)
-            if (now.size, now.mtime_ns) != (work.before.size, work.before.mtime_ns):
+            if file_identity(now) != file_identity(work.before):
                 raise TextError(work.path, "the file changed while it was read", "changed", 409)
             trash_path = self.adapter.move_to_trash(work.path)
             try:
@@ -1880,8 +1909,8 @@ class _EachFile:
                 self.progress()
 
             try:
-                self.place(work, _tidy_one(self.ctx, self.adapter, work.path, work.size, self.params, Stats(),
-                                           _FdOut(work.fd), work.workdir, on_bytes))
+                self.place(work, _tidy_one(self.ctx, self.adapter, work.path, work.size, self.steps(work.path),
+                                           Stats(), _FdOut(work.fd), work.workdir, on_bytes))
             finally:
                 self.end(work)
         except StorageError as exc:
@@ -1920,7 +1949,7 @@ class _EachFile:
                     self.finished(index)
                     continue
                 yield ("whole", {"root": self.location.root, "path": work.path, "size": work.size,
-                                 "params": self.params, "workdir": work.workdir, "memory": self.memory},
+                                 "params": self.steps(work.path), "workdir": work.workdir, "memory": self.memory},
                        [work.fd], work)
 
         def told(work: _Work, read: int) -> None:
@@ -1962,7 +1991,7 @@ class _EachFile:
                          message=f"{min(index + 1, len(self.files))}/{len(self.files)}")
 
         try:
-            params = self.params
+            params = self.steps(path)
             if per_file(params):
                 shape = file_structure(adapter, path, size, params)
                 if shape is None:
@@ -1971,7 +2000,7 @@ class _EachFile:
             dest_space(adapter, folder, size)
             if size > MEMORY_LIMIT:
                 tmp_space(ctx, folder, tmp_needed(adapter, [(path, size)], params) + 2 * size)
-            before = adapter.stat(path)
+            before = _original(adapter, path, self.originals)
             made = _lengths(ctx, adapter, [(path, size)], size, params, stats, folder, base, on_bytes,
                             lambda staging: self.save([folder, staging]))
             if not made:
@@ -1980,7 +2009,7 @@ class _EachFile:
             if self.replace:  # its lines are all written: now the file itself may go
                 try:
                     now = adapter.stat(path)
-                    if (now.size, now.mtime_ns) != (before.size, before.mtime_ns):
+                    if file_identity(now) != file_identity(before):
                         raise StorageError(path, "the file changed while it was read", code="changed")
                     record_trashed(ctx, self.location, [(path, adapter.move_to_trash(path), before)])
                     self.trashed += 1
@@ -2002,7 +2031,7 @@ class _EachFile:
                             + (f": {skipped[0][0]} ({skipped[0][1]})" if skipped else ""), "no_text_files")
         self.ctx.progress(done=self.total, total=self.total, message="done", force=True)
         return {
-            "each": True, "replace": self.replace, "files": self.done_files, "path": self.outputs[0][2],
+            **self.moved, "each": True, "replace": self.replace, "files": self.done_files, "path": self.outputs[0][2],
             "outputs": [x[1:] for x in self.outputs], **self.sums,
             **({"length_files": self.length_files} if self.by_length else {}),
             "trashed": self.trashed, "encodings": self.encodings, "skipped": skipped,

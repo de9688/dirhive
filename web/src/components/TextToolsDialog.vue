@@ -187,6 +187,7 @@ const structure = reactive({
   sepChoice: 'auto', customSep: '', mode: 'keep' as 'keep' | 'drop', outCols: '', trashSources: false,
   // several files: each checked against a structure of its own, or all against one
   how: 'each' as 'each' | 'same', outSep: '' as string, customOut: '',
+  moveUnmatched: true, moveDifferent: false, unmatchedFolder: t('structure.folderDefault'),
   byLength: false, minLength: '' as string | number, maxLength: '' as string | number, typed: false, dedupe: false,
   output: 'one' as 'one' | 'new' | 'replace',
   name: single.value ? t('structure.nameOne', { name: stem(single.value.name) }) : t('structure.name'),
@@ -195,7 +196,19 @@ const detected = ref<Detected | null>(null)
 const detectedEach = ref<DetectedEach | null>(null)
 /** One structure for each file: whenever more than one file may be read. */
 const eachMode = computed(() => !single.value && structure.how === 'each')
-const structureFound = computed(() => (eachMode.value ? !!detectedEach.value?.found : !!detected.value?.found))
+// A partial preview cannot rule out matching files beyond the first 300.
+const structureFound = computed(() => (eachMode.value ? !!(detectedEach.value?.found || detectedEach.value?.more) : !!detected.value?.found))
+const canSeparate = computed(() => !single.value && structureFound.value && (eachMode.value
+  ? !!(detectedEach.value?.none || detectedEach.value?.more) : structure.mode === 'keep'))
+const moveChoice = computed({
+  get: () => eachMode.value ? structure.moveUnmatched : structure.moveDifferent,
+  set: (value: boolean) => {
+    if (eachMode.value) structure.moveUnmatched = value
+    else structure.moveDifferent = value
+  },
+})
+const separating = computed(() => canSeparate.value && moveChoice.value)
+const unmatchedFolder = computed(() => structure.unmatchedFolder.trim())
 /** The separator the lines kept are written with ('' keeps each file's own). */
 const outSeparator = computed(() => (structure.outSep === 'custom' ? structure.customOut : structure.outSep))
 const SHAPES_SHOWN = 5 // structures shown with their lines; the others in one sentence
@@ -206,27 +219,24 @@ const detectError = ref('')
 const typedSep = (s: string) => s.replace(/\\t/g, '\t')
 const structureSep = computed(() => (structure.sepChoice === 'custom' ? typedSep(structure.customSep) : structure.sepChoice))
 let typing: ReturnType<typeof setTimeout> | undefined
-/** Typing a separator: it is used at once and the lines are looked at again a moment after the last key. */
+let detectRun = 0
+onBeforeUnmount(() => clearTimeout(typing))
 function typeSep() {
-  clearTimeout(typing)
-  if (!structure.customSep) { structure.sepChoice = 'auto'; return } // the watch below looks again
-  structure.sepChoice = 'custom'
-  typing = setTimeout(() => void detect(), 400)
+  structure.sepChoice = structure.customSep ? 'custom' : 'auto'
 }
 function pickSep() {
-  clearTimeout(typing)
   structure.customSep = ''
 }
-function detectNow() {
-  clearTimeout(typing)
-  void detect()
-}
-let detectRun = 0
 
 async function detect() {
+  clearTimeout(typing)
   const sep = structureSep.value
-  if (structure.sepChoice === 'custom' && !sep) return
   const run = ++detectRun
+  if (structure.sepChoice === 'custom' && !sep) {
+    detectedEach.value = detected.value = null
+    detecting.value = false
+    return
+  }
   detecting.value = true
   detectError.value = ''
   try {
@@ -252,10 +262,16 @@ async function detect() {
     if (run === detectRun) detecting.value = false
   }
 }
-watch(() => [tool.value, structure.sepChoice, eachMode.value], (now, before) => {
-  if (now[1] === 'custom' && before?.[1] !== 'custom') return // typeSep looks after the typing
-  if (tool.value === 'structure') void detect()
-}, { immediate: true })
+watch(() => [tool.value, structure.sepChoice, eachMode.value, structure.customSep, merge.extText, merge.recursive],
+  (now, before) => {
+    clearTimeout(typing)
+    detectRun++ // a response for the previous selection must not enable a move
+    if (tool.value !== 'structure') return
+    if (before && ((structure.sepChoice === 'custom' && now[3] !== before[3]) || now[4] !== before[4])) {
+      detecting.value = true
+      typing = setTimeout(() => void detect(), 400)
+    } else void detect()
+  }, { immediate: true })
 /** Other separators a click can choose when none, or not surely, was found by itself. */
 const candidates = computed(() => {
   const d = detected.value
@@ -270,7 +286,6 @@ function useSeparator(s: string) {
   }
   structure.customSep = s
   structure.sepChoice = 'custom'
-  void detect()
 }
 const pct = (share: number) => `${Math.round(share * 1000) / 10}%`
 const sepName = (s: string | null) => (s === null ? '' : s === '\t' ? 'Tab' : s === ' ' ? t('textTools.space') : s)
@@ -326,13 +341,14 @@ function structureBody(): Record<string, unknown> {
     paths: props.entries.map((e) => e.path), dest: props.folder, name: structure.name.trim(), recursive: merge.recursive,
     extensions: exts.length ? exts : ['txt'], dedupe: structure.dedupe,
   }
+  const move = separating.value ? { unmatched_folder: unmatchedFolder.value } : {}
   if (eachMode.value) {
     const sep = structureSep.value
     const out = structure.mode === 'keep' ? outSeparator.value : ''
-    body.structure = { each: true, mode: structure.mode, typed: structure.typed, ...(sep === 'auto' ? {} : { separator: sep }), ...(out ? { out } : {}) }
+    body.structure = { ...move, each: true, mode: structure.mode, typed: structure.typed, ...(sep === 'auto' ? {} : { separator: sep }), ...(out ? { out } : {}) }
   } else {
     const d = detected.value!
-    body.structure = { separator: d.separator, columns: d.columns, mode: structure.mode, types: structure.typed ? d.types : [] }
+    body.structure = { ...move, separator: d.separator, columns: d.columns, mode: structure.mode, types: structure.typed ? d.types : [] }
     if (structure.mode === 'keep' && structure.outCols.trim()) body.column = { separator: d.separator, fields: structure.outCols.trim() }
   }
   if (structure.byLength) Object.assign(body, byLengthBody(), { min_length: lengthOf(structure.minLength), max_length: lengthOf(structure.maxLength) })
@@ -414,6 +430,8 @@ const blocked = computed(() => {
     if (detecting.value || detectError.value || !(eachMode.value ? detectedEach.value : detected.value)) return ''
     if (!structureFound.value) return t(eachMode.value ? 'blocked.structureEach' : 'blocked.structure')
     if (eachMode.value && structure.mode === 'keep' && structure.outSep === 'custom' && !structure.customOut) return t('blocked.separator')
+    if (separating.value && (badName(unmatchedFolder.value) || unmatchedFolder.value.toLowerCase() === '.dirhive'
+      || new TextEncoder().encode(unmatchedFolder.value).length > 255)) return t('blocked.unmatchedFolder')
     if (structure.output === 'one' && badName(structure.name)) return t('blocked.name')
     return byLengthProblem(structure) && t('blocked.length')
   }
@@ -445,6 +463,7 @@ const canStart = computed(() => {
 const cols = (c: Columns) => ({ separator: c.separator, fields: c.fields.trim() || '1' })
 
 async function submit() {
+  if (!canStart.value) return
   busy.value = true
   error.value = ''
   try {
@@ -513,7 +532,7 @@ const naming = ref(false)
 const presetName = ref('')
 const toolPresets = computed(() => presets.value.filter((p) => p.tool === tool.value))
 // What a tab's settings are; the file names and the chosen master are not kept.
-const NOT_KEPT = new Set(['name', 'saveName', 'target'])
+const NOT_KEPT = new Set(['name', 'saveName', 'target', 'unmatchedFolder'])
 function formsOf(k: TextTool): Record<string, unknown>[] {
   if (k === 'merge') return [merge]
   if (k === 'structure') return [structure]
@@ -821,7 +840,7 @@ const title = computed(() => {
                   <option v-for="s in SEPARATORS" :key="s" :value="s">{{ separatorOption(s) }}</option>
                   <option v-if="structure.sepChoice === 'custom'" value="custom" disabled hidden>{{ t('structure.manual') }}</option>
                 </select>
-                <input id="tt-st-sep-text" v-model="structure.customSep" class="input tt-sep" maxlength="20" autocomplete="off" spellcheck="false" :placeholder="t('structure.manualPlaceholder')" :aria-label="t('structure.manual')" @input="typeSep" @keydown.enter.prevent="detectNow" />
+                <input id="tt-st-sep-text" v-model="structure.customSep" class="input tt-sep" maxlength="20" autocomplete="off" spellcheck="false" :placeholder="t('structure.manualPlaceholder')" :aria-label="t('structure.manual')" @input="typeSep" @keydown.enter.prevent="detect" />
                 <button type="button" class="btn btn-sm btn-ghost" :disabled="detecting" @click="detect">{{ detecting ? t('structure.detecting') : t('structure.again') }}</button>
               </div>
             </div>
@@ -831,6 +850,7 @@ const title = computed(() => {
               <p v-if="detectedEach.found" class="tt-found">
                 {{ t('structure.eachFound', { files: formatCount(detectedEach.checked), shapes: detectedEach.groups.length }) }}
               </p>
+              <p v-else-if="detectedEach.more" class="tt-note">{{ t('structure.noneYet') }}</p>
               <p v-else class="error-text" role="alert">{{ t('structure.eachNothing', { files: formatCount(detectedEach.checked) }) }}</p>
               <div v-for="(g, gi) in detectedEach.groups.slice(0, SHAPES_SHOWN)" :key="gi" class="tt-shape">
                 <p class="tt-shape-head">
@@ -847,9 +867,6 @@ const title = computed(() => {
               </div>
               <p v-if="detectedEach.groups.length > SHAPES_SHOWN" class="tt-note">
                 {{ t('structure.eachOthers', { list: detectedEach.groups.slice(SHAPES_SHOWN).map((g) => t('structure.eachOther', { sep: sepName(g.separator), n: g.columns, files: formatCount(g.files) })).join(t('byLength.comma')) }) }}
-              </p>
-              <p v-if="detectedEach.none" class="tt-warn">
-                {{ t('structure.eachNone', { n: formatCount(detectedEach.none), names: detectedEach.none_names.map(baseName).join(t('byLength.comma')) }) }}
               </p>
               <p v-if="detectedEach.more" class="tt-note">{{ t('structure.eachMore', { n: formatCount(detectedEach.checked) }) }}</p>
             </template>
@@ -885,8 +902,27 @@ const title = computed(() => {
               <p v-if="pickColumns" class="tt-note">{{ t('structure.pickHint') }}</p>
               <p v-if="detected.separator === ':'" class="tt-note">{{ t('structure.colonUrl') }}</p>
             </template>
+            <div v-if="canSeparate" class="tt-separate">
+              <p v-if="eachMode && detectedEach?.none" class="tt-mismatch">
+                {{ t('structure.eachNone', { n: formatCount(detectedEach.none), names: detectedEach.none_names.map(baseName).join(t('byLength.comma')) }) }}
+              </p>
+              <label class="tt-check">
+                <input id="tt-st-move" v-model="moveChoice" type="checkbox" />
+                <span>{{ t(eachMode ? 'structure.moveNone' : 'structure.moveDifferent') }}
+                  <small v-if="!eachMode">{{ t('structure.moveCriteria') }}</small>
+                  <small v-else-if="!moveChoice">{{ t('structure.leaveNone') }}</small>
+                </span>
+              </label>
+              <div v-if="separating" class="tt-sub">
+                <div class="tt-opt">
+                  <label for="tt-st-folder">{{ t('structure.newFolder') }}</label>
+                  <input id="tt-st-folder" v-model="structure.unmatchedFolder" class="input" maxlength="255" autocomplete="off" spellcheck="false" />
+                </div>
+                <p class="tt-note">{{ t('structure.moveHint') }}</p>
+              </div>
+            </div>
           </section>
-          <template v-if="eachMode && detectedEach?.found">
+          <template v-if="eachMode && structureFound">
             <section class="tt-group">
               <h3 id="tt-st-lines-each">{{ t('structure.stepLinesEach') }}</h3>
               <div class="tt-choices" role="radiogroup" aria-labelledby="tt-st-lines-each">
@@ -908,7 +944,7 @@ const title = computed(() => {
               <label class="tt-check"><input v-model="structure.typed" type="checkbox" /><span>{{ t('structure.typedEach') }}<small>{{ t('structure.typedEachHint') }}</small></span></label>
               <label class="option-row"><input v-model="structure.dedupe" type="checkbox" />{{ t('merge.dedupe') }}</label>
             </section>
-            <OutputOptions id="tt-st" :form="structure" :single="single?.name ?? null" :sample="sample" :suffix="t('structure.suffix')" drops :columns="false" />
+            <OutputOptions id="tt-st" :matched-only="separating" :form="structure" :single="single?.name ?? null" :sample="sample" :suffix="t('structure.suffix')" drops :columns="false" />
           </template>
           <template v-else-if="!eachMode && detected?.found">
             <section class="tt-group">
@@ -934,7 +970,7 @@ const title = computed(() => {
               <label v-if="typeNames || structure.typed" class="tt-check"><input v-model="structure.typed" type="checkbox" /><span>{{ t('structure.typed') }}<small v-if="typeNames">{{ typeNames }}</small></span></label>
               <label class="option-row"><input v-model="structure.dedupe" type="checkbox" />{{ t('merge.dedupe') }}</label>
             </section>
-            <OutputOptions id="tt-st" :form="structure" :single="single?.name ?? null" :sample="sample" :suffix="t('structure.suffix')" drops :columns="structure.mode === 'keep' && !!structure.outCols" />
+            <OutputOptions id="tt-st" :matched-only="separating" :form="structure" :single="single?.name ?? null" :sample="sample" :suffix="t('structure.suffix')" drops :columns="structure.mode === 'keep' && !!structure.outCols" />
           </template>
         </template>
 
@@ -1099,7 +1135,7 @@ const title = computed(() => {
       <span v-if="blocked" class="tt-blocked" role="status">{{ blocked }}</span>
       <button class="btn" type="button" @click="emit('close')">{{ t(tool === 'stats' && statsResult ? 'common.close' : 'common.cancel') }}</button>
       <button class="btn btn-primary" type="submit" form="text-tools-form" :disabled="!canStart">
-        {{ t(tool === 'stats' ? (statsResult ? 'stats.again' : 'stats.start') : 'merge.start') }}
+        {{ t(tool === 'stats' ? (statsResult ? 'stats.again' : 'stats.start') : tool === 'structure' && separating ? 'structure.moveStart' : 'merge.start') }}
       </button>
     </template>
   </Modal>

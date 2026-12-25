@@ -31,7 +31,23 @@ export function followJob(id: number, onUpdate: (job: Job) => void, everyMs = 20
   }
 }
 
+/** The preparation phases count files, before byte progress starts. */
+export function structureProgress(job: Job): string {
+  if (job.kind !== 'text_merge' || job.state !== 'running') return ''
+  const phase = /^(structure|move) (\d+\/\d+)$/.exec(job.progress.message)
+  if (!phase) return ''
+  return t(phase[1] === 'move' ? 'merge.movingFiles' : 'merge.checkingFiles', { progress: phase[2] })
+}
+
+export function movedFiles(job: Job): { path: string; text: string } | null {
+  if (job.kind !== 'text_merge' || !FINISHED.has(job.state)) return null
+  const r = job.result as MergeResult | null
+  if (!r?.moved_count || !r.unmatched_folder) return null
+  return { path: r.unmatched_folder, text: t('merge.moved', { n: formatCount(r.moved_count), path: r.unmatched_folder }) }
+}
+
 export function jobProgress(job: Job): number | null {
+  if (structureProgress(job)) return null
   const { done, total } = job.progress
   return done !== null && total ? Math.min(100, Math.round((100 * done) / total)) : null
 }
@@ -231,6 +247,8 @@ export async function cancelJob(id: number): Promise<void> {
 }
 
 function announce(job: Job): void {
+  const moved = movedFiles(job)
+  if (moved) notify(moved.text, 'info', 12000)
   if (job.state === 'cancelled') {
     notify(t('files.transferCancelled'), 'info', 6000)
     return

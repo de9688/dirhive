@@ -25,7 +25,7 @@ import AddToArchiveDialog, { type AddOptions } from '../components/AddToArchiveD
 import ConvertArchiveDialog from '../components/ConvertArchiveDialog.vue'
 import { formatCount, formatDate, formatSize, joinPath } from '../format'
 import { errorText, hasKey, t, type Key } from '../i18n'
-import { cancelJob, FINISHED, followJob, jobProgress, onTransferEnd, trackTransfer, transfers } from '../jobs'
+import { cancelJob, FINISHED, followJob, jobProgress, onTransferEnd, structureProgress, trackTransfer, transfers } from '../jobs'
 import { can, locationById, refreshLocations, session } from '../session'
 import { notify, notifyError } from '../toast'
 import type { Entry, Job, Listing, OpResult } from '../types'
@@ -809,7 +809,7 @@ async function startText(tool: Exclude<TextTool, 'stats' | 'structure'>, body: R
   const job = await api.post<Job>(`/locations/${locationId.value}/text/${tool}`, body)
   trackTransfer(job)
   selected.value = new Set()
-  notify(t(`textTools.started.${tool}`), 'info')
+  notify(t(body.structure ? 'textTools.started.structure' : `textTools.started.${tool}`), 'info')
 }
 
 function openTile(event: MouseEvent, entry: Entry, index: number) {
@@ -1045,8 +1045,11 @@ function goUp() {
       <Icon :name="tr.kind.startsWith('archive_') || tr.kind === 'extract' ? 'archive' : tr.kind.startsWith('text_') ? 'file' : tr.params.op === 'move' ? 'move' : 'copy'" :size="17" />
       <div class="grow stack" style="gap: 6px; min-width: 0">
         <div class="ellipsis">
-          {{ transferLabel(tr) }}
-          <span class="muted">{{ FINISHED.has(tr.state) ? stateText(tr.state) : tr.progress.message }}</span>
+          <template v-if="structureProgress(tr)">{{ structureProgress(tr) }}</template>
+          <template v-else>
+            {{ transferLabel(tr) }}
+            <span class="muted">{{ FINISHED.has(tr.state) ? stateText(tr.state) : tr.progress.message }}</span>
+          </template>
         </div>
         <div class="progress" :class="{ indeterminate: jobProgress(tr) === null && !FINISHED.has(tr.state) }">
           <div :style="{ width: `${FINISHED.has(tr.state) ? 100 : (jobProgress(tr) ?? 0)}%` }" />

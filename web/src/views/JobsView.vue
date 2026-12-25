@@ -6,7 +6,7 @@ import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import { formatCount, formatDate, formatDuration, formatSize } from '../format'
 import { hasKey, t } from '../i18n'
-import { FINISHED, jobError, jobPace, jobProgress, noteProgress } from '../jobs'
+import { FINISHED, jobError, jobPace, jobProgress, movedFiles, noteProgress, structureProgress } from '../jobs'
 import { can, locationById, refreshLocations, session } from '../session'
 import { notifyError } from '../toast'
 import type { AppendResult, CleanResult, CompareResult, ConvertResult, ExtractResult, Job, JobEvent, JoinResult, JobState, MergeResult, EditResult, PackResult, Page, SplitResult, StatsResult, TransferResult } from '../types'
@@ -273,10 +273,14 @@ onBeforeUnmount(() => window.clearTimeout(timer))
                 <div class="progress" :class="{ indeterminate: jobProgress(job) === null }">
                   <div :style="{ width: `${jobProgress(job) ?? 0}%` }" />
                 </div>
-                <span class="faint" style="font-size: 12px">{{ [job.progress.message, jobPace(job)].filter(Boolean).join(' · ') }}</span>
+                <span class="faint" style="font-size: 12px">{{ structureProgress(job) || [job.progress.message, jobPace(job)].filter(Boolean).join(' · ') }}</span>
               </div>
               <div v-else-if="job.state === 'failed'" class="error-text">{{ jobError(job) }}</div>
               <div v-else-if="summary(job)" class="faint" style="font-size: 12px">{{ summary(job) }}</div>
+              <router-link v-if="job.location_id && movedFiles(job)" style="font-size: 12px; overflow-wrap: anywhere"
+                :to="{ name: 'files', params: { id: job.location_id, path: movedFiles(job)!.path.split('/') } }">
+                {{ movedFiles(job)!.text }}
+              </router-link>
             </td>
             <td>
               <span class="badge" :class="job.state">{{ t(`jobs.state.${job.state}`) }}</span>

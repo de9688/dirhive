@@ -135,7 +135,7 @@ async function startText(tool: Exclude<TextTool, 'stats' | 'structure'>, body: R
   const job = await api.post<Job>(`/locations/${locationId.value}/text/${tool}`, body)
   trackTransfer(job)
   chosen.value = new Set()
-  notify(t(`textTools.started.${tool}`), 'info')
+  notify(t(body.structure ? 'textTools.started.structure' : `textTools.started.${tool}`), 'info')
 }
 
 function setSort(key: SearchState['sort']) {
