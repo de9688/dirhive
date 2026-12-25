@@ -110,6 +110,13 @@ def test_a_separator_between_url_scheme_and_slashes_stays_part_of_the_url(sep):
     assert found and (found["separator"], found["columns"], found["types"][0]) == (sep, 3, "url")
 
 
+def test_detects_url_username_password_when_username_has_spaces():
+    rows = ["https://1-king-450.online/:muhammed amuri:kfw!ydt$9esah6a"] * 100
+    found, _tried = texttools._find(rows)
+    assert found and (found["separator"], found["columns"]) == (":", 3)
+    assert found["samples"][0] == ["https://1-king-450.online/", "muhammedamuri", "kfw!ydt$9esah6a"]
+
+
 def test_detect_each_groups_pipe_records_when_values_contain_double_pipes(client, box):
     c, loc = client
     (box / "pipes").mkdir()

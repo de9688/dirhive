@@ -128,6 +128,7 @@ def test_split_fields_keeps_the_url():
     assert split_fields("https://a.com/x|u|p", "|") == ["https://a.com/x", "u", "p"]  # other separators unchanged
     assert split_fields("https\t//a.com\tuser\tpw", "\t") == ["https://a.com", "user", "pw"]
     assert split_fields("https||//a.com||user||pw", "||") == ["https://a.com", "user", "pw"]
+    assert split_fields("https://a.com/:first last:pw", ":") == ["https://a.com/", "firstlast", "pw"]
 
 
 @pytest.mark.parametrize("separator", ["\t", "||"])
@@ -141,6 +142,21 @@ def test_structure_merge_keeps_a_scheme_split_by_its_separator(client, db, setti
     )
     assert job["state"] == "succeeded", job
     assert (box / "urls.txt").read_text().splitlines() == [f"https://site{i}.example" for i in range(12)]
+
+
+def test_merge_url_user_password_with_spaced_username(client, db, settings, box):
+    c, loc = client
+    rows = [f"https://1-king-450.online/:muhammed{i} amuri:kfw!ydt$9esah6a{i}" for i in range(12)]
+    (box / "creds.txt").write_text("\n".join(rows) + "\n")
+    job = test_texttools._job(
+        c, db, settings, loc, "merge", paths=["creds.txt"], name="clean.txt",
+        structure={"separator": ":", "columns": 3}, column={"separator": ":", "fields": "1-3"},
+    )
+    assert job["state"] == "succeeded", job
+    assert (box / "clean.txt").read_text().splitlines() == [
+        f"https://1-king-450.online/:muhammed{i}amuri:kfw!ydt$9esah6a{i}"
+        for i in range(12)
+    ]
 
 
 def test_detect_colon_url_user_pass(client, box):
