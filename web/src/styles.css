@@ -513,9 +513,16 @@ svg[class*='type-'] { color: var(--type); }
 .tt-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .tt-stats > div { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); }
 .tt-found { margin: 0; padding: 8px 10px; border-radius: var(--radius); background: var(--success-soft); color: var(--success); }
-.tt-sample { font-size: 13px; table-layout: fixed; }
+.tt-sample-wrap { overflow-x: auto; min-width: 0; }
+.tt-sample { font-size: 13px; table-layout: fixed; min-width: calc(var(--columns) * 135px); }
+.tt-sample th { white-space: normal; overflow-wrap: anywhere; }
 .tt-sample td { max-width: 220px; font-family: var(--mono, ui-monospace, monospace); }
 .tt-pick { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+.tt-pick input { flex: none; }
+@media (max-width: 520px) {
+  .tt-sample { min-width: calc(var(--columns) * 92px); }
+  .tt-sample th, .tt-sample td { padding-inline: 6px; }
+}
 .tt-cols .select { width: auto; max-width: 100%; }
 .tt-sample .tt-off { opacity: 0.4; text-decoration: line-through; }
 .tt-stats strong { font-size: 18px; }

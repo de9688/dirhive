@@ -337,6 +337,34 @@ def test_separating_with_helpers(client, db, settings, box, monkeypatch, each):
         assert (folder / "out.txt").read_text().splitlines()[:4] == ["pear#10", "apple#20", "item0#20", "item0#30"]
 
 
+@pytest.mark.parametrize("each", [False, True])
+def test_format_picks_with_moves_and_helpers(client, db, settings, box, monkeypatch, each):
+    from dirhive import textparallel
+
+    c, loc = client
+    folder = _inputs(box, 22)
+    (box / "review").mkdir()
+    for n in range(3):
+        (folder / f"group{n}.txt").write_text(f"blue,summer,{n}\nred,winter,{n}\n")
+    monkeypatch.setattr(textmerge, "_PER_HELPER", 1)
+    monkeypatch.setattr(textparallel, "can_run", lambda *args: True)
+    spec = {**MOVE, "unmatched_parent": "review", "out": "#", "picks": [
+        {"separator": "|", "columns": 2, "fields": [2]},
+        {"separator": ",", "columns": 3, "fields": [1, 3]},
+    ]}
+    job = _job(c, db, dataclasses.replace(settings, text_workers=2), loc, "merge", **_body(each=each, structure=spec))
+    assert job["state"] == "succeeded", job
+    assert (job["result"]["files"], job["result"]["moved_count"]) == (4, 22)
+    assert job["result"]["unmatched_folder"] == "review/未识别结构"
+    for i in range(22):
+        assert (box / "review/未识别结构" / f"note{i}.txt").read_bytes() == PLAIN + str(i).encode()
+    if each:
+        assert (folder / "a (tidy).txt").read_text() == "10\n20\n"
+        assert (folder / "group2 (tidy).txt").read_text() == "blue#2\nred#2\n"
+    else:
+        assert (folder / "out.txt").read_text() == "10\n20\nblue#0\nred#0\nblue#1\nred#1\nblue#2\nred#2\n"
+
+
 def test_restart_after_first_output_keeps_progress(client, db, settings, box, monkeypatch):
     c, loc = client
     folder = _inputs(box)

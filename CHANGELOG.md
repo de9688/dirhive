@@ -51,6 +51,9 @@ upgrades the database).
 
 ### Archives and text files
 
+- Selecting several files or a folder in **By structure** now shows column checkboxes
+  for each detected format. Files with the same separator and column count share the
+  selection. The API accepts `structure.picks` when keeping each file's own structure.
 - By structure can now move unmatched text files to a new folder before tidying the
   rest. The job checks all files, including those beyond the preview, keeps subfolders
   and reports how many files moved with a link to the folder. Choose where to create
@@ -121,7 +124,7 @@ upgrades the database).
   files where none was found: those are skipped and left as they are. The lines kept can be
   written with one separator for all (`out`), for one merged file of one format; "the types
   found" checks each file's columns against the types found in it. One structure for all
-  the files is still there, to pick the columns written. Detect with `each: true` returns
+  the files is still available for a shared format. Detect with `each: true` returns
   the structures of the first 300 files.
 - Full-width punctuation now works as a column separator, like its ASCII twin: a
   full-width colon (`：`), semicolon (`；`) and comma (`，`), common in Chinese text,

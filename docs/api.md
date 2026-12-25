@@ -524,7 +524,14 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
   result counts the removed lines in `structure`.
   With `{"each": true}` inside `structure`, each file uses its own separator and column
   count. An optional `separator` limits detection to that separator. `typed` checks the
-  detected column types and `out` joins the columns of kept lines with a new separator.
+  detected column types before any columns are removed. In `keep` mode, use
+  `"picks": [{"separator": "|", "columns": 3, "fields": [1, 3]}]` inside `structure`
+  to write columns 1 and 3 of every three-column file separated by `|`. Each entry
+  matches one group from the preview by separator and column count. Give each format
+  once, with at least one distinct, one-based column number in the order to write.
+  Formats without an entry keep all their columns, including new formats found after
+  the preview. `out` joins the selected columns with a new separator. Without it, each
+  file keeps its own separator.
   The outer `each` setting controls whether each file has its own output.
 - `check`: `{"format", "separator", "fields", "keep", "pattern"}`: the chosen columns of the
   line as read (before `column`; without `separator` the whole line), spaces around them
@@ -712,7 +719,9 @@ that ordinary text has too (`,`, `:`, ...) it needs 90%, and is never so with sp
 With `"each": true` the preview checks up to 300 distinct files individually, sampling
 up to 500 lines or 256 KB per file. It returns `groups`, `checked`, `none` (the number of
 texts without a structure), `none_names` (up to five examples), `skipped`, and `more`.
-If `more` is true, files outside the preview may still match. The preview never moves
+In the web interface, tick the headers of each group to select its output columns.
+Expand additional groups below the first five to edit them. If `more` is true, files
+outside the preview may still match. The preview never moves
 files. The worker makes the decision again for the entire selection when the job runs.
 
 ### Saved settings

@@ -10,7 +10,7 @@ from typing import Literal
 import json
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StrictInt, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -67,6 +67,13 @@ ColumnType = Literal["text", "email", "phone", "mobile_cn", "integer", "number",
                      "letters_digits", "address"]
 
 
+class StructurePickIn(BaseModel):
+    """Columns to write for one format in a per-file preview."""
+    separator: str = Field(min_length=1, max_length=20)
+    columns: int = Field(ge=2, le=1000)
+    fields: list[StrictInt] = Field(min_length=1, max_length=1000)
+
+
 class StructureIn(BaseModel):
     # each: every file is checked against a structure of its own, found when the job runs (then
     # separator, if given, is the only one tried, and columns and types are not given)
@@ -76,6 +83,7 @@ class StructureIn(BaseModel):
     mode: Literal["keep", "drop"] = "keep"  # keep only those lines, or remove them
     types: list[ColumnType | None] = Field(default_factory=list, max_length=1000)  # each column's format
     typed: bool = False  # each: every file's columns of the formats found in it
+    picks: list[StructurePickIn] = Field(default_factory=list, max_length=EACH_FILES)
     unmatched_folder: str | None = Field(default=None, min_length=1, max_length=255)
     unmatched_parent: str | None = Field(default=None, max_length=4096)  # absent: dest, empty: location root
     out: str | None = Field(default=None, min_length=1, max_length=20)  # the columns kept joined by this
