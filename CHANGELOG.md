@@ -51,6 +51,11 @@ upgrades the database).
 
 ### Archives and text files
 
+- By structure can now move unmatched text files to a new folder before tidying the
+  rest. The job checks all files, including those beyond the preview, keeps subfolders
+  and reports how many files moved with a link to the folder. The API accepts
+  `structure.unmatched_folder`. Omitting it keeps the previous behaviour.
+
 - Tidying many files each on its own ("each file separately", as new files or in place) is
   much faster: files are worked on at the same time by helper processes
   (`DIRHIVE_TEXT_WORKERS`) instead of one after the other, and lines many at a time. On

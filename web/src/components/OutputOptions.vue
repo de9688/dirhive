@@ -18,6 +18,7 @@ const props = defineProps<{
   drops: boolean
   /** The length counted is that of the columns written. */
   columns?: boolean
+  matchedOnly?: boolean
 }>()
 const form = computed(() => props.form)
 const choices = computed(() => [
@@ -35,7 +36,7 @@ const id = (what: string) => `${props.id}-${what}`
 
 <template>
   <section class="tt-group">
-    <h3 :id="id('title')">{{ t('output.title') }}</h3>
+    <h3 :id="id('title')">{{ t(matchedOnly ? 'output.matched' : 'output.title') }}</h3>
     <div class="tt-choices" role="radiogroup" :aria-labelledby="id('title')">
       <label v-for="c in choices" :key="c.value" class="tt-check">
         <input v-model="form.output" type="radio" :name="id('output')" :value="c.value" />

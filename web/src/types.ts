@@ -408,6 +408,8 @@ export interface MergeResult {
   rest_lines?: number
   lengths?: [number | null, string, number][] // by_length: length (null: the others), file, lines
   length_files?: number // by_length with each: files made
+  moved_count?: number // moved before tidying, excluded from skipped_count and trashed
+  unmatched_folder?: string // actual location-relative folder after numbering
   trash_left?: number // originals not moved to the trash (trash_sources)
   error?: { code: string; message: string }
 }
