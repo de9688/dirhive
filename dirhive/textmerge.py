@@ -14,7 +14,8 @@ params: {"location_id", "paths": [...], "dest": folder, "name": file name,
          "check": {"format", "pattern", "separator", "fields", "keep": "valid" | "invalid"} | None,
          "structure": {"separator", "columns", "mode": "keep" | "drop", "types": [format | None],
                        "out": separator | None}
-                    | {"each": True, "separator": separator | None, "mode", "typed": bool, "out"} | None,
+                    | {"each": True, "separator": separator | None, "mode", "typed": bool, "out",
+                       "picks": [{"separator", "columns", "fields": [int]}]} | None,
          "dedupe": bool, "dedupe_key": {"separator", "fields"} | None, "keep": "first" | "last",
          "each": bool, "each_mode": "new" | "replace", "name_suffix": str,
          "ignore_case": bool, "sort": "none" | "asc" | "desc" | "shuffle",
@@ -699,6 +700,17 @@ def check_steps(params: dict) -> None:
         out = structure.get("out")
         if out is not None and (not out or len(out) > 20 or any(c in out for c in "\r\n")):
             raise ValueError("the separator to write has 1 to 20 characters and no line breaks")
+        seen = set()
+        for pick in structure.get("picks") or []:
+            if not structure.get("each") or structure.get("mode", "keep") != "keep":
+                raise ValueError("columns by format require keeping each file's structure")
+            key = (pick["separator"], pick["columns"])
+            if key in seen or structure.get("separator") not in (None, pick["separator"]):
+                raise ValueError("choose columns once for each detected format")
+            seen.add(key)
+            fields = pick["fields"]
+            if not fields or len(set(fields)) != len(fields) or any(n < 1 or n > pick["columns"] for n in fields):
+                raise ValueError("choose different columns within this format")
         if structure.get("each"):
             sep = structure.get("separator")
             if sep is not None and (not sep or len(sep) > 20):
@@ -780,8 +792,11 @@ def file_structure(adapter: StorageAdapter, path: str, size: int, params: dict) 
         return None
     if not spec.get("each"):
         return spec if found["columns"] == spec["columns"] else None
+    # Use the same key as detect_each. The files can be read in a different order from the preview.
+    fields = next((p["fields"] for p in spec.get("picks", [])
+                   if p["separator"] == found["separator"] and p["columns"] == found["columns"]), None)
     return {"separator": found["separator"], "columns": found["columns"], "mode": spec.get("mode") or "keep",
-            "types": found["types"] if spec.get("typed") else [], "out": spec.get("out")}
+            "types": found["types"] if spec.get("typed") else [], "out": spec.get("out"), "fields": fields}
 
 
 def line_steps(params: dict, stats: Stats):
@@ -803,6 +818,7 @@ def line_steps(params: dict, stats: Stats):
     if spec and spec.get("each"):
         spec = None  # the structure of each file takes its place (file_structure)
     shaped = structure_check(spec)
+    picked_fields = [n - 1 for n in spec["fields"]] if spec and spec.get("fields") else None
     out_sep = spec.get("out") if spec and (spec.get("mode") or "keep") == "keep" else None
     if spec and out_sep == spec.get("separator"):
         out_sep = None
@@ -813,7 +829,13 @@ def line_steps(params: dict, stats: Stats):
         if shaped is not None and not shaped(line):
             stats.structure += 1
             return None
-        if out_sep is not None:
+        if picked_fields:
+            # Check all the original columns first, then join only those chosen for output.
+            parts = split_fields(line, spec["separator"])
+            line = (out_sep or spec["separator"]).join(parts[i] for i in picked_fields)
+            if trim:
+                line = line.strip()
+        elif out_sep is not None:
             line = out_sep.join(split_fields(line, spec["separator"]))
         if passes is not None and not passes(line):
             stats.invalid += 1

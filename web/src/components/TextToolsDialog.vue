@@ -17,6 +17,7 @@ import FolderPicker from './FolderPicker.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import OutputOptions from './OutputOptions.vue'
+import StructureSample from './StructureSample.vue'
 
 export type TextTool = 'merge' | 'structure' | 'split' | 'compare' | 'join' | 'append' | 'stats'
 
@@ -189,6 +190,7 @@ const structure = reactive({
   sepChoice: 'auto', customSep: '', mode: 'keep' as 'keep' | 'drop', outCols: '', trashSources: false,
   // several files: each checked against a structure of its own, or all against one
   how: 'each' as 'each' | 'same', outSep: '' as string, customOut: '',
+  groupColumns: {} as Record<string, number[]>,
   moveUnmatched: true, moveDifferent: false, unmatchedFolder: t('structure.folderDefault'),
   byLength: false, minLength: '' as string | number, maxLength: '' as string | number, typed: false, dedupe: false,
   output: 'one' as 'one' | 'new' | 'replace',
@@ -227,7 +229,26 @@ async function closePicker() {
 
 /** The separator the lines kept are written with ('' keeps each file's own). */
 const outSeparator = computed(() => (structure.outSep === 'custom' ? structure.customOut : structure.outSep))
-const SHAPES_SHOWN = 5 // structures shown with their lines; the others in one sentence
+const SHAPES_SHOWN = 5
+const shownGroups = ref(SHAPES_SHOWN)
+// detect_each groups by separator and width. The order of the groups may change on redetection.
+const shapeKey = (g: ShapeGroup) => JSON.stringify([g.separator, g.columns])
+function pickedFor(g: ShapeGroup): number[] | undefined {
+  const fields = structure.groupColumns[shapeKey(g)]
+  if (Array.isArray(fields) && fields.length && fields.length < g.columns && new Set(fields).size === fields.length
+    && fields.every((n) => Number.isInteger(n) && n >= 1 && n <= g.columns)) return fields
+}
+function setGroupColumns(g: ShapeGroup, fields: number[]) {
+  if (fields.length === g.columns) delete structure.groupColumns[shapeKey(g)]
+  else structure.groupColumns[shapeKey(g)] = fields
+}
+const groupPicks = computed(() => {
+  if (!eachMode.value || structure.mode !== 'keep') return []
+  return (detectedEach.value?.groups ?? []).flatMap((g) => {
+    const fields = pickedFor(g)
+    return fields ? [{ separator: g.separator, columns: g.columns, fields }] : []
+  })
+})
 const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1)
 const detecting = ref(false)
 const detectError = ref('')
@@ -342,14 +363,6 @@ function setSlot(at: number, event: Event) {
   setColumns(next)
   if (at >= columnSlots.value.length) select.value = '0' // the adding one is empty again
 }
-/** Tick or untick a column of the samples. */
-function toggleColumn(n: number) {
-  const now = outColumns.value
-  const sorted = now.every((x, i) => !i || x > now[i - 1])
-  let next = now.includes(n) ? now.filter((x) => x !== n) : [...now, n]
-  if (sorted) next = next.sort((a, b) => a - b) // another order, chosen below, stays
-  if (next.length) setColumns(next)
-}
 
 function structureBody(): Record<string, unknown> {
   const exts = words(merge.extText)
@@ -361,7 +374,11 @@ function structureBody(): Record<string, unknown> {
   if (eachMode.value) {
     const sep = structureSep.value
     const out = structure.mode === 'keep' ? outSeparator.value : ''
-    body.structure = { ...move, each: true, mode: structure.mode, typed: structure.typed, ...(sep === 'auto' ? {} : { separator: sep }), ...(out ? { out } : {}) }
+    body.structure = {
+      ...move, each: true, mode: structure.mode, typed: structure.typed,
+      ...(sep === 'auto' ? {} : { separator: sep }), ...(out ? { out } : {}),
+      ...(groupPicks.value.length ? { picks: groupPicks.value } : {}),
+    }
   } else {
     const d = detected.value!
     body.structure = { ...move, separator: d.separator, columns: d.columns, mode: structure.mode, types: structure.typed ? d.types : [] }
@@ -573,8 +590,11 @@ const sameKind = (a: unknown, b: unknown) => typeof a === typeof b || [a, b].eve
 function applyPreset() {
   const preset = presets.value.find((p) => p.id === presetId.value)
   if (!preset) return
+  // Older presets always wrote all columns in per-file mode.
+  if (preset.tool === 'structure') structure.groupColumns = {}
   formsOf(preset.tool).forEach((form, i) => {
     for (const [key, value] of Object.entries(preset.values.parts?.[i] ?? {})) {
+      if (key === 'groupColumns' && (!value || Array.isArray(value))) continue
       if (key in form && !NOT_KEPT.has(key) && sameKind(value, form[key])) form[key] = copy(value)
     }
   })
@@ -887,22 +907,23 @@ const title = computed(() => {
               </p>
               <p v-else-if="detectedEach.more" class="tt-note">{{ t('structure.noneYet') }}</p>
               <p v-else class="error-text" role="alert">{{ t('structure.eachNothing', { files: formatCount(detectedEach.checked) }) }}</p>
-              <div v-for="(g, gi) in detectedEach.groups.slice(0, SHAPES_SHOWN)" :key="gi" class="tt-shape">
+              <p v-if="detectedEach.found && structure.mode === 'keep'" class="tt-note">{{ t('structure.pickEach') }}</p>
+              <div v-for="g in detectedEach.groups.slice(0, shownGroups)" :key="shapeKey(g)" class="tt-shape">
                 <p class="tt-shape-head">
                   <strong>{{ t('structure.eachGroup', { sep: sepName(g.separator), n: g.columns }) }}</strong>
                   <span>{{ t('structure.eachFiles', { n: formatCount(g.files), pct: pct(g.share) }) }}</span>
                 </p>
-                <div class="table-wrap">
-                  <table class="table tt-sample">
-                    <thead><tr><th v-for="(type, i) in g.types" :key="i">{{ t('structure.column', { n: i + 1 }) }} · {{ t(`structure.type.${type}` as Key) }}</th></tr></thead>
-                    <tbody><tr v-for="(row, r) in g.samples.slice(0, 2)" :key="r"><td v-for="(cell, i) in row" :key="i" class="ellipsis">{{ cell }}</td></tr></tbody>
-                  </table>
-                </div>
+                <StructureSample :types="g.types" :samples="g.samples.slice(0, 2)"
+                  :selected="structure.mode === 'keep' ? pickedFor(g) ?? g.types.map((_, i) => i + 1) : undefined"
+                  @change="setGroupColumns(g, $event)" />
                 <p class="tt-note">{{ t('structure.eachNames', { names: g.names.map(baseName).join(t('byLength.comma')) }) }}</p>
               </div>
-              <p v-if="detectedEach.groups.length > SHAPES_SHOWN" class="tt-note">
-                {{ t('structure.eachOthers', { list: detectedEach.groups.slice(SHAPES_SHOWN).map((g) => t('structure.eachOther', { sep: sepName(g.separator), n: g.columns, files: formatCount(g.files) })).join(t('byLength.comma')) }) }}
-              </p>
+              <div v-if="detectedEach.groups.length > shownGroups" class="tt-row">
+                <button type="button" class="btn btn-sm" @click="shownGroups += SHAPES_SHOWN">
+                  {{ t('structure.showMore', { n: Math.min(SHAPES_SHOWN, detectedEach.groups.length - shownGroups) }) }}
+                </button>
+                <p class="tt-note">{{ t('structure.eachOthers', { list: detectedEach.groups.slice(shownGroups).map((g) => t('structure.eachOther', { sep: sepName(g.separator), n: g.columns, files: formatCount(g.files) })).join(t('byLength.comma')) }) }}</p>
+              </div>
               <p v-if="detectedEach.more" class="tt-note">{{ t('structure.eachMore', { n: formatCount(detectedEach.checked) }) }}</p>
             </template>
             <template v-else-if="detected">
@@ -923,17 +944,8 @@ const title = computed(() => {
                 {{ t('structure.others', { n: detected.others, names: detected.other_names.map(baseName).join(t('byLength.comma')) }) }}
                 <button v-if="!single" type="button" class="btn btn-sm" @click="structure.how = 'each'">{{ t('structure.othersSwitch') }}</button>
               </div>
-              <div v-if="detected.samples.length" class="table-wrap">
-                <table class="table tt-sample">
-                  <thead><tr><th v-for="(type, i) in detected.types" :key="i">
-                    <label v-if="pickColumns" class="tt-pick">
-                      <input type="checkbox" :checked="outColumns.includes(i + 1)" :disabled="outColumns.length === 1 && outColumns[0] === i + 1" @change="toggleColumn(i + 1)" />{{ t('structure.column', { n: i + 1 }) }} · {{ t(`structure.type.${type}` as Key) }}
-                    </label>
-                    <template v-else>{{ t('structure.column', { n: i + 1 }) }} · {{ t(`structure.type.${type}` as Key) }}</template>
-                  </th></tr></thead>
-                  <tbody><tr v-for="(row, r) in detected.samples" :key="r"><td v-for="(cell, i) in row" :key="i" class="ellipsis" :class="{ 'tt-off': pickColumns && !outColumns.includes(i + 1) }">{{ cell }}</td></tr></tbody>
-                </table>
-              </div>
+              <StructureSample v-if="detected.samples.length" :types="detected.types" :samples="detected.samples"
+                :selected="pickColumns ? outColumns : undefined" @change="setColumns" />
               <p v-if="pickColumns" class="tt-note">{{ t('structure.pickHint') }}</p>
               <p v-if="detected.separator === ':'" class="tt-note">{{ t('structure.colonUrl') }}</p>
             </template>
@@ -960,7 +972,7 @@ const title = computed(() => {
               <label class="tt-check"><input v-model="structure.typed" type="checkbox" /><span>{{ t('structure.typedEach') }}<small>{{ t('structure.typedEachHint') }}</small></span></label>
               <label class="option-row"><input v-model="structure.dedupe" type="checkbox" />{{ t('merge.dedupe') }}</label>
             </section>
-            <OutputOptions id="tt-st" :matched-only="separating" :form="structure" :single="single?.name ?? null" :sample="sample" :suffix="t('structure.suffix')" drops :columns="false" />
+            <OutputOptions id="tt-st" :matched-only="separating" :form="structure" :single="single?.name ?? null" :sample="sample" :suffix="t('structure.suffix')" drops :columns="!!groupPicks.length" />
           </template>
           <template v-else-if="!eachMode && detected?.found">
             <section class="tt-group">

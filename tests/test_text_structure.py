@@ -278,6 +278,72 @@ def test_merge_each_file_by_its_own_structure(client, db, settings, box):
     assert ["m/d_words.txt", "no_structure"] in r["skipped"]
 
 
+@pytest.mark.parametrize("each", [False, True])
+def test_picks_follow_the_format_across_files(client, db, settings, box, each):
+    c, loc = client
+    folder = box / "m"
+    folder.mkdir()
+    files = {
+        "a": "docs.example.org|red|spring\nnews.example.org|blue|fall\njunk\n",
+        "b": "art.example.org|green|summer\nshop.example.org|brown|winter\n",
+        "c": "red|spring\nblue|fall\n",
+        "d": "oak,green,tree\nfern,red,plant\n",
+        "e": "https://example.org:8443/path:green:tree\nhttps://example.org/news:red:plant\n",
+    }
+    for name, data in files.items():
+        (folder / f"{name}.txt").write_text(data)
+    preview = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["m"], "each": True}).json()
+    group = next(g for g in preview["groups"] if g["separator"] == "|" and g["columns"] == 3)
+    assert group["types"] == ["address", "text", "text"] and group["files"] == 2
+    picks = [{"separator": "|", "columns": 3, "fields": [1, 3]},
+             {"separator": "|", "columns": 2, "fields": [2]},
+             {"separator": ":", "columns": 3, "fields": [3, 1]}]
+    job = _job(c, db, settings, loc, "merge", each=each, **_each_body(picks=picks))
+    assert job["state"] == "succeeded", job
+    expected = {
+        "a": "docs.example.org|spring\nnews.example.org|fall\n",
+        "b": "art.example.org|summer\nshop.example.org|winter\n",
+        "c": "spring\nfall\n",
+        "d": files["d"],  # the same column count with a different separator
+        "e": "tree:https://example.org:8443/path\nplant:https://example.org/news\n",
+    }
+    if each:
+        for name, output in expected.items():
+            assert (folder / f"{name} (tidy).txt").read_text() == output
+    else:
+        assert (folder / "all.txt").read_text() == "".join(expected.values())
+    for name, data in files.items():
+        assert (folder / f"{name}.txt").read_text() == data
+
+
+def test_picks_are_applied_after_type_checks_and_before_rejoining_and_deduping(client, db, settings, box):
+    c, loc = client
+    (box / "m").mkdir()
+    lines = [f"item|{n}#|#{n}#|#tree" for n in range(15)]
+    (box / "m/input.txt").write_text("\n".join([*lines, "bad#|#oops#|#invalid", "item|1#|#21#|#tree"]) + "\n")
+    picks = [{"separator": "#|#", "columns": 3, "fields": [1, 3]}]
+    body = _each_body(separator="#|#", out="|", typed=True, picks=picks)
+    body["dedupe"] = True
+    job = _job(c, db, settings, loc, "merge", **body)
+    assert job["state"] == "succeeded", job
+    assert (box / "m/all.txt").read_text().splitlines() == [f"item|{n}|tree" for n in range(15)]
+    assert job["result"]["structure"] == 1 and job["result"]["duplicates"] == 1
+
+
+def test_invalid_format_picks_are_rejected_before_queueing(client):
+    c, loc = client
+    pick = {"separator": "|", "columns": 3, "fields": [1, 3]}
+    invalid = [{"each": True, "picks": [{**pick, "fields": fields}]}
+               for fields in ([], [0], [4], [-1], [1, 1], [True], [1.5])]
+    invalid.extend([{"each": True, "picks": [pick, pick]},
+                    {"each": True, "picks": [pick], "mode": "drop"},
+                    {"each": True, "picks": [pick], "separator": ","},
+                    {"each": False, "separator": "|", "columns": 3, "picks": [pick]}])
+    for spec in invalid:
+        r = c.post(f"/api/locations/{loc}/text/merge", json=_each_body(**spec))
+        assert r.status_code in (400, 422), spec
+
+
 def test_merge_each_with_one_separator_written(client, db, settings, box):
     c, loc = client
     _mixed(box)
