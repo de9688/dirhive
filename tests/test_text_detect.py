@@ -90,6 +90,39 @@ def test_the_separator_inside_a_column_does_not_win():
     assert _find([f"root{i}:x:{i}:0::/root:/bin/sh" for i in range(200)]) == (True, ":", 7)
 
 
+def test_a_pipe_column_is_not_misread_as_a_separator_after_a_double_pipe_in_a_value():
+    # Some URL values contain "||", so the true pipe separator has fewer consistent rows
+    # than a space split, which leaves the actual pipe as a useless middle column.
+    rows = [f"android://device{i} | https://t.me/Crane_{i}" if i % 5 else
+            f"android://device{i} | https://t.me/Crane_{i}||backup" for i in range(100)]
+    assert _find(rows) == (True, "|", 2)
+
+
+def test_a_standalone_pipe_column_is_removed_from_plain_text_rows():
+    rows = [f"device-{i} | channel-{i}" if i % 5 else f"device-{i} | channel||backup-{i}" for i in range(100)]
+    assert _find(rows) == (True, "|", 2)
+
+
+def test_detect_each_groups_pipe_records_when_values_contain_double_pipes(client, box):
+    c, loc = client
+    (box / "pipes").mkdir()
+    for file_no in range(6):
+        rows = [f"android://device{file_no}-{i} | https://t.me/Crane_{i}" if i % 5 else
+                f"android://device{file_no}-{i} | https://t.me/Crane_{i}||backup" for i in range(100)]
+        (box / "pipes" / f"{file_no}.txt").write_text("\n".join(rows) + "\n")
+    response = c.post(f"/api/locations/{loc}/text/detect", json={"paths": ["pipes"], "each": True})
+    assert response.status_code == 200, response.text
+    found = response.json()
+    assert found["found"] and found["groups"][0]["separator"] == "|"
+    assert found["groups"][0]["columns"] == 2 and found["groups"][0]["files"] == 6
+
+
+def test_space_separator_stays_two_columns_with_colons_in_credentials():
+    rows = [f"https://www.dropbox.com/forgot_{i} dropbox:token:{i}" if i % 3 else
+            f"https://1-king-{i}.online/:user{i} pass{i}" for i in range(100)]
+    assert _find(rows) == (True, " ", 2)
+
+
 def test_every_file_is_looked_at(client, box):
     c, loc = client
     (box / "m").mkdir()

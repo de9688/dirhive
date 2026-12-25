@@ -51,6 +51,7 @@ import io
 import os
 import re
 import shutil
+from collections import Counter
 
 from . import textmerge as tm
 from . import textparallel
@@ -1322,7 +1323,32 @@ def _separators(lines: list[str]) -> list[str]:
     return tried
 
 
-def _best(tried: list[dict]) -> dict | None:
+def _column_types(lines: list[str], shape: dict) -> list[str]:
+    columns, separator = shape["columns"], shape["separator"]
+    fitting = [row for row in (tm.split_fields(line, separator) for line in lines)
+               if len(row) == columns and any(row)]
+    typed = spread(fitting, _TYPE_ROWS)
+    return [guess_type([row[i] for row in typed]) for i in range(columns)]
+
+
+def _marker_values(lines: list[str], shape: dict) -> set[str]:
+    """Separator tokens repeatedly found by themselves as a column value."""
+    columns, separator = shape["columns"], shape["separator"]
+    markers = {marker.strip() for marker in (*DETECT_SEPARATORS, *_CLEAR, *_LAST_SEPARATORS) if marker.strip()}
+    fitting = [row for row in (tm.split_fields(line, separator) for line in lines)
+               if len(row) == columns and any(row)]
+    if not fitting:
+        return set()
+    found = set()
+    for i in range(columns):
+        values = [row[i].strip() for row in fitting]
+        common, count = Counter(values).most_common(1)[0]
+        if common in markers and count >= 0.8 * len(values):
+            found.add(common)
+    return found
+
+
+def _best(tried: list[dict], lines: list[str] | None = None) -> dict | None:
     if not tried:
         return None
     top = max(t["share"] for t in tried)
@@ -1331,18 +1357,40 @@ def _best(tried: list[dict]) -> dict | None:
         near = [t for t in near if t["separator"] != " "]
     # Of the separators about as good as the best, the one giving the most columns
     # ("https://a.com|user|pw" has one ":" in every line too, but "|" gives 3 columns).
-    return max(near, key=lambda t: (t["columns"], t["share"]))
+    best = max(near, key=lambda t: (t["columns"], t["share"]))
+    if lines is None:
+        return best
+    markers = _marker_values(lines, best)
+    if not markers:
+        return best
+    # A space split of "left | right" creates a column containing only "|". If the pipe is
+    # also part of some values, its match share can be lower than the space split. In that
+    # case prefer the pipe split when it still matches most rows.
+    alternatives = [t for t in tried if t is not best and t["share"] >= DETECT_SHARE
+                    and not _marker_values(lines, t)]
+    exact = [t for t in alternatives if t["separator"] in markers]
+    if exact:
+        return max(exact, key=lambda t: (t["share"], t["columns"]))
+    # Otherwise prefer a plausible typed split that removes the standalone marker column.
+    best_types = _column_types(lines, best)
+    best_rate = sum(t != "text" for t in best_types) / len(best_types)
+    scored = []
+    for shape in alternatives:
+        types = _column_types(lines, shape)
+        rate = sum(t != "text" for t in types) / len(types)
+        if rate > best_rate:
+            scored.append(((rate, sum(t != "text" for t in types), shape["share"], shape["columns"]), shape))
+    return max(scored, key=lambda item: item[0])[1] if scored else best
 
 
 def _judged(lines: list[str], shape: dict, last: bool = False) -> dict:
     """``shape`` with its columns' types, some lines split up, and whether it counts as found
     by itself: enough lines have it, and more must when it might be ordinary text."""
     separator, columns = shape["separator"], shape["columns"]
+    # The types and the examples come from all over the lines too, not only their start.
     fitting = [row for row in (tm.split_fields(line, separator) for line in lines)
                if len(row) == columns and any(row)]
-    # The types and the examples come from all over the lines too, not only their start.
-    typed = spread(fitting, _TYPE_ROWS)
-    types = [guess_type([row[i] for row in typed]) for i in range(columns)]
+    types = _column_types(lines, shape)
     plain = all(t == "text" for t in types)
     if last:
         needed = 2.0 if plain else DETECT_SHARE_TEXT
@@ -1359,7 +1407,7 @@ def _find(lines: list[str]) -> tuple[dict | None, list[dict]]:
     """The structure of ``lines`` found by itself (_judged; None when no separator is in
     them), and all that were tried."""
     tried = [t for t in (_shape(lines, sep) for sep in _separators(lines)) if t["matching"]]
-    best = _best(tried)
+    best = _best(tried, lines)
     judged = _judged(lines, best) if best else None
     if judged and judged["found"]:
         return judged, tried
