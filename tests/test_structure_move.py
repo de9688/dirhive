@@ -107,16 +107,71 @@ def test_move_preserves_paths_and_never_reuses_a_folder(client, db, settings, bo
             assert len(c.get(f"/api/locations/{loc}/entries", params={"path": path}).json()["items"]) == count
 
 
-def test_fixed_structure_moves_other_shapes_not_individual_bad_lines(client, db, settings, box):
+@pytest.mark.parametrize("parent", ["", "待分类/本周", "input/other"])
+def test_unmatched_parent_only_changes_where_the_new_folder_is_created(client, db, settings, box, parent):
+    c, loc = client
+    source = _inputs(box)
+    (source / "notes").mkdir()
+    (source / "notes/note0.txt").write_bytes(PLAIN)
+    existing = box / parent / "结构不一致"
+    existing.mkdir(parents=True)
+    (existing / "keep.bin").write_bytes(b"safe")
+    spec = {**MOVE, "unmatched_folder": "结构不一致", "unmatched_parent": parent}
+    job = _job(c, db, settings, loc, "merge", **_body(structure=spec))
+    assert job["state"] == "succeeded", job
+    target = box / parent / "结构不一致 (2)"
+    assert job["result"]["unmatched_folder"] == target.relative_to(box).as_posix()
+    assert job["result"]["moved_count"] == 2
+    assert (target / "note0.txt").read_bytes() == PLAIN + b"0"
+    assert (target / "notes/note0.txt").read_bytes() == PLAIN
+    assert (existing / "keep.bin").read_bytes() == b"safe"
+    assert not (source / "结构不一致").exists()
+    assert (source / "out.txt").read_text() == "pear|10\napple|20\n"
+    assert not (box / parent / "out.txt").exists()
+
+
+def test_invalid_unmatched_parent_is_rejected_before_queueing(client, box):
+    c, loc = client
+    _inputs(box)
+    (box / "link").symlink_to(box.parent, target_is_directory=True)
+    for parent in ("../outside", "/absolute", ".dirhive/trash", "input/a.txt", "link", "missing"):
+        body = _body(structure={**MOVE, "unmatched_parent": parent})
+        assert c.post(f"/api/locations/{loc}/text/merge", json=body).status_code in (400, 404), parent
+    body = _body(structure={"each": True, "unmatched_parent": ""})
+    assert c.post(f"/api/locations/{loc}/text/merge", json=body).status_code in (400, 422)
+
+
+def test_unmatched_parent_gone_after_queueing_never_falls_back(client, db, settings, box):
+    c, loc = client
+    source = _inputs(box)
+    target = box / "elsewhere"
+    target.mkdir()
+    body = _body(structure={**MOVE, "unmatched_parent": "elsewhere"}, each=True, each_mode="replace")
+    job_id = c.post(f"/api/locations/{loc}/text/merge", json=body).json()["id"]
+    target.rmdir()
+    Worker(db, settings).run_until_idle()
+    job = c.get(f"/api/jobs/{job_id}").json()
+    assert job["state"] == "failed" and job["result"]["error"]["code"] == "not_found", job
+    assert (source / "a.txt").read_text() == GOOD
+    assert (source / "note0.txt").read_bytes() == PLAIN + b"0"
+    assert not target.exists() and not (source / "未识别结构").exists()
+
+
+@pytest.mark.parametrize("parent", [None, "elsewhere"])
+def test_fixed_structure_moves_other_shapes_not_individual_bad_lines(client, db, settings, box, parent):
     c, loc = client
     folder = _inputs(box)
     (folder / "b.txt").write_text("one:1\ntwo:2\n")
     (folder / "c.txt").write_text("one|1|two\ntwo|2|three\n")
     spec = {"separator": "|", "columns": 2, "unmatched_folder": "other"}
+    if parent is not None:
+        (box / parent).mkdir()
+        spec["unmatched_parent"] = parent
     job = _job(c, db, settings, loc, "merge", **_body(structure=spec))
     assert job["state"] == "succeeded", job
     assert job["result"]["moved_count"] == 3
-    assert sorted(p.name for p in (folder / "other").iterdir()) == ["b.txt", "c.txt", "note0.txt"]
+    target = box / (parent or "input") / "other"
+    assert sorted(p.name for p in target.iterdir()) == ["b.txt", "c.txt", "note0.txt"]
     assert (folder / "out.txt").read_text() == "pear|10\napple|20\n"
     assert (folder / "a.txt").read_text() == GOOD
 

@@ -64,10 +64,12 @@ def _plan(ctx: JobContext, location: Location, adapter: StorageAdapter, params: 
     plan = {"files": kept, "skipped": skipped, "shapes": shapes, "unmatched": unmatched, "originals": originals}
     if unmatched:
         ctx.check()
-        # Use one common base, even if the caller chose a destination outside the input tree.
+        # Keep the same relative paths even when the new folder goes elsewhere.
         prefix = dest + "/" if dest and all(p.startswith(dest + "/") for p in unmatched) else ""
-        name = free_name(adapter, dest, params["structure"]["unmatched_folder"], True)
-        folder = adapter.mkdir(join(dest, name))
+        chosen = params["structure"].get("unmatched_parent")
+        parent = dest if chosen is None else tm.folder_of(adapter, chosen)
+        name = free_name(adapter, parent, params["structure"]["unmatched_folder"], True)
+        folder = adapter.mkdir(join(parent, name))
         tm.created(ctx, location, folder)
         plan.update(folder=folder.path, prefix=prefix, folder_id=[folder.dev, folder.inode])
     return plan

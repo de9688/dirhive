@@ -3,16 +3,18 @@
      split one file, compare two sets of lines, join two files by a column, add new lines to
      a master file, count lines or the values of a column. -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { words } from '../archiveRules'
-import { formatCount, formatSize } from '../format'
+import { formatCount, formatSize, joinPath } from '../format'
 import { errorText, t, type Key } from '../i18n'
 import { FINISHED, followJob, jobError, jobProgress } from '../jobs'
 import { notify } from '../toast'
 import type { Entry, Job, StatsResult } from '../types'
 import { byLengthBody, byLengthProblem, lengthOf } from '../byLength'
 import ColumnPicker, { type Columns } from './ColumnPicker.vue'
+import FolderPicker from './FolderPicker.vue'
+import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import OutputOptions from './OutputOptions.vue'
 
@@ -209,6 +211,20 @@ const moveChoice = computed({
 })
 const separating = computed(() => canSeparate.value && moveChoice.value)
 const unmatchedFolder = computed(() => structure.unmatchedFolder.trim())
+// The chosen location belongs to this selection and must never be restored from a preset.
+const unmatchedParent = ref(props.folder)
+const unmatchedPath = computed(() => '/' + joinPath(unmatchedParent.value, unmatchedFolder.value))
+const pickingParent = ref(false)
+const pickerButton = ref<HTMLButtonElement | null>(null)
+async function chooseParent(path: string) {
+  unmatchedParent.value = path
+}
+async function closePicker() {
+  pickingParent.value = false
+  await nextTick()
+  pickerButton.value?.focus()
+}
+
 /** The separator the lines kept are written with ('' keeps each file's own). */
 const outSeparator = computed(() => (structure.outSep === 'custom' ? structure.customOut : structure.outSep))
 const SHAPES_SHOWN = 5 // structures shown with their lines; the others in one sentence
@@ -341,7 +357,7 @@ function structureBody(): Record<string, unknown> {
     paths: props.entries.map((e) => e.path), dest: props.folder, name: structure.name.trim(), recursive: merge.recursive,
     extensions: exts.length ? exts : ['txt'], dedupe: structure.dedupe,
   }
-  const move = separating.value ? { unmatched_folder: unmatchedFolder.value } : {}
+  const move = separating.value ? { unmatched_folder: unmatchedFolder.value, unmatched_parent: unmatchedParent.value } : {}
   if (eachMode.value) {
     const sep = structureSep.value
     const out = structure.mode === 'keep' ? outSeparator.value : ''
@@ -443,7 +459,7 @@ const blocked = computed(() => {
   return byLengthProblem(merge) && t('blocked.length')
 })
 const canStart = computed(() => {
-  if (busy.value || blocked.value) return false
+  if (busy.value || blocked.value || pickingParent.value) return false
   if (tool.value === 'structure') {
     return !detecting.value && structureFound.value
   }
@@ -606,7 +622,7 @@ const title = computed(() => {
 </script>
 
 <template>
-  <Modal :title="title" wide @close="emit('close')">
+  <Modal :title="title" wide :inert="pickingParent" @close="!pickingParent && emit('close')">
     <div class="stack">
       <div class="segmented tt-tabs" role="tablist">
         <button v-for="k in tools" :key="k" type="button" class="btn btn-sm" :class="{ active: tool === k }" role="tab" :aria-selected="tool === k" @click="tool = k; error = ''; presetId = 0; naming = false">
@@ -845,6 +861,25 @@ const title = computed(() => {
               </div>
             </div>
             <p class="tt-note">{{ t('structure.manualHint') }}</p>
+            <div v-if="canSeparate" class="tt-separate">
+              <p v-if="eachMode && detectedEach?.none" class="tt-mismatch">
+                {{ t('structure.eachNone', { n: formatCount(detectedEach.none), names: detectedEach.none_names.map(baseName).join(t('byLength.comma')) }) }}
+              </p>
+              <label class="tt-check">
+                <input id="tt-st-move" v-model="moveChoice" type="checkbox" />
+                <span>{{ t(eachMode ? 'structure.moveNone' : 'structure.moveDifferent') }}
+                  <small v-if="!eachMode">{{ t('structure.moveCriteria') }}</small>
+                  <small v-else-if="!moveChoice">{{ t('structure.leaveNone') }}</small>
+                </span>
+              </label>
+              <div v-if="separating" class="tt-sub">
+                <div class="tt-opt">
+                  <label for="tt-st-folder">{{ t('structure.newFolder') }}</label>
+                  <input id="tt-st-folder" v-model="structure.unmatchedFolder" class="input" maxlength="255" autocomplete="off" spellcheck="false" />
+                </div>
+                <p class="tt-note">{{ t('structure.moveHint', { parent: '/' + unmatchedParent }) }}</p>
+              </div>
+            </div>
             <div v-if="detectError" class="error-text" role="alert">{{ detectError }}</div>
             <template v-else-if="eachMode && detectedEach">
               <p v-if="detectedEach.found" class="tt-found">
@@ -902,25 +937,6 @@ const title = computed(() => {
               <p v-if="pickColumns" class="tt-note">{{ t('structure.pickHint') }}</p>
               <p v-if="detected.separator === ':'" class="tt-note">{{ t('structure.colonUrl') }}</p>
             </template>
-            <div v-if="canSeparate" class="tt-separate">
-              <p v-if="eachMode && detectedEach?.none" class="tt-mismatch">
-                {{ t('structure.eachNone', { n: formatCount(detectedEach.none), names: detectedEach.none_names.map(baseName).join(t('byLength.comma')) }) }}
-              </p>
-              <label class="tt-check">
-                <input id="tt-st-move" v-model="moveChoice" type="checkbox" />
-                <span>{{ t(eachMode ? 'structure.moveNone' : 'structure.moveDifferent') }}
-                  <small v-if="!eachMode">{{ t('structure.moveCriteria') }}</small>
-                  <small v-else-if="!moveChoice">{{ t('structure.leaveNone') }}</small>
-                </span>
-              </label>
-              <div v-if="separating" class="tt-sub">
-                <div class="tt-opt">
-                  <label for="tt-st-folder">{{ t('structure.newFolder') }}</label>
-                  <input id="tt-st-folder" v-model="structure.unmatchedFolder" class="input" maxlength="255" autocomplete="off" spellcheck="false" />
-                </div>
-                <p class="tt-note">{{ t('structure.moveHint') }}</p>
-              </div>
-            </div>
           </section>
           <template v-if="eachMode && structureFound">
             <section class="tt-group">
@@ -1132,11 +1148,28 @@ const title = computed(() => {
       </form>
     </div>
     <template #footer>
-      <span v-if="blocked" class="tt-blocked" role="status">{{ blocked }}</span>
-      <button class="btn" type="button" @click="emit('close')">{{ t(tool === 'stats' && statsResult ? 'common.close' : 'common.cancel') }}</button>
-      <button class="btn btn-primary" type="submit" form="text-tools-form" :disabled="!canStart">
-        {{ t(tool === 'stats' ? (statsResult ? 'stats.again' : 'stats.start') : tool === 'structure' && separating ? 'structure.moveStart' : 'merge.start') }}
-      </button>
+      <div class="tt-row tt-actions">
+        <span v-if="blocked" class="tt-blocked" role="status">{{ blocked }}</span>
+        <span v-else-if="tool === 'structure' && separating" class="tt-target ellipsis" role="status" :title="unmatchedPath">
+          {{ t('structure.moveTo', { path: unmatchedPath }) }}
+        </span>
+        <button class="btn" type="button" @click="emit('close')">{{ t(tool === 'stats' && statsResult ? 'common.close' : 'common.cancel') }}</button>
+        <button v-if="tool === 'structure' && separating" ref="pickerButton" type="button" class="btn" aria-haspopup="dialog" :disabled="busy || detecting" @click="pickingParent = true">
+          <Icon name="folder" :size="16" />{{ t('structure.chooseParent') }}
+        </button>
+        <button class="btn btn-primary" type="submit" form="text-tools-form" :disabled="!canStart">
+          {{ t(tool === 'stats' ? (statsResult ? 'stats.again' : 'stats.start') : tool === 'structure' && separating ? 'structure.moveStart' : 'merge.start') }}
+        </button>
+      </div>
     </template>
   </Modal>
+  <FolderPicker
+    v-if="pickingParent"
+    mode="select"
+    :location-id="locationId"
+    :start="unmatchedParent"
+    :paths="[]"
+    :action="chooseParent"
+    @close="closePicker"
+  />
 </template>
