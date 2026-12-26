@@ -36,10 +36,14 @@ class Database:
                 # An empty file is an empty database; made here so that only we can read it
                 # (SQLite gives its journal files the same permissions).
                 os.close(os.open(database, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            # As many connections as PostgreSQL gets below: one for each thread that answers
+            # requests (forty) or runs a job. The default of five and ten more was fewer.
             self.engine = create_engine(
                 self.url,
                 echo=echo,
                 connect_args={"timeout": 30, "check_same_thread": False},
+                pool_size=10,
+                max_overflow=30,
             )
             event.listen(self.engine, "connect", _sqlite_on_connect)
             self.engine.dialect.statement_compiler = _SQLiteCompiler

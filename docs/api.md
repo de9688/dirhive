@@ -40,7 +40,8 @@ Answers are JSON. Errors have one shape, with a stable `code` to act on:
 
 `503` with code `busy` means the server is busy making thumbnails or reading archives: try
 again a little later. `429` (`too_many_attempts`) comes from sign-in after too many failed
-attempts.
+attempts. A request body that is not an upload may be 16 MiB (`413 too_large`); uploads
+are streamed and have their own limit (`DIRHIVE_MAX_UPLOAD_BYTES`).
 
 Paths are always relative to the location's top folder, with `/` between parts and no
 leading slash (`""` is the top folder itself).
@@ -204,8 +205,9 @@ path or its secret.
 
 `scope` is `mine` (jobs the user started) or `all` (every job they can see).
 `POST /channels/{id}/test` sends a test message at once and answers `502 delivery_failed`
-with the reason when it does not go; `GET /channels/{id}/history` lists the latest
-messages and their state. `POST /telegram/chats` with `bot_token` (or the `channel_id` of a
+with the reason when it does not go (a webhook has 30 seconds to take it), and `429
+test_in_progress` while another test of the same user is on its way;
+`GET /channels/{id}/history` lists the latest messages and their state. `POST /telegram/chats` with `bot_token` (or the `channel_id` of a
 saved channel) lists the chats that wrote to the bot lately, to find the chat ID.
 
 A webhook gets a `POST` with this JSON (with `"format": "slack"`, only `{"text": ...}`):
@@ -347,6 +349,11 @@ left something out (a link, an unsafe name, an entry 7-Zip reported an error for
 an archive inside it that `nested` extracted): `source_kept` is then true. Entries left out on purpose (`skip_junk`, rules, `entries`) do
 not count. A disk that fills up while extracting fails the job with `not_enough_space`;
 nothing of what was written is kept.
+
+An archive may have 100,000 entries (`too_many_entries`) and make 100,000 folders, every
+level of every path counted once and the archives inside it (`nested`) included
+(`too_many_folders`; an archive inside that would pass the limit is skipped). An archive
+split into more than 200 volumes is not opened (`too_many_volumes`).
 
 `archive/clean` needs at least one rule (`400 no_rules`). zip and tar archives are copied
 entry by entry without what the rules choose (zip names are then stored as UTF-8, tar
@@ -500,7 +507,8 @@ Files are read in the order given, a folder's files (`extensions`, default `["tx
 `["*"]` for all; `recursive`, default true) sorted by path. Each is decoded on its own:
 UTF-16 (with a byte order mark, or without one when every other byte shows it), otherwise
 UTF-8 or GB18030, whichever most lines of its start, middle and end are in, and a line that
-is not in it is read in the other. Files that look binary are
+is not in it is read in the other. A file with a line of more than 64 MiB is not read as
+lines of text: the job fails with `long_line` (with `each`, the file is skipped). Files that look binary are
 skipped and listed in the result; a few zero bytes in a text do not make it so, and stay in its lines. The result is a new UTF-8 file in `dest` (default: the
 folder of the first path) with `newline` `lf` (default) or `crlf`; a taken name gets a
 number and nothing is replaced. `dedupe` (default true) keeps the first copy of each line,
@@ -531,6 +539,9 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
   them is dropped (`no_column` in the result).
 - `replace`: up to 20 replacements, done one after the other; plain text unless `regex`
   (Python syntax; `\1` in `to` refers to a group). `replaced` counts the changed lines.
+  An expression (here, in `filter` or in `check`) that takes more than about ten seconds
+  of processor time on one line fails the job with `slow_pattern`: some expressions, such
+  as `(a+)+$`, take longer than anyone would wait on a line they almost match.
 - `filter`: `keep` only the lines containing one of `words`, or `drop` them (`filtered`).
 - `structure`: `{"separator", "columns", "mode", "types"}`: a line has the structure when
   it splits into exactly `columns` columns of `separator` (and, with `types`, a list of a

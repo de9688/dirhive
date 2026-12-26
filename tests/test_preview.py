@@ -7,12 +7,13 @@ import io
 import os
 import shutil
 import sys
+import threading
 import time
 
 import pytest
 from fastapi.testclient import TestClient
 
-from dirhive import limits, maintenance
+from dirhive import limits, maintenance, preview
 from dirhive.api import create_app
 from dirhive.jobs import Worker
 from dirhive.preview import preview_kind, read_text
@@ -150,6 +151,84 @@ def test_image_thumbnails_are_made_once_and_cached(client, settings):
     assert c.get(f"/api/locations/{loc}/thumb", params={"path": "pics/red.png"}).content == r.content
     assert len(list((settings.data_dir / "thumbs" / str(loc)).rglob("*.webp"))) == 2
     assert cached[0].stat().st_mtime_ns == before
+
+
+def test_thumbnails_waiting_to_be_made_take_no_thread_that_answers_requests(client, media, monkeypatch):
+    """A folder of pictures asks for dozens at once, and two are made at a time: the rest
+    waited on the threads that answer every request, and nothing else was answered."""
+    c, loc = client
+    for i in range(60):
+        (media / "pics" / f"p{i}.png").write_bytes(b"a picture that takes a while %d" % i)
+    making, go, made = threading.Semaphore(0), threading.Event(), []
+
+    def slow(settings, source, fd):
+        made.append(fd)
+        making.release()
+        go.wait(20)
+        raise preview.NoThumbnail
+
+    monkeypatch.setattr(preview, "_make", slow)
+    answers: list[int] = []
+
+    def thumb(i: int) -> None:
+        answers.append(c.get(f"/api/locations/{loc}/thumb", params={"path": f"pics/p{i}.png"}).status_code)
+
+    threads = [threading.Thread(target=thumb, args=(i,)) for i in range(60)]
+    for t in threads:
+        t.start()
+    try:
+        assert making.acquire(timeout=10) and making.acquire(timeout=10)  # two are being made
+        time.sleep(0.5)  # the others have asked by now
+        other = threading.Thread(target=lambda: answers.append(c.get("/api/health").status_code))
+        other.start()
+        other.join(timeout=5)
+        assert not other.is_alive() and answers == [200]
+        assert len(made) == 2
+    finally:
+        go.set()
+        for t in threads:
+            t.join(timeout=30)
+    assert answers == [200] + [404] * 60
+
+
+def test_a_thumbnail_nobody_waits_for_any_longer_is_not_made(client, media, monkeypatch):
+    c, loc = client
+    for i in range(6):
+        (media / "pics" / f"q{i}.png").write_bytes(b"another picture %d" % i)
+    go, made = threading.Event(), []
+
+    def slow(settings, source, fd):
+        made.append(fd)
+        go.wait(20)
+        raise preview.NoThumbnail
+
+    monkeypatch.setattr(preview, "_make", slow)
+    monkeypatch.setattr(preview, "THUMB_WAIT", 0.3)
+    monkeypatch.setattr(preview, "THUMB_QUEUE", 5)
+    answers: list[tuple[int, str]] = []
+
+    def thumb(i: int) -> None:
+        r = c.get(f"/api/locations/{loc}/thumb", params={"path": f"pics/q{i}.png"})
+        answers.append((r.status_code, r.json()["error"]["code"]))
+
+    threads = [threading.Thread(target=thumb, args=(i,)) for i in range(5)]
+    try:
+        for t in threads:
+            t.start()
+        while len(made) < 2 or preview._asked < 5:
+            time.sleep(0.01)
+        began = time.monotonic()
+        thumb(5)  # five are waiting: the sixth is told at once
+        assert answers == [(503, "busy")] and time.monotonic() - began < 0.25
+        for t in threads:
+            t.join(timeout=10)
+        assert answers == [(503, "busy")] * 6  # none waited longer than it was willing to
+    finally:
+        go.set()
+    deadline = time.monotonic() + 10
+    while preview._asked and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert preview._asked == 0 and len(made) == 2  # the three that only waited were dropped
 
 
 def test_a_changed_file_gets_a_new_thumbnail(client, media):

@@ -52,6 +52,61 @@ upgrades the database).
   and changes nothing (`accept_empty`, or `dirhive index --accept-empty`, for a folder
   that really is new and empty), and the trash list is kept.
 
+### Fixes: requests and jobs that could hang or take the server down
+
+- A regular expression in a text job (`replace`, `filter` or `check`) that never finished
+  on some line kept the job running for ever: it could not be cancelled, its lease ran out
+  and it was started again. Steps with an expression of the user's now always run in a
+  helper process, and a line that takes more than about ten seconds of processor time
+  (more for a line of many megabytes) ends the job with `slow_pattern`.
+- A large UTF-16 file whose last two or three bytes followed the last place to cut it made
+  a text job with helper processes loop for ever.
+- Text jobs could take all the memory: comparing and adding to a master file looked at one
+  side only to decide whether to work on disk, removing repeats from more than about 8 GB
+  kept all of one part in memory, and a file without line breaks was read as one line. Both
+  sides count now, parts that come out too large are split again, and a line of more than
+  64 MiB fails the job with `long_line` (with `each`, that file is skipped).
+- Every download in progress kept a database connection until its last byte was sent. A
+  few slow downloads used them all up, and every other request waited and failed. The
+  connection is given back when the answer begins.
+- A webhook that answered a byte at a time kept the request that tested it, or the worker
+  that sent it, busy without end: each wait was limited, the whole was not. It has 30
+  seconds in all now. One test message per user is sent at a time, four in all
+  (`429 test_in_progress`).
+- Thumbnail requests waited for their turn on the threads that answer every request: a
+  page of pictures, also in a shared folder, kept the whole server from answering for up
+  to 20 seconds. They wait without a thread now, and when 200 are waiting the next is told
+  `503 busy` at once.
+- Opening an archive split into volumes opened every volume before anything else, also to
+  answer from a listing it had kept: two requests for an archive of a thousand volumes
+  used up the files the server may have open. A kept listing opens nothing, requests that
+  wait for their turn have opened nothing yet, and an archive of more than 200 volumes is
+  refused (`too_many_volumes`); such archives could not be read before either.
+- Removing a folder of very many files from the index (moving it to the trash, deleting
+  it, an index run finding it gone) was one statement: for a million entries nothing else
+  could be written to an SQLite database for most of a minute, so sign-ins and uploads
+  failed and jobs lost their leases. The rows are deleted 5,000 at a time.
+- Four things had no limit: a request body that is not an upload (now 16 MiB, `413
+  too_large`; uploads are streamed as before and keep their own limit); the memory a zip
+  download took, about a kilobyte per file until its end (now none per file; the zip file
+  is byte for byte what it was); the listings kept of archives, counted in entries whatever
+  the length of their names (now 256 MiB in all); and the folders an archive makes when it
+  is extracted, every level of every path, which the limit on entries did not see (now
+  100,000 for a job, `too_many_folders`, and they count as space needed).
+- Every sign-in and every share password refused for too many attempts added a row to the
+  audit log, so anyone could make the database as large as they liked. The log keeps the
+  first one refused from an address in the time counted, as WebDAV sign-ins already did.
+  New: `DIRHIVE_AUDIT_DAYS` deletes audit events older than that many days (default `0`:
+  keep them all).
+- When a job's lease ran out while the database could not be reached, the worker that was
+  still running it took it a second time: two threads did the same work at once, and the
+  first never learned that the job was no longer its own. A worker no longer takes a job
+  it still has a thread for.
+- A job that was asked to stop just before its worker was restarted went back to "queued"
+  with the request still on it, where no worker takes it: it stayed there for ever and
+  kept the location's next index run from starting. It is cancelled instead, and jobs
+  already left that way are cancelled when a worker next looks.
+
 ### Locations
 
 - Administrators can browse the server's folders when adding a location

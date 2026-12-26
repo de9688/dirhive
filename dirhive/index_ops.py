@@ -16,7 +16,7 @@ from sqlalchemy import Text, and_, delete, func, literal, or_, select, update
 from sqlalchemy.orm import Session
 
 from . import bookmarks
-from .indexer import _i64
+from .indexer import _i64, remove_below
 from .models import Entry
 from .shares import follow_move
 from .storage.base import EntryInfo
@@ -109,11 +109,15 @@ def record_created(s: Session, location_id: int, info: EntryInfo) -> Entry | Non
 
 
 def record_removed(s: Session, location_id: int, path: str) -> tuple[int, int, int]:
-    """``path`` (and everything under it) is gone. Returns what it had counted for."""
+    """``path`` (and everything under it) is gone. Returns what it had counted for. Under a
+    folder of many entries the rows go a part at a time, each committed with whatever the
+    session had changed before."""
     entry = get_entry(s, location_id, path)
     if entry is None:
         return 0, 0, 0
     totals = totals_of(entry)
+    if entry.kind == "dir":
+        remove_below(s, location_id, path)
     s.execute(delete(Entry).where(_subtree(location_id, path)).execution_options(synchronize_session=False))
     adjust_ancestors(s, location_id, path, *(-t for t in totals))
     s.expire_all()

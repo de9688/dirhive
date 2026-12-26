@@ -54,6 +54,11 @@ log = logging.getLogger("dirhive.archives")
 
 EXTRACT = "extract"
 MAX_ENTRIES = 100_000
+# Folders one extraction makes, with those inside it. An entry makes a folder for every level
+# of its path, which the limit on entries does not see: a few kilobytes of archive named
+# millions of folders, and those take room and index time like files.
+MAX_FOLDERS = 100_000
+_FOLDER_BYTES = 4096  # what a folder takes on disk, at least
 PREVIEW_MAX = {"text": 2 * 1024 * 1024, "image": 50 * 1024 * 1024}
 
 _SPLIT = re.compile(r"^(?P<base>.+\.(?P<fmt>7z|zip|tar|rar))\.(?P<n>\d{3})$", re.I)
@@ -101,6 +106,12 @@ class ArchiveSet:
     @property
     def path(self) -> str:
         return join(self.folder, self.first)
+
+
+# Every volume is opened before 7-Zip is started, and stays open while it runs. The programs
+# that read archives may have 256 files open (limits.py), which was already too few for
+# more volumes than this; and a process has about a thousand in all, for everything it does.
+MAX_VOLUMES = 200
 
 
 def _numbered(names: set[str], pattern: re.Pattern, base: str) -> list[tuple[int, str]]:
@@ -164,6 +175,9 @@ def resolve(adapter: StorageAdapter, path: str, sevenzip: str | None) -> Archive
     if result.engine == "7z" and sevenzip is None:
         raise ArchiveError(path, "opening this archive needs 7-Zip 22 or newer, which this server does not have",
                            "unsupported_archive", 400)
+    if len(result.volumes) > MAX_VOLUMES:
+        raise ArchiveError(path, f"this archive has {len(result.volumes)} volumes; DirHive opens archives of up to "
+                                 f"{MAX_VOLUMES}", "too_many_volumes", 413)
     return result
 
 
@@ -398,6 +412,11 @@ class Listing:
     key: tuple = ()  # the volumes it was read from (inode, size, mtime)
     blocks: dict[str, int] = field(default_factory=dict)  # 7z, RAR: file path -> compressed block
 
+    def weight(self) -> int:
+        """About how many bytes of memory it takes. An entry is some 700 without its name,
+        and a name is as long as whoever made the archive liked."""
+        return 700 * len(self.entries) + sum(sys.getsizeof(e["path"]) for e in self.entries)
+
     def out(self) -> dict:
         files = [e for e in self.entries if e["kind"] == "file"]
         return {"format": self.format, "volumes": self.volumes, "encrypted": self.encrypted,
@@ -406,14 +425,26 @@ class Listing:
                 "encrypted_entries": sum(1 for e in self.entries if e["encrypted"])}
 
 
-# Reading archives takes memory and time: only a few at once, like thumbnails.
+# Reading archives takes memory and time: only a few at once, like thumbnails. Whoever
+# waits for a turn waits on its thread, for a request one of those that answer every
+# request: so only a few wait, with none of the archive's files open yet, and the others
+# are told at once to come back.
 _slots = threading.BoundedSemaphore(2)
+_waiting = threading.BoundedSemaphore(8)
 
 
 @contextlib.contextmanager
 def _slot(path: str):
-    if not _slots.acquire(timeout=20):
-        raise ArchiveError(path, "the server is busy reading other archives; try again in a moment", "busy", 503)
+    if not _slots.acquire(blocking=False):
+        busy = ArchiveError(path, "the server is busy reading other archives; try again in a moment", "busy", 503)
+        if not _waiting.acquire(blocking=False):
+            raise busy
+        try:
+            got = _slots.acquire(timeout=20)
+        finally:
+            _waiting.release()
+        if not got:
+            raise busy
     try:
         yield
     except limits.LimitExceeded as exc:
@@ -471,10 +502,30 @@ def _read_list(opened: _Opened, settings, password: str | None = None) -> Listin
                    blocks=blocks if not truncated else {})
 
 
+def folders_made(entries: list[dict], limit: int) -> int:
+    """How many folders extracting ``entries`` makes, every level of every path counted
+    once. Stops counting when there are more than ``limit``."""
+    from .archive_rules import clean_path
+
+    seen: set[int] = set()  # of their hashes: the paths can be long
+    for entry in entries:
+        folder = clean_path(entry["path"]) or ""
+        if entry["kind"] != "dir":
+            folder = folder.rpartition("/")[0]
+        while folder and hash(folder) not in seen:
+            seen.add(hash(folder))
+            if len(seen) > limit:
+                return len(seen)
+            folder = folder.rpartition("/")[0]
+    return len(seen)
+
+
 # Listings are kept for a few archives, so browsing one does not read it again each time.
-_cache: OrderedDict[tuple, Listing] = OrderedDict()
+# How many is counted in memory, not in entries: 300,000 entries with names of ordinary
+# length come to this much, and so do far fewer with names made long on purpose.
+_cache: OrderedDict[tuple, tuple[Listing, int]] = OrderedDict()  # with its weight
 _cache_lock = threading.Lock()
-_CACHE_ENTRIES = 300_000  # in all the kept listings
+_CACHE_BYTES = 256 * 1024 * 1024  # in all the kept listings
 
 
 def list_archive(settings, location_id: int, adapter: StorageAdapter, path: str,
@@ -482,27 +533,37 @@ def list_archive(settings, location_id: int, adapter: StorageAdapter, path: str,
     """What the archive holds. An archive whose names are encrypted too (7z, RAR) is listed
     only with its password (``encrypted`` otherwise; a wrong one raises wrong_password)."""
     archive = resolve(adapter, path, sevenzip_path(settings))
-    with _Opened(adapter, archive, settings) as opened:
-        key = (location_id, archive.path, opened.key, "")
+
+    def kept(key: tuple) -> Listing | None:
         with _cache_lock:
             if key in _cache:
                 _cache.move_to_end(key)
-                if not (_cache[key].encrypted and password is not None):
-                    return _cache[key]
-        listing = _list(opened, settings)
+                return _cache[key][0]
+        return None
+
+    # A listing that is kept is found by what the volumes are now, without opening one.
+    volumes = [adapter.stat(join(archive.folder, name)) for name in archive.volumes]
+    seen = tuple((v.inode, v.size, v.mtime_ns) for v in volumes)
+    listing = kept((location_id, archive.path, seen, ""))
+    if listing is not None and listing.encrypted and password is not None:
+        listing = kept((location_id, archive.path, seen, _password_key(password)))
+    if listing is not None:
+        return listing
+    with _slot(archive.path), _Opened(adapter, archive, settings) as opened:
+        key = (location_id, archive.path, opened.key, "")
+        listing = kept(key) or _read_list(opened, settings)
         if listing.encrypted and password is not None:
+            listing.key = opened.key
             with _cache_lock:
-                _cache[key] = listing
+                _cache[key] = listing, 0  # it says "encrypted", and nothing else
             key = (location_id, archive.path, opened.key, _password_key(password))
-            with _cache_lock:
-                if key in _cache:
-                    _cache.move_to_end(key)
-                    return _cache[key]
-            listing = _list(opened, settings, password)
+            listing = kept(key) or _read_list(opened, settings, password)
+        listing.key = opened.key
+    weight = listing.weight()
     with _cache_lock:
-        _cache[key] = listing
-        while len(_cache) > 16 or (len(_cache) > 1
-                                   and sum(len(x.entries) for x in _cache.values()) > _CACHE_ENTRIES):
+        if weight <= _CACHE_BYTES:  # one that is larger is read again the next time
+            _cache[key] = listing, weight
+        while len(_cache) > 16 or sum(w for _listing, w in _cache.values()) > _CACHE_BYTES:
             _cache.popitem(last=False)
     return listing
 
@@ -519,12 +580,11 @@ def check_password(settings, location_id: int, adapter: StorageAdapter, path: st
     if sample is None:
         return listing
     archive = _for_password(resolve(adapter, path, sevenzip_path(settings)), settings)
-    with _Opened(adapter, archive, settings) as opened:
+    with _slot(path), _Opened(adapter, archive, settings) as opened:
         listfile = _write_list(opened.workdir, "test", [sample["path"]])
-        with _slot(path):
-            result = limits.run(_sevenzip(settings, "t", "-bd", "-spd", "-scsUTF-8", f"-i@{listfile}", "--",
-                                          archive.first), pass_fds=opened.fds, timeout=120, cwd=opened.workdir,
-                                stdin_data=_password_input(password))
+        result = limits.run(_sevenzip(settings, "t", "-bd", "-spd", "-scsUTF-8", f"-i@{listfile}", "--",
+                                      archive.first), pass_fds=opened.fds, timeout=120, cwd=opened.workdir,
+                            stdin_data=_password_input(password))
     if result.returncode != 0:
         if _WRONG.search(result.output + result.errors):
             raise _wrong_password(path)
@@ -554,7 +614,7 @@ def read_entry(settings, location_id: int, adapter: StorageAdapter, path: str, e
         archive = _for_password(archive, settings)
     else:
         password = None
-    with _Opened(adapter, archive, settings) as opened:
+    with _slot(path), _Opened(adapter, archive, settings) as opened:
         if archive.engine == "python":
             argv = _python_child("read", archive.format, str(opened.fds[0]), entry,
                                  str(max_bytes), "partial" if partial else "whole")
@@ -562,9 +622,8 @@ def read_entry(settings, location_id: int, adapter: StorageAdapter, path: str, e
             argv = _sevenzip(settings, "e", "-so", "-spd", "-bd", "-sccUTF-8", "--", archive.first, entry)
         if opened.key != listing.key:
             raise ArchiveError(path, "the archive changed while it was being read; try again", "changed", 409)
-        with _slot(path):
-            result = limits.run(argv, pass_fds=opened.fds, timeout=120, max_output=max_bytes,
-                                cwd=opened.workdir, keep_partial=partial, stdin_data=_password_input(password))
+        result = limits.run(argv, pass_fds=opened.fds, timeout=120, max_output=max_bytes,
+                            cwd=opened.workdir, keep_partial=partial, stdin_data=_password_input(password))
     if result.returncode != 0:
         if password is not None and _WRONG.search(result.errors):
             raise _wrong_password(path)
@@ -670,11 +729,15 @@ def _extract(ctx: JobContext, params: dict) -> dict:
     if listing.truncated:
         raise ArchiveError(params["path"], f"this archive has more than {MAX_ENTRIES} entries",
                            "too_many_entries", 413)
+    folders = folders_made(chosen, MAX_FOLDERS)
+    if folders > MAX_FOLDERS:
+        raise ArchiveError(params["path"], f"extracting this archive would make more than {MAX_FOLDERS} folders",
+                           "too_many_folders", 413)
     files = [e for e in chosen if e["kind"] == "file"]
     total = sum(e["size"] for e in files)
     biggest = max((e["size"] for e in files), default=0)
     free = adapter.free_space(dest)
-    if free is not None and total > free - 64 * 1024 * 1024:
+    if free is not None and total + folders * _FOLDER_BYTES > free - 64 * 1024 * 1024:
         raise ArchiveError(dest, "there is not enough free space for the extracted files", "not_enough_space", 507)
 
     archive = resolve(adapter, normalize(params["path"]), sevenzip_path(settings))
@@ -713,8 +776,9 @@ def _extract(ctx: JobContext, params: dict) -> dict:
             raise ArchiveError(params["path"], "nothing could be extracted from the archive"
                                + (": " + problems[0] if problems else ""), "archive_unreadable")
         if depth:
-            room = None if free is None else free - 64 * 1024 * 1024 - total
-            nested = _extract_nested(ctx, staging_fd, depth, password, params.get("skip_junk", True), room)
+            room = None if free is None else free - 64 * 1024 * 1024 - total - folders * _FOLDER_BYTES
+            nested = _extract_nested(ctx, staging_fd, depth, password, params.get("skip_junk", True), room,
+                                     MAX_FOLDERS - folders)
             stats = adapter.clean_staging(dest, staging)
         os.close(staging_fd)
         staging_fd = -1
@@ -1108,7 +1172,8 @@ def _archives_below(root_fd: int, folder: str) -> list[str]:
 
 
 def _extract_nested(ctx: JobContext, root_fd: int, depth: int, password: str | None, skip_junk: bool,
-                    room: int | None) -> dict:
+                    room: int | None, folders: int) -> dict:
+    """``room``: the bytes the archives inside may take; ``folders``: how many they may make."""
     sevenzip = sevenzip_path(ctx.settings) is not None
     extracted: list[str] = []
     skipped: list[list[str]] = []
@@ -1123,7 +1188,8 @@ def _extract_nested(ctx: JobContext, root_fd: int, depth: int, password: str | N
                 continue
             ctx.progress(message=f"inside: {rel}", force=True)
             try:
-                folder, size, without = _extract_inner(ctx, root_fd, rel, password, skip_junk, room, sevenzip)
+                folder, size, without, made_folders = _extract_inner(ctx, root_fd, rel, password, skip_junk,
+                                                                     room, sevenzip, folders)
             except ArchiveError as exc:
                 skipped.append([rel, exc.message])
                 continue
@@ -1133,6 +1199,7 @@ def _extract_nested(ctx: JobContext, root_fd: int, depth: int, password: str | N
             extracted.append(rel)
             made.append(folder)
             left_out += without
+            folders -= made_folders
             if room is not None:
                 room -= size
         scan = made
@@ -1143,10 +1210,10 @@ def _extract_nested(ctx: JobContext, root_fd: int, depth: int, password: str | N
 
 
 def _extract_inner(ctx: JobContext, root_fd: int, rel: str, password: str | None, skip_junk: bool,
-                   room: int | None, sevenzip: bool) -> tuple[str, int, int]:
+                   room: int | None, sevenzip: bool, folders: int) -> tuple[str, int, int, int]:
     """Extract the archive at ``rel`` (below the staging folder) into a folder next to it
-    and remove it: the new folder's path, the bytes it holds and how many entries of the
-    archive did not come out."""
+    and remove it: the new folder's path, the bytes it holds, how many entries of the
+    archive did not come out and how many folders it made (at most ``folders``)."""
     settings = ctx.settings
     folder, name = split(rel)
     fmt = _single_archive(name)
@@ -1171,7 +1238,10 @@ def _extract_inner(ctx: JobContext, root_fd: int, rel: str, password: str | None
             engine = "7z"
         junk = {e["path"] for e in listing.entries if is_mac_junk(e["path"])} if skip_junk else set()
         files = [e for e in listing.entries if e["kind"] == "file" and e["path"] not in junk]
-        size = sum(e["size"] for e in files)
+        makes = 1 + folders_made([e for e in listing.entries if e["path"] not in junk], folders)
+        if makes > folders:
+            raise ArchiveError(rel, f"with it, more than {MAX_FOLDERS} folders would be made", "too_many_folders")
+        size = sum(e["size"] for e in files) + makes * _FOLDER_BYTES
         if room is not None and size > room:
             raise ArchiveError(rel, "there is not enough free space for it", "not_enough_space")
         target = _new_folder(dir_fd, _stem(name))
@@ -1197,7 +1267,7 @@ def _extract_inner(ctx: JobContext, root_fd: int, rel: str, password: str | None
             if out_fd >= 0:
                 os.close(out_fd)
         os.unlink(name, dir_fd=dir_fd)
-        return join(folder, target), size, without
+        return join(folder, target), size, without, makes
     finally:
         os.close(dir_fd)
 

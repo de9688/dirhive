@@ -9,11 +9,14 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import threading
+import time
 import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
 
+from dirhive import archives
 from dirhive.api import create_app
 from dirhive.archives import _parse_slt, _stem, archive_format
 from dirhive.jobs import Worker
@@ -111,6 +114,116 @@ def test_formats_and_names():
     assert archive_format("a.txt") is None and archive_format("a.gz") is None
     assert _stem("photos.zip") == "photos" and _stem("code.tar.gz") == "code"
     assert _stem("big.7z.001") == "big" and _stem("movie.part1.rar") == "movie"
+
+
+def test_an_archive_of_too_many_volumes_is_not_opened(settings, tmp_path, monkeypatch):
+    """Every volume is opened at once: two requests for an archive of a thousand used up the
+    files a process may have open, and nothing else could be opened."""
+    monkeypatch.setattr(archives, "MAX_VOLUMES", 5)
+    monkeypatch.setattr(archives, "sevenzip_path", lambda settings: "7z")  # as if it were installed
+    for kind, names in {"split": [f"a.7z.{n:03}" for n in range(1, 8)],
+                        "rar": [f"b.part{n}.rar" for n in range(1, 8)],
+                        "old rar": ["c.rar", *(f"c.r{n:02}" for n in range(6))],
+                        "zip": ["d.zip", *(f"d.z{n:02}" for n in range(1, 7))]}.items():
+        folder = tmp_path / kind
+        folder.mkdir()
+        for name in names:
+            (folder / name).write_bytes(b"a volume")
+        adapter = LocalStorage(str(tmp_path))
+        opened = []
+        monkeypatch.setattr(adapter, "open_read", lambda path, opened=opened: opened.append(path))
+        with pytest.raises(archives.ArchiveError) as caught:
+            archives.list_archive(settings, 1, adapter, f"{kind}/{names[0]}")
+        assert caught.value.code == "too_many_volumes" and "7 volumes" in caught.value.message and not opened
+        (folder / names[-1]).unlink()
+        (folder / names[-2]).unlink()
+        assert len(archives.resolve(adapter, f"{kind}/{names[0]}", "7z").volumes) == 5
+
+
+def test_a_listing_that_is_kept_opens_nothing_and_waiting_holds_nothing_open(settings, tmp_path, monkeypatch):
+    for name in "abcde":
+        _zip(tmp_path / f"{name}.zip", {f"{name}.txt": name})
+    adapter = LocalStorage(str(tmp_path))
+    opened, open_read = [], adapter.open_read
+    monkeypatch.setattr(adapter, "open_read", lambda path: opened.append(path) or open_read(path))
+    first = archives.list_archive(settings, 1, adapter, "a.zip")
+    assert [e["path"] for e in first.entries] == ["a.txt"] and opened == ["a.zip"]
+    assert archives.list_archive(settings, 1, adapter, "a.zip") is first and opened == ["a.zip"]
+    # A changed archive is read again.
+    _zip(tmp_path / "a.zip", {"new.txt": "n"})
+    assert [e["path"] for e in archives.list_archive(settings, 1, adapter, "a.zip").entries] == ["new.txt"]
+    del opened[:]
+
+    # Two archives are read at a time. Those that wait for their turn have opened nothing
+    # yet, and only so many wait: a thread that waits answers no other request.
+    reading, go, read_list = threading.Semaphore(0), threading.Event(), archives._read_list
+
+    def slow(*args):
+        reading.release()
+        go.wait(20)
+        return read_list(*args)
+
+    monkeypatch.setattr(archives, "_read_list", slow)
+    monkeypatch.setattr(archives, "_waiting", threading.BoundedSemaphore(1))
+    got: dict[str, object] = {}
+
+    def listed(name: str) -> None:
+        try:
+            got[name] = [e["path"] for e in archives.list_archive(settings, 1, adapter, f"{name}.zip").entries]
+        except archives.ArchiveError as exc:
+            got[name] = exc.code
+
+    threads = [threading.Thread(target=listed, args=(name,)) for name in "bcd"]
+    try:
+        for t in threads[:2]:
+            t.start()
+        assert reading.acquire(timeout=10) and reading.acquire(timeout=10)
+        threads[2].start()  # waits for one of the two
+        deadline = time.monotonic() + 10
+        while archives._waiting._value and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert sorted(opened) == ["b.zip", "c.zip"]
+        began = time.monotonic()
+        listed("e")  # one is waiting already: told at once
+        assert got == {"e": "busy"} and time.monotonic() - began < 2
+    finally:
+        go.set()
+        for t in threads:
+            t.join(timeout=20)
+    assert got == {"b": ["b.txt"], "c": ["c.txt"], "d": ["d.txt"], "e": "busy"}
+
+
+def test_kept_listings_are_counted_by_what_they_take(settings, tmp_path, monkeypatch):
+    """They were counted in entries, and an entry's name is as long as its maker likes:
+    sixteen archives made for it kept gigabytes of names in memory."""
+    for name in "abc":
+        _zip(tmp_path / f"{name}.zip", {f"{name}{i}/" + "n" * 2000: "x" for i in range(50)})
+    _zip(tmp_path / "huge.zip", {f"{i}/" + "n" * 2000: "x" for i in range(120)})
+    _zip(tmp_path / "small.zip", {"s.txt": "x"})
+    adapter = LocalStorage(str(tmp_path))
+    monkeypatch.setattr(archives, "_cache", type(archives._cache)())
+    monkeypatch.setattr(archives, "_CACHE_BYTES", 300_000)
+    opened, open_read = [], adapter.open_read
+    monkeypatch.setattr(adapter, "open_read", lambda path: opened.append(path) or open_read(path))
+
+    def listed(name: str) -> int:
+        listing = archives.list_archive(settings, 1, adapter, f"{name}.zip")
+        return len(listing.entries)
+
+    def kept() -> list[str]:
+        return [key[1] for key in archives._cache]
+
+    assert [listed(name) for name in ("a", "b", "small")] == [50, 50, 1]
+    assert 130_000 < archives.list_archive(settings, 1, adapter, "a.zip").weight() < 150_000
+    assert kept() == ["b.zip", "small.zip", "a.zip"] and opened == ["a.zip", "b.zip", "small.zip"]
+    assert listed("c") == 50  # a third does not fit beside the two: the one not asked for longest goes
+    assert kept() == ["small.zip", "a.zip", "c.zip"]
+    assert listed("small") == 1 and kept() == ["a.zip", "c.zip", "small.zip"]
+    # One that alone is more than all that is kept is listed, and read again the next time.
+    del opened[:]
+    assert listed("huge") == 120 and listed("huge") == 120
+    assert kept() == ["a.zip", "c.zip", "small.zip"] and opened == ["huge.zip", "huge.zip"]
+    assert sum(weight for _listing, weight in archives._cache.values()) <= 300_000
 
 
 def test_parse_7z_listing():
@@ -262,6 +375,65 @@ def test_not_enough_space(client, db, settings, box, monkeypatch):
     job = _extract(c, db, settings, loc, "in/photos.zip")
     assert job["state"] == "failed" and job["result"]["error"]["code"] == "not_enough_space"
     _no_staging_left(box)
+
+
+def _deep(path, count: int, levels: int, extra: dict | None = None) -> None:
+    """A tar of ``count`` entries, each a folder ``levels`` deep in one of its own."""
+    with tarfile.open(path, "w:gz", format=tarfile.PAX_FORMAT) as t:
+        for i in range(count):
+            folder = tarfile.TarInfo(f"{i}/" + "/".join(["d"] * levels))
+            folder.type = tarfile.DIRTYPE
+            t.addfile(folder)
+        for name, data in (extra or {}).items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+
+
+def test_folders_are_counted_at_every_level_of_a_path(client, db, settings, box, monkeypatch):
+    """The limit was on entries, and an entry makes a folder for every level of its path:
+    six kilobytes of archive made ninety-six thousand folders, and a larger one millions."""
+    c, loc = client
+    _deep(box / "in" / "dirs.tar.gz", 30, 40, {"30/readme.txt": b"hi", "0/d/d/x.txt": b"x"})
+    assert (box / "in" / "dirs.tar.gz").stat().st_size < 2000
+    entries = c.get(f"/api/locations/{loc}/archive", params={"path": "in/dirs.tar.gz"}).json()["entries"]
+    assert len(entries) == 32
+    assert archives.folders_made(entries, 10_000) == 30 * 41 + 1
+    assert archives.folders_made(entries, 500) == 501  # no further than it has to
+    assert archives.folders_made([{"path": "./a//b\\c/f.txt", "kind": "file"}, {"path": "a/b", "kind": "dir"},
+                                  {"path": "top.txt", "kind": "file"}], 10) == 3
+
+    monkeypatch.setattr(archives, "MAX_FOLDERS", 1230)
+    job = _extract(c, db, settings, loc, "in/dirs.tar.gz")
+    assert job["state"] == "failed" and job["result"]["error"]["code"] == "too_many_folders", job
+    assert "more than 1230 folders" in job["result"]["error"]["message"]
+    assert not (box / "in" / "dirs").exists()
+    _no_staging_left(box)
+    # Folders take room too.
+    monkeypatch.setattr(archives, "MAX_FOLDERS", 1231)
+    monkeypatch.setattr(LocalStorage, "free_space", lambda self, path: 64 * 1024 * 1024 + 1231 * 4096)
+    job = _extract(c, db, settings, loc, "in/dirs.tar.gz")
+    assert job["state"] == "failed" and job["result"]["error"]["code"] == "not_enough_space", job
+    monkeypatch.setattr(LocalStorage, "free_space", lambda self, path: 64 * 1024 * 1024 + 1231 * 4096 + 3)
+    job = _extract(c, db, settings, loc, "in/dirs.tar.gz")
+    assert job["state"] == "succeeded", job
+    assert sum(len(dirs) for _path, dirs, _files in os.walk(box / "in" / "dirs")) == 1231
+    assert (box / "in" / "dirs" / "0" / "d" / "d" / "x.txt").read_bytes() == b"x"
+
+    # The archives inside count with the one they are in.
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w") as z:
+        z.writestr("p/q/r/deep.txt", "deep")
+    _zip(box / "in" / "outer.zip", {"a/one.zip": inner.getvalue(), "a/two.zip": inner.getvalue(), "t.txt": "t"})
+    monkeypatch.setattr(LocalStorage, "free_space", lambda self, path: 10**12)
+    monkeypatch.setattr(archives, "MAX_FOLDERS", 5)  # "a", then "one" with its three; "two" would be the sixth
+    job = _extract(c, db, settings, loc, "in/outer.zip", nested=1)
+    assert job["state"] == "succeeded", job
+    nested = job["result"]["nested"]
+    assert nested["extracted"] == 1 and nested["skipped_count"] == 1, nested
+    assert nested["skipped"] == [["a/two.zip", "with it, more than 5 folders would be made"]]
+    assert (box / "in" / "outer" / "a" / "one" / "p" / "q" / "r" / "deep.txt").read_text() == "deep"
+    assert (box / "in" / "outer" / "a" / "two.zip").exists()
 
 
 def test_extracting_needs_write_access(client, db, settings):

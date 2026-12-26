@@ -6,6 +6,7 @@ processes give the same files and results as one process does."""
 import codecs
 import dataclasses
 import errno
+import os
 import random
 import shutil
 import subprocess
@@ -115,6 +116,61 @@ def test_same_file_with_helpers(client, db, settings, box, extra):
     assert one["lines_in"] > 4000
     assert not list((settings.data_dir / "tmp").glob("merge-*"))
 
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_a_file_with_a_line_too_long_is_not_read(client, db, settings, box, monkeypatch, workers):
+    """d/sub/long.txt has a line of 5000 bytes. A line is held whole, so a file without line
+    ends (which only looked like text) would be held whole too."""
+    c, loc = client
+    settings = dataclasses.replace(settings, text_workers=workers)
+    monkeypatch.setattr(textmerge, "MAX_LINE", 3000)
+    before = {p: p.read_bytes() for p in (box / "d").rglob("*") if p.is_file()}
+    r = c.post(f"/api/locations/{loc}/text/merge", json={"paths": ["d"], "dest": "", "name": "out.txt"})
+    Worker(db, settings).run_until_idle()
+    job = c.get(f"/api/jobs/{r.json()['id']}").json()
+    assert job["state"] == "failed" and job["result"]["error"]["code"] == "long_line", job
+    assert "d/sub/long.txt" in job["result"]["error"]["message"] and not (box / "out.txt").exists()
+    # Each file on its own: that file is left out, the others are tidied.
+    r = c.post(f"/api/locations/{loc}/text/merge", json={"paths": ["d"], "name": "x.txt", "each": True,
+                                                         "each_mode": "new", "name_suffix": "-t"})
+    Worker(db, settings).run_until_idle()
+    job = c.get(f"/api/jobs/{r.json()['id']}").json()
+    assert job["state"] == "succeeded", job
+    assert ["d/sub/long.txt", "long_line"] in job["result"]["skipped"] and job["result"]["files"] > 30
+    assert not (box / "d" / "sub" / "long-t.txt").exists() and (box / "d" / "u8-t.txt").exists()
+    assert {p: p.read_bytes() for p in before} == before
+    assert not list((settings.data_dir / "tmp").glob("*"))
+    # A line of that length is read where a line may be as long.
+    monkeypatch.setattr(textmerge, "MAX_LINE", 5000)
+    assert _run(c, db, settings, loc, workers, {"paths": ["d"], "dest": "", "name": "out.txt"})["lines_in"] > 4000
+
+
+@pytest.mark.parametrize("unit", [b"\n", b"\n\x00", b"\x00\n"], ids=["bytes", "le", "be"])
+def test_no_piece_is_cut_where_no_line_ends(tmp_path, monkeypatch, unit):
+    monkeypatch.setattr(textmerge, "MAX_LINE", 1000)
+    wide = len(unit)
+    line = "\n".encode({b"\n": "ascii", b"\n\x00": "utf-16-le", b"\x00\n": "utf-16-be"}[unit])
+    cr = line.replace(b"\n", b"\r")
+    char = line.replace(b"\n", b"x")
+    path = tmp_path / "f"
+
+    def cuts(data: bytes) -> list[tuple[int, int]]:
+        path.write_bytes(data)
+        with open(path, "rb") as f:
+            return textparallel._cuts(f.fileno(), len(data), 100 * wide, unit, "d/f")
+
+    # 100 characters to the cut, and a line end 1000 after it: read. One more: not.
+    assert cuts(char * 1100 + line + char * 50) == [(0, 1101 * wide), (1101 * wide, 50 * wide)]
+    with pytest.raises(textmerge.TextError) as caught:
+        cuts(char * 1101 + line + char * 500)
+    assert caught.value.code == "long_line" and "d/f" in caught.value.message
+    with pytest.raises(textmerge.TextError):
+        cuts(char * 90_000)
+    # Lines that end with "\r" are lines, though no piece ends at one.
+    old_mac = (char * 300 + cr) * 300
+    assert cuts(old_mac + line + char) == [(0, len(old_mac) + wide), (len(old_mac) + wide, wide)]
+    assert cuts(old_mac) == [(0, len(old_mac))]
 
 
 def test_length_rest_with_helpers(client, db, settings, box):
@@ -241,6 +297,31 @@ def test_pieces_end_after_a_line_end(tmp_path):
         cuts = textparallel._cuts(f.fileno(), len(raw), 101, b"\n\x00")
     assert "".join(raw[o:o + n].decode("utf-16-le") for o, n in cuts) == "\ufeff" + text
     assert all(o % 2 == 0 for o, _ in cuts)
+
+
+@pytest.mark.parametrize("tail", ["x" * 300, "x" * 40_000, "\u0a0a" * 400, "x" * 299 + "\r"],
+                         ids=["short", "long", "0a0a", "cr"])
+@pytest.mark.parametrize("stray", [b"", b"\n"], ids=["even", "odd"])
+@pytest.mark.parametrize("order", ["le", "be"])
+def test_utf16_without_a_line_end_after_the_last_cut(tmp_path, monkeypatch, tail, stray, order):
+    """The last line has no line end, or the file ends in half a character: the search for
+    the next line end comes to the end of the file, and stops there."""
+    reads = []
+    pread = os.pread
+
+    def counted(fd, length, offset):
+        reads.append(offset)
+        assert len(reads) < 200, "reading the same place again and again"
+        return pread(fd, length, offset)
+
+    monkeypatch.setattr(os, "pread", counted)
+    raw = ("ab\n" * 100 + tail).encode(f"utf-16-{order}") + stray
+    (tmp_path / "f").write_bytes(raw)
+    unit = "\n".encode(f"utf-16-{order}")
+    with open(tmp_path / "f", "rb") as f:
+        cuts = textparallel._cuts(f.fileno(), len(raw), 598, unit)
+    assert [o for o, _ in cuts] == [0, 600] and cuts[1][1] == len(raw) - 600
+    assert reads == sorted(set(reads))
 
 
 def test_workers_setting(settings):

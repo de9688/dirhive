@@ -6,6 +6,8 @@ administrators included, sees or changes them through the API."""
 
 from __future__ import annotations
 
+import contextlib
+import threading
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -191,13 +193,35 @@ def delete_channel(channel_id: int, request: Request, p: Principal = Depends(pri
     return Response(status_code=204)
 
 
+# A test message is sent while the request waits, on one of the threads that answer every
+# request: the other side decides how long that takes (up to notify.WEBHOOK_SECONDS), so
+# only a few may wait at once, and one for each user.
+MAX_TESTS = 4
+_tests: set[int] = set()
+_tests_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def _testing(user_id: int):
+    with _tests_lock:
+        if user_id in _tests or len(_tests) >= MAX_TESTS:
+            raise ApiError(429, "test_in_progress", "a test message is on its way; wait until it has arrived")
+        _tests.add(user_id)
+    try:
+        yield
+    finally:
+        with _tests_lock:
+            _tests.discard(user_id)
+
+
 @router.post("/channels/{channel_id}/test")
 def test_channel(channel_id: int, request: Request, p: Principal = Depends(principal),
                  s: Session = Depends(db_session)):
     """Send a test message now; the answer says whether it went."""
     channel = _own(s, p, channel_id)
     s.commit()  # nothing held open while the message goes out
-    error = notify.send_test(request.app.state.db.sessions, request.app.state.settings, channel.id)
+    with _testing(p.user.id):
+        error = notify.send_test(request.app.state.db.sessions, request.app.state.settings, channel.id)
     audit(request, s, "notify.channel_test", p.user, target_type="notification_channel", target_id=channel.id,
           outcome="failure" if error else "success", details={"kind": channel.kind, "name": channel.name})
     s.commit()

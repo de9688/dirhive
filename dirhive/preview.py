@@ -19,6 +19,8 @@ import shutil
 import sys
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -141,16 +143,36 @@ class Busy(Exception):
     pass
 
 
-_slots: threading.BoundedSemaphore | None = None
-_slots_lock = threading.Lock()
+# Thumbnails are made by a few threads of their own (``thumbnail_workers``), one at a time
+# each. A request for one that is not made yet asks them for it and waits for the answer,
+# which takes none of the threads that answer requests: with a folder of pictures open, those
+# would otherwise all be waiting here, and nothing else would be answered meanwhile.
+THUMB_WAIT = 20  # seconds a request waits for its thumbnail before it is told to come back
+THUMB_QUEUE = 200  # thumbnails asked for and not made yet: the next request is told at once
+_makers: ThreadPoolExecutor | None = None
+_asked = 0
+_makers_lock = threading.Lock()
 
 
-def _semaphore(settings) -> threading.BoundedSemaphore:
-    global _slots
-    with _slots_lock:
-        if _slots is None:
-            _slots = threading.BoundedSemaphore(max(1, settings.thumbnail_workers))
-        return _slots
+def ask_thumbnail(settings, location_id: int, adapter, rel: str) -> Future:
+    """Has the thumbnail of ``rel`` made when its turn comes: a future of what thumbnail()
+    gives. Cancel it when nobody waits any longer. Raises Busy when too many are waiting."""
+    global _makers, _asked
+    with _makers_lock:
+        if _makers is None:
+            _makers = ThreadPoolExecutor(max(1, settings.thumbnail_workers), thread_name_prefix="thumbnail")
+        if _asked >= THUMB_QUEUE:
+            raise Busy()
+        _asked += 1
+        future = _makers.submit(_thumbnail, settings, location_id, adapter, rel, True)
+    future.add_done_callback(_answered)
+    return future
+
+
+def _answered(_future: Future) -> None:
+    global _asked
+    with _makers_lock:
+        _asked -= 1
 
 
 def ffmpeg_path(settings) -> str | None:
@@ -189,7 +211,26 @@ def thumb_source(ext: str) -> str | None:
 
 
 def thumbnail(settings, location_id: int, adapter, rel: str) -> tuple[Path, str]:
-    """The cached thumbnail of ``rel`` (made now if needed) and its media type."""
+    """The cached thumbnail of ``rel`` (made now if needed) and its media type. Waits on the
+    thread that calls: a request uses cached_thumbnail and ask_thumbnail instead."""
+    found = cached_thumbnail(settings, location_id, adapter, rel)
+    if found is not None:
+        return found
+    future = ask_thumbnail(settings, location_id, adapter, rel)
+    try:
+        return future.result(timeout=THUMB_WAIT)
+    except FutureTimeout:
+        future.cancel()
+        raise Busy() from None
+
+
+def cached_thumbnail(settings, location_id: int, adapter, rel: str) -> tuple[Path, str] | None:
+    """The thumbnail of ``rel`` and its media type if it was made before; None when it has
+    to be made first (ask_thumbnail)."""
+    return _thumbnail(settings, location_id, adapter, rel, False)
+
+
+def _thumbnail(settings, location_id: int, adapter, rel: str, make: bool) -> tuple[Path, str] | None:
     ext = rel.rsplit("/", 1)[-1].rpartition(".")[2] if "." in rel.rsplit("/", 1)[-1] else ""
     source = thumb_source(ext)
     if source is None or source not in thumbnail_kinds(settings):
@@ -211,9 +252,8 @@ def thumbnail(settings, location_id: int, adapter, rel: str) -> tuple[Path, str]
         failed = folder / (key + ".fail")
         if failed.is_file() and time.time() - failed.stat().st_mtime < _FAIL_RETRY_SECONDS:
             raise NoThumbnail()
-        slots = _semaphore(settings)
-        if not slots.acquire(timeout=20):
-            raise Busy()
+        if not make:
+            return None
         try:
             data, suffix, media_type = _make(settings, source, handle.fileno())
         except (NoThumbnail, limits.LimitExceeded, OSError) as exc:
@@ -221,8 +261,6 @@ def thumbnail(settings, location_id: int, adapter, rel: str) -> tuple[Path, str]
             folder.mkdir(parents=True, exist_ok=True)
             failed.touch()
             raise NoThumbnail() from exc
-        finally:
-            slots.release()
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / (key + suffix)
         temp = folder / new_temp_name()

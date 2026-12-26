@@ -27,6 +27,7 @@ address that was checked, so a name that changes its answer cannot slip through.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import html
@@ -37,6 +38,7 @@ import logging
 import re
 import socket
 import ssl
+import threading
 import urllib.error
 import urllib.request
 from datetime import timedelta
@@ -62,7 +64,8 @@ SENDING_TIMEOUT = timedelta(minutes=5)  # a message "being sent" this long is ta
 UPLOAD_QUIET = timedelta(seconds=60)  # uploads are sent this long after the last one...
 UPLOAD_LONGEST = timedelta(minutes=5)  # ...or this long after the first, whichever is sooner
 KEEP_DAYS = 14  # sent and failed messages are kept this long, for the channel's history
-TIMEOUT = 15  # seconds for one request
+TIMEOUT = 15  # seconds for one wait on the other side
+WEBHOOK_SECONDS = 30  # for a whole webhook request, however its answer comes
 MAX_FILES_LISTED = 10
 USER_AGENT = f"DirHive/{__version__} (notifications)"
 
@@ -573,8 +576,36 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
         self._ip = ip
 
     def connect(self) -> None:
-        sock = socket.create_connection((self._ip, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        self.sock = socket.create_connection((self._ip, self.port), self.timeout)  # where _Limit finds it
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+
+
+class _Limit:
+    """Ends what a connection is doing once ``seconds`` have passed. The timeout of
+    http.client is for each wait: an answer that comes a byte at a time never runs into it,
+    and whoever sends would wait for as long as the other side likes."""
+
+    def __init__(self, connection: http.client.HTTPConnection, seconds: float):
+        self.connection = connection
+        self.passed = False
+        self._over = threading.Event()
+        self._thread = threading.Thread(target=self._watch, args=(seconds,), daemon=True)
+        self._thread.start()
+
+    def _watch(self, seconds: float) -> None:
+        if self._over.wait(seconds):
+            return
+        self.passed = True
+        while True:  # the socket may be on its way: until the request has ended
+            sock = self.connection.sock
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)  # wakes whoever waits on it
+            if self._over.wait(0.2):
+                return
+
+    def end(self) -> None:
+        self._over.set()
 
 
 def _address_for(host: str, port: int, allow_private: bool) -> str:
@@ -606,6 +637,7 @@ def post_webhook(settings, config: dict[str, Any], body: bytes) -> None:
         digest = hmac.new(str(config["secret"]).encode(), body, hashlib.sha256).hexdigest()
         headers["X-DirHive-Signature"] = f"sha256={digest}"
     connection = (_PinnedHTTPS if parts.scheme == "https" else _PinnedHTTP)(host, port, ip, TIMEOUT)
+    limit = _Limit(connection, WEBHOOK_SECONDS)
     try:
         connection.request("POST", target, body=body, headers=headers)
         response = connection.getresponse()
@@ -613,8 +645,11 @@ def post_webhook(settings, config: dict[str, Any], body: bytes) -> None:
         status = response.status
         retry_after = response.getheader("Retry-After")
     except (OSError, http.client.HTTPException) as exc:
+        if limit.passed:
+            raise DeliveryError(f"{host} did not answer within {WEBHOOK_SECONDS:g} seconds") from None
         raise DeliveryError(f"cannot reach {host}: {exc}") from None
     finally:
+        limit.end()
         connection.close()
     if 200 <= status < 300:
         return

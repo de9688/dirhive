@@ -23,6 +23,7 @@ from sqlalchemy import select, update
 
 from dirhive import notify
 from dirhive.api import create_app
+from dirhive.api.routes import notifications as notifications_api
 from dirhive.jobs import Queue, Worker, enqueue, request_cancel
 from dirhive.models import AuditEvent, Job, Notification, NotificationChannel, User
 from dirhive.types import utcnow
@@ -655,6 +656,71 @@ def test_webhooks_get_json_or_slack_text_and_a_signature(db, env, conf, receiver
     with pytest.raises(notify.DeliveryError, match="HTTP 302"):
         notify.deliver(allowed, slack, "test", {})
     assert len(receiver["got"]) == count + 1
+
+
+def test_a_webhook_that_answers_a_byte_at_a_time_is_given_up(db, env, conf, monkeypatch):
+    """No single wait runs into the timeout, so the request would last as long as the other
+    side likes: with it the thread that sends, and every message queued behind this one."""
+    server = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+
+    def trickle() -> None:
+        conn, _ = server.accept()
+        with conn:
+            conn.recv(65536)
+            for byte in b"HTTP/1.1 200 OK\r\nX-A: " + b"a" * 200:
+                if stop.wait(0.05):
+                    return
+                try:
+                    conn.sendall(bytes([byte]))
+                except OSError:
+                    return
+
+    thread = threading.Thread(target=trickle, daemon=True)
+    thread.start()
+    monkeypatch.setattr(notify, "WEBHOOK_SECONDS", 0.5)
+    allowed = dataclasses.replace(conf, webhook_private_addresses=True)
+    channel = hook_channel(db, env["ann_id"], {"url": f"http://127.0.0.1:{server.getsockname()[1]}/", "format": "json"})
+    began = time.monotonic()
+    try:
+        with pytest.raises(notify.DeliveryError, match=r"did not answer within 0\.5 seconds") as caught:
+            notify.deliver(allowed, channel, "test", {})
+    finally:
+        took = time.monotonic() - began
+        stop.set()
+        thread.join(timeout=5)
+        server.close()
+    assert took < 5 and not caught.value.permanent  # tried again later
+
+
+def test_only_a_few_test_messages_are_on_their_way_at_once(db, env, telegram, monkeypatch):
+    """A test message is sent while the request waits, on a thread that answers requests."""
+    ann, bob = env["ann"], env["bob"]
+    mine, theirs = add_telegram(ann)["id"], add_telegram(bob)["id"]
+    waiting, go = threading.Semaphore(0), threading.Event()
+    real = notify.send_test
+
+    def slow(*args):
+        waiting.release()
+        go.wait(10)
+        return real(*args)
+
+    monkeypatch.setattr(notify, "send_test", slow)
+    answers: list[int] = []
+    first = threading.Thread(target=lambda: answers.append(
+        ann.post(f"/api/notifications/channels/{mine}/test").status_code))
+    first.start()
+    try:
+        assert waiting.acquire(timeout=10)
+        r = ann.post(f"/api/notifications/channels/{mine}/test")
+        assert r.status_code == 429 and r.json()["error"]["code"] == "test_in_progress"
+        monkeypatch.setattr(notifications_api, "MAX_TESTS", 1)
+        assert bob.post(f"/api/notifications/channels/{theirs}/test").status_code == 429  # too many at once
+    finally:
+        go.set()
+        first.join(timeout=10)
+    assert answers == [200]
+    assert ann.post(f"/api/notifications/channels/{mine}/test").status_code == 200  # the first has arrived
 
 
 def test_webhooks_never_reach_private_addresses_unless_allowed(db, env, conf, receiver, monkeypatch):

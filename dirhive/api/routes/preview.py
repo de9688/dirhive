@@ -4,12 +4,16 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
+from ... import preview
 from ...paths import normalize
-from ...preview import TEXT_DEFAULT, TEXT_MAX, Busy, NoThumbnail, read_text, thumbnail
+from ...preview import TEXT_DEFAULT, TEXT_MAX, Busy, NoThumbnail, read_text
 from ...storage import adapter_for
 from ..deps import Principal, db_session, load_location, principal
 from ..errors import ApiError
@@ -44,25 +48,38 @@ def text_of(adapter, rel: str, limit: int) -> dict:
 
 
 @router.get("/{location_id}/thumb")
-def thumb(location_id: int, path: str, request: Request,
-          p: Principal = Depends(principal), s: Session = Depends(db_session)):
+async def thumb(location_id: int, path: str, request: Request,
+                p: Principal = Depends(principal), s: Session = Depends(db_session)):
     """A thumbnail of an image or video, at most 320 pixels on its longer side.
 
     404 no_thumbnail when there is none (an unknown or broken file); 503 busy when too many
     are being made. Add the file's modification time to the URL: the answer is cached.
     """
-    location, rel = _file(s, p, location_id, path)
-    adapter = adapter_for(location)
-    s.close()  # making one can take seconds: do not hold a database connection meanwhile
-    return thumb_response(request, location_id, adapter, rel)
+    def found():
+        location, rel = _file(s, p, location_id, path)
+        adapter = adapter_for(location)
+        s.close()  # making one can take seconds: do not hold a database connection meanwhile
+        return adapter, rel
+
+    return await thumb_response(request, location_id, *await run_in_threadpool(found))
 
 
-def thumb_response(request: Request, location_id: int, adapter, rel: str) -> FileResponse:
+async def thumb_response(request: Request, location_id: int, adapter, rel: str) -> FileResponse:
+    """The thumbnail of ``rel``. While it waits for one to be made, the request takes no
+    thread: a page of pictures asks for dozens at once, and they are made a few at a time."""
+    settings = request.app.state.settings
     try:
-        file, media_type = thumbnail(request.app.state.settings, location_id, adapter, rel)
+        made = await run_in_threadpool(preview.cached_thumbnail, settings, location_id, adapter, rel)
+        if made is None:
+            asked = preview.ask_thumbnail(settings, location_id, adapter, rel)
+            try:
+                made = await asyncio.wait_for(asyncio.wrap_future(asked), preview.THUMB_WAIT)
+            except TimeoutError:  # asked is cancelled with it, unless it is being made by now
+                raise Busy() from None
     except NoThumbnail:
         raise ApiError(404, "no_thumbnail", "there is no thumbnail for this file") from None
     except Busy:
         raise ApiError(503, "busy", "too many thumbnails are being made; try again") from None
+    file, media_type = made
     return FileResponse(file, media_type=media_type,
                         headers={"Cache-Control": "private, max-age=604800"})

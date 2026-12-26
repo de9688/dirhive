@@ -10,9 +10,11 @@ from dataclasses import dataclass
 from datetime import timedelta
 from collections.abc import Iterator
 
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 
 from .. import audit as audit_log
 from ..models import ApiToken, AuditEvent, AuthSession, Grant, Location, User
@@ -37,7 +39,88 @@ _SEEN_EVERY = timedelta(minutes=5)
 
 def db_session(request: Request) -> Iterator[Session]:
     with request.app.state.db.sessions() as session:
+        request.state.db_session = session  # for ReleaseSession
         yield session
+
+
+class ReleaseSession:
+    """Closes the request's database session when its answer begins to go out.
+
+    FastAPI leaves ``db_session`` only after the last byte of the answer has been sent, and a
+    download takes as long as its client likes: every download in progress kept a connection
+    of the pool, and once they were all out every other request waited and then failed. What
+    answers a request has done its work on the database by the time it returns; should the
+    body it sends need the session again, the session takes a connection for that while.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        state = scope.setdefault("state", {})  # what request.state keeps its values in
+
+        async def sending(message) -> None:
+            if message["type"] == "http.response.start":
+                session = state.pop("db_session", None)
+                if session is not None:
+                    if session.in_transaction():  # a connection to give back: not on this thread
+                        await run_in_threadpool(session.close)
+                    else:
+                        session.close()
+            await send(message)
+
+        await self.app(scope, receive, sending)
+
+
+MAX_BODY = 16 * 1024 * 1024  # bytes of a request body that is read whole into memory
+
+
+class LimitBody:
+    """Refuses a request body larger than MAX_BODY where FastAPI reads it for the endpoint.
+
+    Such a body is read whole into memory and then made into objects that take many times
+    as much, before anyone has looked at who sent it: without a limit one request, signed in
+    or not, could take all the memory there is. Nothing DirHive is sent this way comes near
+    the limit: the longest are a file saved from the editor and a list of ten thousand paths.
+
+    An endpoint that declares no body is left alone: an upload reads its own a piece at a
+    time and keeps to its own limit, and what an answer in progress hears from its client
+    is nobody's to count.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        size = -1  # nothing asked for yet
+
+        async def limited():
+            nonlocal size
+            # Which endpoint it is for is known by the time the body is asked for.
+            if getattr(scope.get("route"), "body_field", None) is None:
+                return await receive()
+            # FastAPI's own exception, which it lets through where it reads a body: anything
+            # else is a 400 to it.
+            too_large = HTTPException(413, f"the request body is larger than {MAX_BODY // 2**20} MiB")
+            if size < 0:
+                size = 0
+                declared = Headers(scope=scope).get("content-length", "")
+                if declared.isdigit() and int(declared) > MAX_BODY:
+                    raise too_large  # without reading any of it
+            message = await receive()
+            if message["type"] == "http.request":
+                size += len(message.get("body", b""))
+                if size > MAX_BODY:
+                    raise too_large
+            return message
+
+        await self.app(scope, limited, send)
 
 
 @dataclass

@@ -14,6 +14,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from ... import totp
+from ... import audit as audit_log
 from ...models import ApiToken, AuditEvent, AuthSession, Grant, User
 from ...security import MIN_PASSWORD_LENGTH, hash_password, new_token, token_digest, verify_password
 from ...types import utcnow
@@ -145,8 +146,7 @@ def login(body: LoginIn, request: Request, response: Response, s: Session = Depe
     if (s.scalar(failed.where(AuditEvent.username == username, AuditEvent.ip == ip)) > limit
             or s.scalar(failed.where(AuditEvent.ip == ip)) > limit * 5
             or s.scalar(failed.where(AuditEvent.username == username)) > limit * 10):
-        attempt.outcome = "blocked"  # kept in the log, but not counted
-        s.commit()
+        audit_log.blocked(s, attempt, since)  # not counted, and not one row for each of them
         raise ApiError(429, "too_many_attempts", "too many failed sign-ins; try again later")
 
     user = s.scalar(select(User).where(User.username == username))

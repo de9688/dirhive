@@ -87,6 +87,7 @@ class Settings:
     worker_concurrency: Mapping[str, int] = field(default_factory=lambda: {"index": 1, "transfer": 2})
     max_upload_bytes: int = 0  # 0 = no limit (the reverse proxy may still have one)
     trash_days: int = 30  # trash older than this is deleted for good; 0 = keep it
+    audit_days: int = 0  # audit events older than this are deleted; 0 = keep them all
     upload_expire_hours: int = 24  # unfinished resumable uploads idle this long are dropped
     thumbnails: bool = True
     thumbnail_workers: int = 2  # thumbnails made at once by one server process
@@ -130,6 +131,8 @@ class Settings:
             kw["text_workers"] = _int(env["DIRHIVE_TEXT_WORKERS"], "DIRHIVE_TEXT_WORKERS", 0)
         if env.get("DIRHIVE_TRASH_DAYS"):
             kw["trash_days"] = _int(env["DIRHIVE_TRASH_DAYS"], "DIRHIVE_TRASH_DAYS", 0)
+        if env.get("DIRHIVE_AUDIT_DAYS"):
+            kw["audit_days"] = _int(env["DIRHIVE_AUDIT_DAYS"], "DIRHIVE_AUDIT_DAYS", 0)
         bools = {
             "cookie_secure": "DIRHIVE_COOKIE_SECURE",
             "trust_proxy_headers": "DIRHIVE_TRUST_PROXY_HEADERS",

@@ -152,7 +152,8 @@ and `Timeout` through unchanged, and serve DirHive at the root of its address.
 
 Uploads larger than 8 MB from the web interface are sent in 8 MB parts, so a 16 MB body
 limit is enough for it; API clients that upload large files in one request need a higher
-limit or none, and so do WebDAV clients, which upload each file in one request.
+limit or none, and so do WebDAV clients, which upload each file in one request. DirHive
+itself takes at most 16 MiB in a request that is not an upload, whatever the proxy allows.
 Downloads and zip downloads are streamed and can run for a long time.
 
 ### nginx

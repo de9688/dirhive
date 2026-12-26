@@ -40,6 +40,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from ... import events, index_ops, notify, shares
+from ... import audit as audit_log
 from ...models import AuditEvent, Location, Share, UploadSession, User
 from ...paths import PathError, join, normalize
 from ...preview import TEXT_DEFAULT, TEXT_MAX, thumbnail_kinds
@@ -301,8 +302,7 @@ def _try_password(request: Request, s: Session, share: Share, password: str, *, 
     s.commit()
     here, everywhere = _unlock_failures(s, share, client_ip(request))
     if here > UNLOCK_MAX_FAILURES or everywhere > UNLOCK_MAX_FAILURES * 5:
-        attempt.outcome = "blocked"
-        s.commit()
+        audit_log.blocked(s, attempt, utcnow() - UNLOCK_WINDOW)
         raise ApiError(429, "too_many_attempts", "too many wrong passwords; try again later")
     if not verify_password(password, share.password_hash):
         return False
@@ -457,20 +457,24 @@ def share_zip(token: str, request: Request, path: str = "",
     if not share.is_dir:
         raise ApiError(400, "not_a_directory", "a file is shared, not a folder")
     folder = _inside(share, path)
-    response = zip_response(adapter_for(location), folder, names, _name_of(share, location),
+    response = zip_response(request.app.state.settings, adapter_for(location), folder, names,
+                            _name_of(share, location),
                             bool((location.options or {}).get("one_filesystem", True)), top=share.path)
     _count_download(request, s, share, _relative(share, folder), "zip")
     return response
 
 
 @router.get("/api/s/{token}/thumb")
-def share_thumb(token: str, request: Request, path: str = "", s: Session = Depends(db_session)):
-    share, location = _open(request, s, token, "download")
-    rel = _inside(share, path)
-    adapter = adapter_for(location)
-    location_id = location.id
-    s.close()
-    return thumb_response(request, location_id, adapter, rel)
+async def share_thumb(token: str, request: Request, path: str = "", s: Session = Depends(db_session)):
+    def found():
+        share, location = _open(request, s, token, "download")
+        rel = _inside(share, path)
+        adapter = adapter_for(location)
+        location_id = location.id
+        s.close()
+        return location_id, adapter, rel
+
+    return await thumb_response(request, *await run_in_threadpool(found))
 
 
 @router.get("/api/s/{token}/text")
