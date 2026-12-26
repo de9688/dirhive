@@ -23,7 +23,7 @@ ARG TOOLS
 LABEL org.opencontainers.image.title="DirHive" \
       org.opencontainers.image.description="Self-hosted file manager and indexer for servers with large local disks" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
-      org.opencontainers.image.source="https://github.com/dirhive/dirhive"
+      org.opencontainers.image.source="https://github.com/de9688/dirhive"
 RUN if [ -n "$TOOLS" ]; then \
       case " $TOOLS " in *" 7zip-rar "*) \
         sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources ;; \

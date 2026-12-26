@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+
 """indexes for search and space analysis; time of the last full index run
 
 Revision ID: 0006

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+
 """notifications: where each user's go (Telegram, webhooks), and the messages to send
 
 Revision ID: 0008

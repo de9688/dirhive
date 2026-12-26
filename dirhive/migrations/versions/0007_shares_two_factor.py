@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+
 """share links; two-step sign-in; when and where each signed-in browser was last seen
 
 Revision ID: 0007

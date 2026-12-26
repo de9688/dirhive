@@ -12,7 +12,7 @@ an ordinary user that owns those folders (or has access to them), never as root.
 ## Docker Compose
 
 ```bash
-git clone https://github.com/dirhive/dirhive.git && cd dirhive
+git clone https://github.com/de9688/dirhive.git && cd dirhive
 ```
 
 Edit `docker-compose.yml`:

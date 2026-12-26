@@ -355,4 +355,4 @@ The first release.
   their own; an example plugin.
 - Docker image for linux/amd64 and linux/arm64, and a Compose file.
 
-[0.1.0]: https://github.com/dirhive/dirhive/releases/tag/v0.1.0
+[0.1.0]: https://github.com/de9688/dirhive/releases/tag/v0.1.0

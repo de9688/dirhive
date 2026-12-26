@@ -6,7 +6,7 @@ web interface and a REST API, for several users with access per folder.
 
 > **Status: 0.1, the first release.** Until 1.0 the API and the database schema may
 > change between minor versions. `dirhive migrate` (run by the Docker image on start)
-> brings the database up to date; read the [changelog](https://github.com/dirhive/dirhive/blob/main/CHANGELOG.md) before upgrading.
+> brings the database up to date; read the [changelog](https://github.com/de9688/dirhive/blob/main/CHANGELOG.md) before upgrading.
 
 ## Features
 
@@ -129,7 +129,7 @@ web interface and a REST API, for several users with access per folder.
 - **SQLite** (default) or **PostgreSQL**, with Alembic migrations.
 - **Plugins**: Python packages that add API routes, menu pages, job kinds, permissions
   that administrators give to users, event handlers, and tables of their own. See
-  the [plugin guide](https://github.com/dirhive/dirhive/blob/main/docs/plugins.md) and the example in `examples/dirhive-example`.
+  the [plugin guide](https://github.com/de9688/dirhive/blob/main/docs/plugins.md) and the example in `examples/dirhive-example`.
 
 ## Requirements
 
@@ -146,7 +146,7 @@ web interface and a REST API, for several users with access per folder.
 ### Docker Compose
 
 ```bash
-git clone https://github.com/dirhive/dirhive.git && cd dirhive
+git clone https://github.com/de9688/dirhive.git && cd dirhive
 # Edit docker-compose.yml first: mount the folders DirHive should manage under /srv.
 docker compose up -d --build
 docker compose exec api dirhive create-admin --username admin
@@ -172,17 +172,17 @@ dirhive serve --port 8000           # web interface and API on 127.0.0.1:8000
 ```
 
 Put a reverse proxy with HTTPS in front of `dirhive serve`: session cookies are sent over
-HTTPS only unless `DIRHIVE_COOKIE_SECURE=false`. [Installation](https://github.com/dirhive/dirhive/blob/main/docs/installation.md) has
+HTTPS only unless `DIRHIVE_COOKIE_SECURE=false`. [Installation](https://github.com/de9688/dirhive/blob/main/docs/installation.md) has
 systemd units, nginx and Caddy examples, backups and upgrades.
 
 ## Documentation
 
-- [Installation](https://github.com/dirhive/dirhive/blob/main/docs/installation.md): Docker, pip, systemd, reverse proxy, backups, upgrades
-- [Configuration](https://github.com/dirhive/dirhive/blob/main/docs/configuration.md): every setting
-- [API](https://github.com/dirhive/dirhive/blob/main/docs/api.md): tokens, examples, the OpenAPI description
-- [WebDAV](https://github.com/dirhive/dirhive/blob/main/docs/webdav.md): connecting Windows, macOS, Linux and phones as a network drive
-- [Plugins](https://github.com/dirhive/dirhive/blob/main/docs/plugins.md): extending DirHive
-- [Contributing](https://github.com/dirhive/dirhive/blob/main/CONTRIBUTING.md) and [security](https://github.com/dirhive/dirhive/blob/main/SECURITY.md)
+- [Installation](https://github.com/de9688/dirhive/blob/main/docs/installation.md): Docker, pip, systemd, reverse proxy, backups, upgrades
+- [Configuration](https://github.com/de9688/dirhive/blob/main/docs/configuration.md): every setting
+- [API](https://github.com/de9688/dirhive/blob/main/docs/api.md): tokens, examples, the OpenAPI description
+- [WebDAV](https://github.com/de9688/dirhive/blob/main/docs/webdav.md): connecting Windows, macOS, Linux and phones as a network drive
+- [Plugins](https://github.com/de9688/dirhive/blob/main/docs/plugins.md): extending DirHive
+- [Contributing](https://github.com/de9688/dirhive/blob/main/CONTRIBUTING.md) and [security](https://github.com/de9688/dirhive/blob/main/SECURITY.md)
 
 ## Known limitations
 
@@ -200,7 +200,7 @@ systemd units, nginx and Caddy examples, backups and upgrades.
 ## License
 
 DirHive is free software under the GNU Affero General Public License v3.0 only
-(`AGPL-3.0-only`). See [LICENSE](https://github.com/dirhive/dirhive/blob/main/LICENSE).
+(`AGPL-3.0-only`). See [LICENSE](https://github.com/de9688/dirhive/blob/main/LICENSE).
 
 ---
 
@@ -220,12 +220,12 @@ DirHive 是一款自托管的文件管理和索引系统，面向本地盘很大
 分享链接（文件或文件夹发给没有账号的人，可设有效期、密码、下载次数；也可以生成「收集文件」链接让别人上传到指定文件夹，
 看不到已有文件、不覆盖；重命名和移动后链接照常可用）；
 任务通知（任务失败、较长的任务完成、有人通过分享链接传文件时，发到自己的 Telegram 机器人或 Webhook，发不出去会重试）；
-网络盘（WebDAV，在 Windows 资源管理器、macOS 访达、Linux 文件管理器、手机应用或 rclone 里当成一个盘用；用账号页生成的 WebDAV 密码登录，可选只读，每台设备一个，删除和被覆盖的文件进回收站，见 [docs/webdav.md](https://github.com/dirhive/dirhive/blob/main/docs/webdav.md)）；按文件名搜索（整个位置或某个文件夹，可按类型、大小、修改时间筛选，结果里直接预览、下载或打开所在文件夹，几百万个文件也不到一秒）；
+网络盘（WebDAV，在 Windows 资源管理器、macOS 访达、Linux 文件管理器、手机应用或 rclone 里当成一个盘用；用账号页生成的 WebDAV 密码登录，可选只读，每台设备一个，删除和被覆盖的文件进回收站，见 [docs/webdav.md](https://github.com/de9688/dirhive/blob/main/docs/webdav.md)）；按文件名搜索（整个位置或某个文件夹，可按类型、大小、修改时间筛选，结果里直接预览、下载或打开所在文件夹，几百万个文件也不到一秒）；
 空间分析（文件夹按大小排序、磁盘剩余、按类型和扩展名统计、最大的文件、很久没动过的文件）；
 定时重新建立索引（每个位置单独设置，没改动的文件夹直接跳过，每天至少完整检查一次）；
 大文件分片续传和断点下载；不跟随符号链接的安全文件访问；只写变化的增量索引；带租约和心跳的任务队列；
 两步验证（手机验证器 App，10 个恢复码，可要求管理员或所有人开启）和登录设备管理；API 令牌；
 审计日志；插件接口；SQLite 或 PostgreSQL；Docker 部署。
 
-安装和配置见 [docs/installation.md](https://github.com/dirhive/dirhive/blob/main/docs/installation.md) 和 [docs/configuration.md](https://github.com/dirhive/dirhive/blob/main/docs/configuration.md)。
+安装和配置见 [docs/installation.md](https://github.com/de9688/dirhive/blob/main/docs/installation.md) 和 [docs/configuration.md](https://github.com/de9688/dirhive/blob/main/docs/configuration.md)。
 许可证为 AGPL-3.0。

@@ -40,10 +40,10 @@ postgres = ["psycopg[binary]>=3.2"]
 test = ["pytest>=8", "httpx>=0.27"]
 
 [project.urls]
-Homepage = "https://github.com/dirhive/dirhive"
-Documentation = "https://github.com/dirhive/dirhive/tree/main/docs"
-Changelog = "https://github.com/dirhive/dirhive/blob/main/CHANGELOG.md"
-Issues = "https://github.com/dirhive/dirhive/issues"
+Homepage = "https://github.com/de9688/dirhive"
+Documentation = "https://github.com/de9688/dirhive/tree/main/docs"
+Changelog = "https://github.com/de9688/dirhive/blob/main/CHANGELOG.md"
+Issues = "https://github.com/de9688/dirhive/issues"
 
 [project.scripts]
 dirhive = "dirhive.cli:main"

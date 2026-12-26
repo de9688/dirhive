@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 DirHive contributors
+
 """webdav: locks, and what each API token is for
 
 Revision ID: 0009
