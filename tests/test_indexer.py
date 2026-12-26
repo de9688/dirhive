@@ -7,8 +7,10 @@ import shutil
 import pytest
 from sqlalchemy import select, text, update
 
+from dirhive import index_ops
 from dirhive.indexer import Indexer
 from dirhive.models import Entry, Location
+from dirhive.storage.base import StorageError
 from dirhive.storage.local import LocalStorage
 from dirhive.types import utcnow
 
@@ -245,3 +247,87 @@ def test_other_writers_are_not_blocked_while_the_disk_is_read(db, tree, monkeypa
     Indexer(db.sessions, loc, Writing(str(tree)), commit_seconds=1e12, commit_rows=10**9,
             quick=quick).run()
     assert "a/b/new.bin" in rows(db, loc) or not quick
+
+
+# -- a folder that is not the one that was indexed ------------------------------------------
+
+
+def test_the_empty_folder_a_disk_was_mounted_on_does_not_empty_the_index(db, tree, tmp_path):
+    loc = add_location(db, tree)
+    run(db, loc, tree)
+    before = {p: e.id for p, e in rows(db, loc).items()}
+    # The disk drops out: what is left at the path is the empty folder it was mounted on.
+    os.rename(tree, tmp_path / "the-disk")
+    os.mkdir(tree)
+    for kw in ({}, {"quick": True}):
+        with pytest.raises(StorageError) as caught:
+            run(db, loc, tree, **kw)
+        assert caught.value.code == "another_folder"
+    (tree / "lost+found").mkdir()  # not empty, but nothing that was indexed either
+    with pytest.raises(StorageError):
+        run(db, loc, tree)
+    assert {p: e.id for p, e in rows(db, loc).items()} == before
+    # The disk is back: everything is as the index has it.
+    os.rmdir(tree / "lost+found")
+    os.rmdir(tree)
+    os.rename(tmp_path / "the-disk", tree)
+    stats = run(db, loc, tree)
+    assert (stats.inserted, stats.deleted) == (0, 0) and {p: e.id for p, e in rows(db, loc).items()} == before
+
+
+def test_what_was_written_into_the_empty_folder_does_not_make_it_the_one_indexed(db, tmp_path):
+    shm = "/dev/shm"
+    if not os.path.isdir(shm) or os.stat(shm).st_dev == os.stat(tmp_path).st_dev or not os.access(shm, os.W_OK):
+        pytest.skip("needs a second filesystem to write to")
+    disk = tmp_path / "plain"
+    (disk / "root").mkdir(parents=True)
+    other = shm + f"/dirhive-test-{os.getpid()}"
+    try:
+        os.makedirs(other + "/root/media")
+        with open(other + "/root/media/film.bin", "wb") as f:
+            f.write(b"x" * 100)
+        os.symlink(other, tmp_path / "where")  # "mounted": the location's folder is on the other disk
+        root = tmp_path / "where" / "root"
+        loc = add_location(db, root)
+        run(db, loc, root)
+        os.unlink(tmp_path / "where")
+        os.symlink(disk, tmp_path / "where")  # gone: the same path is an empty folder on this disk
+        (root / "upload.txt").write_text("written while the disk was away")
+        with db.sessions() as s:  # as an upload records it
+            index_ops.record_created(s, loc, LocalStorage(str(root)).stat("upload.txt"))
+            s.commit()
+        with pytest.raises(StorageError) as caught:
+            run(db, loc, root)
+        assert caught.value.code == "another_folder" and "media/film.bin" in rows(db, loc)
+    finally:
+        shutil.rmtree(other, ignore_errors=True)
+
+
+def test_the_files_in_another_folder_are_indexed(db, tree, tmp_path):
+    loc = add_location(db, tree)
+    run(db, loc, tree)
+    before = set(rows(db, loc))
+    # Moved to a new disk, or back from a backup: another folder with what was in the old one.
+    shutil.copytree(tree, tmp_path / "copy", symlinks=True)
+    shutil.rmtree(tree)
+    os.rename(tmp_path / "copy", tree)
+    os.unlink(tree / "top.txt")
+    stats = run(db, loc, tree)
+    assert stats.deleted == 1 and set(rows(db, loc)) == before - {"top.txt"}
+
+
+def test_an_emptied_folder_and_a_new_one_when_asked(db, tree, tmp_path):
+    loc = add_location(db, tree)
+    run(db, loc, tree)
+    for name in os.listdir(tree):  # everything deleted from the folder itself: that is what the index says
+        (shutil.rmtree if (tree / name).is_dir() else os.unlink)(tree / name)
+    assert run(db, loc, tree).deleted == 9 and set(rows(db, loc)) == {""}
+    (tree / "again.txt").write_text("x")
+    run(db, loc, tree)
+    # A new folder in its place, with nothing in it, is indexed when that is asked for.
+    os.mkdir(tmp_path / "new")
+    shutil.rmtree(tree)
+    os.rename(tmp_path / "new", tree)
+    with pytest.raises(StorageError):
+        run(db, loc, tree)
+    assert run(db, loc, tree, accept_empty=True).deleted == 1 and set(rows(db, loc)) == {""}

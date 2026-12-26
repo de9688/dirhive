@@ -65,7 +65,8 @@ curl -H "$H" -o report.pdf "$DIRHIVE/api/locations/1/download?path=Docs/report.p
 curl -H "$H" -o photos.zip "$DIRHIVE/api/locations/1/zip?dir=Photos/2026"
 curl -H "$H" -o two.zip "$DIRHIVE/api/locations/1/zip?dir=Photos/2026&names=Kyoto&names=cover.jpg"
 
-# Upload a file in one request (fails if the name is taken, unless overwrite=true)
+# Upload a file in one request (fails if the name is taken, unless overwrite=true, which
+# moves the file that is there to the trash first)
 curl -H "$H" -T notes.txt "$DIRHIVE/api/locations/1/upload?path=Docs/notes.txt"
 
 # New folder, rename, move to the trash
@@ -119,7 +120,8 @@ curl -H "$H" $DIRHIVE/api/locations/1/uploads/UPLOAD
 ```
 
 The file appears under its name only when the last byte has arrived; until then it is a
-hidden temporary file. A part sent at the wrong offset is refused with `409
+hidden temporary file. With `"overwrite": true` it then takes the place of a file of that
+name, which goes to the trash. A part sent at the wrong offset is refused with `409
 offset_mismatch` and the right offset in `details`. Unfinished uploads are removed after
 `DIRHIVE_UPLOAD_EXPIRE_HOURS` without activity, or at once with `DELETE`.
 
@@ -330,12 +332,21 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"path": "in/photos.zip",
 `on_conflict` says what happens to a top-level item (a file or folder that lands in the
 target folder) whose name is taken: `rename` (the default) gives the new one a number,
 `skip` leaves what is there and drops the new one, `replace` moves what is there to the
-trash first. A folder is replaced whole, not merged. With `into_folder` and `skip` or
+trash first. A folder that is there is not replaced whole: the new folder's contents go
+into it, the same way at every level, so what goes to the trash is only what stands where
+the archive has a file (or a file where it has a folder), and everything else in the
+folder stays. With `into_folder` and `skip` or
 `replace`, an existing folder named after the archive is extracted into (`merged_into` in
 the result) instead of making "name (2)". The result counts `renamed`, lists
-`kept_existing` and `replaced`. `trash_source` moves the archive, every volume of it, to
-the trash once its files are out (`trashed` in the result); a failed extraction leaves it
-where it is.
+`kept_existing` and `replaced`. What was replaced is in the trash list also when the job
+fails part of the way.
+
+`trash_source` moves the archive, every volume of it, to the trash once its files are out
+(`trashed` in the result). A failed extraction leaves it where it is, and so does one that
+left something out (a link, an unsafe name, an entry 7-Zip reported an error for, also in
+an archive inside it that `nested` extracted): `source_kept` is then true. Entries left out on purpose (`skip_junk`, rules, `entries`) do
+not count. A disk that fills up while extracting fails the job with `not_enough_space`;
+nothing of what was written is kept.
 
 `archive/clean` needs at least one rule (`400 no_rules`). zip and tar archives are copied
 entry by entry without what the rules choose (zip names are then stored as UTF-8, tar
@@ -350,6 +361,11 @@ job fails with `nothing_left` when no file would stay and `encrypted_readonly` f
 encrypted archives. Its result has `path`, `removed`, `removed_bytes`, `kept`,
 `old_size`, `new_size`, `converted` and `trashed`. Both need write access. Besides the
 rules, `entries` removes entries ticked in the archive browser (as for extraction).
+
+Jobs that write an archive anew (`archive/clean`, `archive/edit`, `archive/convert`) run
+one at a time for each archive, each on what the one before it left. If the archive is
+another file by the time the new one is ready (an upload replaced it, say), the job fails
+with `changed` and nothing is replaced.
 
 ## Archives inside archives
 
@@ -578,7 +594,9 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
 With `"each": true` the chosen files (and the files in the chosen folders) are tidied one
 by one instead of merged: `"each_mode": "new"` (the default) writes "stem" + `name_suffix`
 + ext next to each, `"replace"` puts the result in the file's place, written out of
-sight first, the original going to the trash (and changed files are skipped). These
+sight first, the original going to the trash. A file that changed after the job started
+is skipped (`changed`); a job that is started again after a crash passes over the files it
+had replaced already instead of tidying them a second time. These
 outputs ignore `name` and `dest`. The folder for unmatched files defaults to being created
 under `dest`. Files that cannot be read (binary, gone) are skipped and listed, the
 others go on; the job fails with `no_text_files` only when none could be read. The result
@@ -677,11 +695,12 @@ or `drop`. `trim` (default true) and `ignore_case` apply to the keys. The result
 
 `text/append` adds the lines of `paths` (files and folders; `target` itself is left out)
 that the master file `target` has not got to its end, each once: by the whole line, or by
-`key`. The master is changed in place, not copied to the trash; a UTF-8 master is copied
-byte for byte, one in another encoding is written out as UTF-8, and its line ends (LF or
-CRLF) are kept. A master that changed meanwhile fails the job with `changed`; with nothing
-new the file is not touched. The result has `added`, `already` (lines the master had),
-`duplicates` (repeated among the new lines), `lines_in` and `rewritten`.
+`key`. The master is changed in place, not copied to the trash. What it holds is copied
+byte for byte whatever its encoding, and the new lines are written in that encoding
+(UTF-8, GB18030, UTF-16) with its line ends (LF or CRLF). A master that changed meanwhile
+fails the job with `changed`; with nothing new the file is not touched. The result has `added`, `already` (lines the master
+had), `duplicates` (repeated among the new lines), `lines_in`, `encoding` and `rewritten`
+(always false now).
 
 `text/stats` writes nothing. Its result has `lines`, `empty`, `distinct`, `repeated`
 (lines that repeat an earlier one), `longest` and `average` (in characters), and `top`:
@@ -774,6 +793,15 @@ removed. Favourites, recent files and share links keep their paths, which now po
 the new folder. It answers `409` with `job_running` while the location has jobs, and with
 `trash_not_empty` until its trash is emptied (the trash is kept inside the old folder). The
 same folder again changes nothing.
+
+`POST /api/locations/{id}/index` starts an index run (`"quick": true` skips folders whose
+own times are unchanged; `"path"` refreshes one folder). A run fails with `another_folder`
+and leaves the index alone when the location's folder is not the folder that was indexed
+(another disk, or a new folder under the old name) and holds nothing of what was at its
+top: most often the disk is not mounted, and reading the empty folder it is mounted on as
+"everything was deleted" would empty the index, checksums included. If the folder really
+is a new, empty one, send `"accept_empty": true` (or run `dirhive index <location>
+--accept-empty`). While a location is in that state, old items in its trash list are kept.
 
 ## Jobs
 

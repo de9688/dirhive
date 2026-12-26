@@ -168,3 +168,52 @@ def _umask() -> int:
     mask = os.umask(0)
     os.umask(mask)
     return mask
+
+
+def test_merge_staging_follows_no_link_and_says_what_it_moved(tmp_path):
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    (root / "here" / "docs" / "same").mkdir(parents=True)
+    outside.mkdir()
+    (root / "here" / "docs" / "kept.txt").write_text("kept")
+    (root / "here" / "docs" / "same" / "a.txt").write_text("old a")
+    os.symlink(outside, root / "here" / "docs" / "linked")
+    storage = LocalStorage(str(root))
+    staging, fd = storage.create_staging("here")
+    os.close(fd)
+    new = root / "here" / staging / "docs"
+    (new / "same").mkdir(parents=True)
+    (new / "linked").mkdir()
+    (new / "same" / "a.txt").write_text("new a")
+    (new / "same" / "b.txt").write_text("new b")
+    (new / "linked" / "c.txt").write_text("not through the link")
+    replaced = []
+    info = storage.merge_staging("here", staging, "docs", "docs", replaced)
+    assert (info.path, info.kind) == ("here/docs", "dir")
+    docs = root / "here" / "docs"
+    assert sorted(str(p.relative_to(docs)) for p in docs.rglob("*") if p.is_file()) == [
+        "kept.txt", "linked/c.txt", "same/a.txt", "same/b.txt"]
+    assert (docs / "same" / "a.txt").read_text() == "new a" and not (docs / "linked").is_symlink()
+    assert list(outside.iterdir()) == []
+    # The link itself and the old file are in the trash, to be put back from there.
+    assert [(path, was.kind) for path, _, was in replaced] == [
+        ("here/docs/linked", "symlink"), ("here/docs/same/a.txt", "file")]
+    storage.restore_from_trash(replaced[1][1], "here/docs/same/old a.txt")
+    assert (docs / "same" / "old a.txt").read_text() == "old a"
+    storage.remove_staging("here", staging)
+
+
+def test_move_to_trash_takes_only_what_it_was_shown(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.zip").write_text("the one that was read")
+    storage = LocalStorage(str(root))
+    seen = storage.stat("a.zip")
+    (root / "new").write_text("put there since")
+    os.replace(root / "new", root / "a.zip")
+    with pytest.raises(StorageError) as caught:
+        storage.move_to_trash("a.zip", expect=seen)
+    assert caught.value.code == "changed"
+    assert (root / "a.zip").read_text() == "put there since"
+    assert not (root / ".dirhive" / "trash").exists() or list((root / ".dirhive" / "trash").iterdir()) == []
+    trash_path = storage.move_to_trash("a.zip", expect=storage.stat("a.zip"))
+    assert not (root / "a.zip").exists() and (root / trash_path).read_text() == "put there since"

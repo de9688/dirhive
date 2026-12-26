@@ -188,6 +188,15 @@ _WIDE = re.compile("[\u0800-\U0010ffff]")  # three bytes or more in UTF-8
 # be UTF-8 by chance, but hardly ever two characters of three bytes.
 _TWO_WIDE = re.compile("[\u0800-\U0010ffff].*[\u0800-\U0010ffff]", re.S)
 _ESCAPED = re.compile("[\udc80-\udcff]")  # a byte that is not UTF-8, decoded with "surrogateescape"
+# Alphabets whose letters take two bytes in UTF-8, by the letters in use today: Latin letters
+# with marks, Greek, Cyrillic, Hebrew, Arabic. A line of a GB18030 file may be in one of them.
+_ALPHABETS = tuple(
+    (re.compile(f"[\x00-\x7f\u00a0-\u00bf{letters}\u0800-\U0010ffff]*"), re.compile(f"[{letters}]"))
+    for letters in ("\u00c0-\u017f", "\u0384-\u03ce", "\u0400-\u045f", "\u05d0-\u05ea", "\u0600-\u06ff"))
+_LATIN, _CYRILLIC = _ALPHABETS[0][1], _ALPHABETS[2][1]
+_IN_A_WORD = re.compile("[A-Za-z][\u00c0-\u017f]|[\u00c0-\u017f][A-Za-z]")
+_CYRILLIC_VOWELS = frozenset("аеёиоуыэюяіїєАЕЁИОУЫЭЮЯІЇЄ")
+_SMALL_THEN_CAPITAL = re.compile("[\u0430-\u045f][\u0400-\u042f]")
 
 
 def _split_raw(data: bytes) -> list[bytes]:
@@ -290,6 +299,36 @@ def encoding_of(handle) -> str | None:
     return detect_encoding(*pieces)
 
 
+def _utf8_after_all(text: str) -> bool:
+    """Whether a line of a GB18030 file is UTF-8 all the same; ``text`` is what it reads as in
+    UTF-8, which it is valid as. Characters of GB18030 are often valid UTF-8 by chance (the
+    usual two bytes of one as a letter of two bytes: "谢谢" as "лл"), so it takes more:
+
+    - two characters of three bytes or more, which hardly ever come up by chance; or
+    - letters of two bytes that are all of one alphabet, one of which ends in a byte (0x80 to
+      0xA0) that no common Chinese character ends in: in GB18030 the line would hold a rare
+      character among characters that are all valid UTF-8. Two such letters at least, or
+      one inside a word in plain Latin letters ("voilà", "straße"); or
+    - Cyrillic without such a letter ("иван", "мама") that looks like words: four letters
+      or more, not all the same, a vowel among them, no capital after a small letter.
+
+    A line this does not make out is read as GB18030, as most of the file is. That goes for
+    a word with one letter like "é", which is as good a Chinese character ("café", "caf茅").
+    """
+    if _TWO_WIDE.search(text):
+        return True
+    letter = next((letter for whole, letter in _ALPHABETS if whole.fullmatch(text)), None)
+    if letter is None:
+        return False
+    letters = [c for c in letter.findall(text) if c.isalpha()]
+    if not letters:
+        return False
+    if any(ord(c) & 0x3F < 0x21 for c in letters):
+        return len(letters) > 1 or (letter is _LATIN and _IN_A_WORD.search(text) is not None)
+    return (letter is _CYRILLIC and len(letters) >= 4 and len(set(letters)) >= 2
+            and not _CYRILLIC_VOWELS.isdisjoint(letters) and not _SMALL_THEN_CAPITAL.search(text))
+
+
 def line_text(raw: bytes, encoding: str) -> str:
     """One line of a file most of whose lines are in ``encoding`` ("utf-8" or "gb18030"). A
     line that is not is read in the other one, as files put together from several are; and
@@ -298,7 +337,7 @@ def line_text(raw: bytes, encoding: str) -> str:
         return raw.decode("ascii")
     try:
         text = raw.decode("utf-8")
-        if encoding == "utf-8" or _TWO_WIDE.search(text):
+        if encoding == "utf-8" or _utf8_after_all(text):
             return text
     except UnicodeDecodeError:
         pass
@@ -345,7 +384,7 @@ def decode_lines(data: bytes, encoding: str) -> list[str]:
                 for line in _split_text(data.decode("utf-8", "surrogateescape"))]
     if encoding == "gb18030" and not data.isascii():
         also = _split_text(data.decode("utf-8", "surrogateescape"))
-        return [line if line.isascii() or _ESCAPED.search(utf8) or not _TWO_WIDE.search(utf8) else utf8
+        return [line if line.isascii() or _ESCAPED.search(utf8) or not _utf8_after_all(utf8) else utf8
                 for line, utf8 in zip(lines, also, strict=True)]
     return lines
 
@@ -412,29 +451,32 @@ def _wanted(name: str, extensions: list[str]) -> bool:
 
 
 def gather(adapter: StorageAdapter, paths: list[str], extensions: list[str], recursive: bool,
-           skipped: list[tuple[str, str]]) -> list[tuple[str, int]]:
-    """(path, size) of every file to read, in order, each once."""
+           skipped: list[tuple[str, str]], identities: dict[str, list] | None = None) -> list[tuple[str, int]]:
+    """(path, size) of every file to read, in order, each once; and in ``identities``, if
+    given, what each is now (file_identity), to tell later whether it is still that file."""
     out: list[tuple[str, int]] = []
     seen: set[str] = set()
 
-    def add(path: str, size: int) -> None:
-        if path not in seen:
-            seen.add(path)
-            out.append((path, size))
+    def add(info: EntryInfo) -> None:
+        if info.path not in seen:
+            seen.add(info.path)
+            out.append((info.path, info.size))
+            if identities is not None:
+                identities[info.path] = file_identity(info)
             if len(out) > MAX_FILES:
-                raise TextError(path, f"more than {MAX_FILES} files were chosen", "too_many_files", 413)
+                raise TextError(info.path, f"more than {MAX_FILES} files were chosen", "too_many_files", 413)
 
     for raw in paths:
         path = normalize(raw)
         info = adapter.stat(path)
         if info.kind == "file":
-            add(info.path, info.size)
+            add(info)
         elif info.kind == "dir":
             below = adapter.walk(path, skipped=skipped) if recursive else adapter.list_dir(path)
             found = sorted((i for i in below if i.kind == "file" and _wanted(i.name, extensions)),
                            key=lambda i: i.path)
             for item in found:
-                add(item.path, item.size)
+                add(item)
         else:
             skipped.append((path, "not a file or folder"))
     return out
@@ -1479,7 +1521,7 @@ def merge(ctx: JobContext, params: dict) -> dict:
                 params = {**params, "structures": plan["shapes"]}
             del plan
         elif params.get("each"):
-            files, skipped = _each_list(ctx, adapter, params)
+            files, skipped, originals = _each_list(ctx, adapter, params)
         else:
             files = gather(adapter, params.get("paths") or [], extensions_of(params),
                            bool(params.get("recursive", True)), skipped)
@@ -1702,23 +1744,29 @@ _SUMS = ("lines_in", "lines_out", "duplicates", "empty", "no_column", "filtered"
 _SHOWN = 50  # files listed in the result
 
 
-def _each_list(ctx: JobContext, adapter: StorageAdapter, params: dict) -> tuple[list[tuple[str, int]], list]:
-    """The files of an ``each`` job and what was skipped while looking for them. Kept in a
-    file until the job ends: a job that goes on after a restart must not take the files it
-    has written for others to tidy, nor lose count of those it has done."""
+def _each_list(ctx: JobContext, adapter: StorageAdapter, params: dict
+               ) -> tuple[list[tuple[str, int]], list, dict[str, list] | None]:
+    """The files of an ``each`` job, what was skipped while looking for them, and what each
+    file was when the job began. Kept in a file until the job ends: a job that goes on after
+    a restart must not take the files it has written for others to tidy, nor lose count of
+    those it has done, nor tidy again a file it had replaced when it was killed: the progress
+    it saved may be a second old, and columns taken or a prefix added twice is a wrong file."""
     kept = _list_path(ctx)
     with contextlib.suppress(OSError, ValueError):
         saved = json.loads(kept.read_text("utf-8"))
-        return [(path, size) for path, size in saved["files"]], [tuple(x) for x in saved["skipped"]]
+        return ([(path, size) for path, size in saved["files"]], [tuple(x) for x in saved["skipped"]],
+                saved.get("originals"))  # none in a list an older version wrote
     skipped: list[tuple[str, str]] = []
+    originals: dict[str, list] = {}
     files = gather(adapter, params.get("paths") or [], extensions_of(params), bool(params.get("recursive", True)),
-                   skipped)
-    if not ctx.resume:  # one that began before there was such a list goes by the folder, as it did
-        kept.parent.mkdir(parents=True, exist_ok=True)
-        new = kept.with_suffix(".new")
-        new.write_text(json.dumps({"files": files, "skipped": skipped}), "utf-8")
-        os.replace(new, kept)
-    return files, skipped
+                   skipped, originals)
+    if ctx.resume:  # one that began before there was such a list goes by the folder, as it did
+        return files, skipped, None
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    new = kept.with_suffix(".new")
+    new.write_text(json.dumps({"files": files, "skipped": skipped, "originals": originals}), "utf-8")
+    os.replace(new, kept)
+    return files, skipped, originals
 
 
 def _list_path(ctx: JobContext) -> pathlib.Path:
@@ -1828,6 +1876,10 @@ class _EachFile:
 
     def left_out(self, index: int, exc: StorageError) -> None:
         """Skips a file for what went wrong with it, or stops the job."""
+        if exc.code == "changed" and self.replaced_before(index):
+            self.done_files += 1  # counted now: the attempt that did it was killed before it saved that
+            self.trashed += 1
+            return
         if isinstance(exc, TextError) and exc.code == "skipped":
             why = exc.message
         elif exc.code in (("changed", "not_enough_space") if isinstance(exc, TextError)
@@ -1836,6 +1888,25 @@ class _EachFile:
         else:
             raise exc
         self.skip(index, self.files[index][0], why)
+
+    def replaced_before(self, index: int) -> bool:
+        """Whether a file that is no longer what it was when the job began was tidied by an
+        earlier attempt of this job, killed before it could save that: then its original is
+        in the trash, put there since the job was made. It is done, not to be tidied again."""
+        from sqlalchemy import select
+
+        from .models import Job, TrashItem
+
+        path = self.files[index][0]
+        original = (self.originals or {}).get(path)
+        if not (self.replace and not self.by_length and original):
+            return False
+        with self.ctx.sessions() as s:
+            job = s.get(Job, self.ctx.job_id)
+            return job is not None and s.scalar(select(TrashItem.id).where(
+                TrashItem.location_id == self.location.id, TrashItem.original_path == path,
+                TrashItem.kind == "file", TrashItem.size == original[3],
+                TrashItem.deleted_at >= job.created_at).limit(1)) is not None
 
     # -- one file
 

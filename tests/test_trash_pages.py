@@ -2,6 +2,7 @@
 # Copyright (C) 2026 DirHive contributors
 """A trash with very many items: read a page at a time, searched, emptied at once."""
 
+import os
 from datetime import timedelta
 
 import pytest
@@ -111,3 +112,21 @@ def test_old_items_are_deleted_batch_after_batch(client, db, monkeypatch):
     with db.sessions() as s:
         assert s.scalar(select(func.count(TrashItem.id))) == 2
     assert len(list((root / ".dirhive" / "trash").iterdir())) == 2
+
+
+def test_the_trash_list_of_a_disk_that_is_away_is_kept(client, db, tmp_path):
+    root = client[2]
+    with db.sessions() as s:
+        s.execute(update(TrashItem).values(deleted_at=utcnow() - timedelta(days=31)))
+        count = s.scalar(select(func.count(TrashItem.id)))
+        s.commit()
+    assert count
+    # The disk drops out: what is left at the path is the empty folder it was mounted on.
+    os.rename(root, tmp_path / "the-disk")
+    os.mkdir(root)
+    assert maintenance.purge_old_trash(db.sessions, 30) == 0
+    with db.sessions() as s:
+        assert s.scalar(select(func.count(TrashItem.id))) == count
+    os.rmdir(root)
+    os.rename(tmp_path / "the-disk", root)
+    assert maintenance.purge_old_trash(db.sessions, 30) == count

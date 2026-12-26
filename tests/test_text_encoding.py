@@ -4,6 +4,7 @@
 line by line, so files that change encoding on the way or have a wrong byte are read right."""
 
 import codecs
+import contextlib
 import dataclasses
 import gzip
 import io
@@ -26,6 +27,10 @@ from conftest import PASSWORD, add_user
 
 ASCII = [f"user{i}@example.com----pass{i}" for i in range(6000)]  # more than the 64 KB looked at of a start
 CHINESE = [f"用户{i}----密码{i}" for i in range(6000)]
+# Alphabets whose letters take two bytes in UTF-8: as bytes, such lines are valid GB18030 too.
+OTHERS = [line for i in range(500) for line in (
+    f"иван{i}@mail.ru:привет", f"иван{i}@mail.ru:123456", f"мама{i}", f"«Москва» {i}", f"καλημέρα{i}:Ελλάδα",
+    f"مرحبا{i}", f"שלום{i}", f"zażółć gęślą jaźń {i}", f"müller{i}@web.de:straße", f"voilà{i}")]
 WRONG = b"x\xff"  # not a character in any encoding
 LOST = "\ufffd\ufffd----\ufffd\ufffd"
 
@@ -48,6 +53,8 @@ FILES = {
     # Files of both encodings put one after the other.
     "mostly-utf8": (_bytes(CHINESE[:4000]) + _bytes(CHINESE[4000:], "gb18030"), CHINESE, "utf-8"),
     "mostly-gb": (_bytes(CHINESE[:4000], "gb18030") + _bytes(CHINESE[4000:]), CHINESE, "gb18030"),
+    # Lines in other alphabets inside a GB18030 file: they used to come out as Chinese characters.
+    "gb-then-alphabets": (_bytes(CHINESE, "gb18030") + _bytes(OTHERS), CHINESE + OTHERS, "gb18030"),
     "mark-then-gb": (codecs.BOM_UTF8 + _bytes(CHINESE[:3000]) + _bytes(CHINESE[3000:], "gb18030"), CHINESE,
                      "utf-8-sig"),
     # A few zero bytes, or UTF-16 without its mark, used to make a file "binary".
@@ -90,12 +97,12 @@ def run(request, client, db, settings, monkeypatch):
         monkeypatch.setattr(textmerge, "BUCKET_BYTES", 20_000)
     worker = Worker(db, dataclasses.replace(settings, text_workers=request.param))
 
-    def go(kind: str, **body) -> dict:
+    def go(kind: str, fails: bool = False, **body) -> dict:
         r = c.post(f"/api/locations/{loc}/text/{kind}", json=body)
         assert r.status_code == 202, r.text
         worker.run_until_idle()
         job = c.get(f"/api/jobs/{r.json()['id']}").json()
-        assert job["state"] == "succeeded", job
+        assert job["state"] == ("failed" if fails else "succeeded"), job
         return job["result"]
     return go
 
@@ -138,7 +145,40 @@ def test_append_and_compare_match_lines_of_both_encodings(run, box):
     assert (box / both["path"]).read_text(encoding="utf-8").splitlines() == CHINESE[:50]
     result = run("append", target="master.txt", paths=["in"])
     assert (result["added"], result["already"]) == (1, 50)
-    assert (box / "master.txt").read_text(encoding="utf-8").splitlines() == [*ASCII, *CHINESE, "新的一行"]
+    # The master stays in its own encoding, and the new line joins it in that.
+    assert (box / "master.txt").read_bytes() == FILES["gb-after-ascii"][0] + "新的一行\n".encode("gb18030")
+
+
+def test_append_leaves_what_the_master_has_as_it_is(run, box, db):
+    """Whatever it is in, even several encodings at once: its bytes stay, and the new lines
+    are added in its encoding with its line ends. It used to be written out again as UTF-8,
+    which turned the lines it read wrongly into other characters for good."""
+    new = ["new@x.com:pw", "новый:пароль", "新用户:新密码"]
+    (box / "in" / "new.txt").write_bytes(_bytes(["john@x.com:hunter2", *new]))
+    mixed = (b"john@x.com:hunter2\r\n" + _bytes(CHINESE[:4], "gb18030")
+             + _bytes(["rené@free.fr:motdepassé", "xiao毛"]) + b"tail:\xff\xfe\n")
+    masters = {  # name: (what it holds, the encoding and the line end of what is added)
+        "mixed.txt": (mixed, "gb18030", "\r\n"),
+        "mark.txt": (codecs.BOM_UTF8 + b"john@x.com:hunter2\r\nb:2\nc:3\rd:4\n", "utf-8", "\r\n"),
+        "no-end.txt": (_bytes(["john@x.com:hunter2", *CHINESE[:5]], "gb18030", "\r\n")[:-2], "gb18030", "\r\n"),
+        "le.txt": (codecs.BOM_UTF16_LE + _bytes(["john@x.com:hunter2", *CHINESE[:5]], "utf-16-le", "\r\n"),
+                   "utf-16-le", "\r\n"),
+        "be.txt": (codecs.BOM_UTF16_BE + _bytes(["john@x.com:hunter2", *CHINESE[:5]], "utf-16-be")[:-2],
+                   "utf-16-be", "\n"),
+        "be-no-mark.txt": (_bytes(["john@x.com:hunter2", *ASCII[:50], *CHINESE[:5]], "utf-16-be"), "utf-16-be", "\n"),
+    }
+    for name, (data, codec, eol) in masters.items():
+        (box / name).write_bytes(data)
+        result = run("append", target=name, paths=["in/new.txt"])
+        assert (result["added"], result["already"], result["rewritten"]) == (3, 1, False), name
+        closing = b"" if data.endswith("\n".encode(codec)) else eol.encode(codec)
+        assert (box / name).read_bytes() == data + closing + "".join(line + eol for line in new).encode(codec), name
+        # Again: all of it is there now, read back from the file as it was written.
+        result = run("append", target=name, paths=["in/new.txt"])
+        assert (result["added"], result["already"]) == (0, 4), name
+    (box / "odd.txt").write_bytes(codecs.BOM_UTF16_LE + "a\n".encode("utf-16-le") + b"x")
+    r = run("append", target="odd.txt", paths=["in/new.txt"], fails=True)
+    assert r["error"]["code"] == "binary"
 
 
 def test_structure_found_of_a_file_that_starts_in_ascii(box):
@@ -168,7 +208,7 @@ def test_unmarked_utf16_in_the_other_tools(run, box, encoding, eol):
     (box / "in" / "new.txt").write_bytes(_bytes([*rows[:9], "新的"]))
     result = run("append", target="in/u.txt", paths=["in/new.txt"])
     assert (result["added"], result["already"]) == (1, 9)
-    assert (box / "in" / "u.txt").read_text(encoding="utf-8").splitlines() == [*rows, "新的"]
+    assert (box / "in" / "u.txt").read_bytes() == _bytes([*rows, "新的"], encoding, eol)  # as it was, and one more
 
 
 def _packed(kind: str) -> bytes:
@@ -224,6 +264,33 @@ def test_line_text():
     assert line_text(WRONG + "用户".encode("gb18030"), "utf-8") == "x\ufffd用户"
     assert line_text(WRONG + "用户".encode(), "gb18030") == "x\ufffd用户"
     assert line_text(b"caf\xe9: 1", "utf-8") == "caf\ufffd: 1"
+
+
+def test_lines_of_other_alphabets_in_a_gb18030_file():
+    for text in [*OTHERS[:10], "пароль:любовь", "олег:qwerty", "анна", "от", "από", "θεός", "كلمة السر", "סיסמה",
+                 "Łódź", "příliš žluťoučký kůň", "où est-il à Paris", "Ærø", "güneş"]:
+        assert line_text(text.encode(), "gb18030") == text, text
+    # Chinese whose bytes happen to be UTF-8 letters stays Chinese: "谢谢" is "лл", "小写" is "Сд",
+    # "魏伟维" is Greek letters, "xiao毛" is "xiaoé", and so on.
+    for text in ("谢谢", "谢谢谢谢", "小写", "小芯芯", "谢芯芯", "肖笑笑", "小小校", "魏伟", "魏伟维", "魏维维",
+                 "喂喂喂", "维系", "细微", "眉毛", "每每", "没", "女", "目", "母", "一一", "路", "小路", "xiao毛",
+                 "baby美", "没ok", "QQ美美", "毛毛123", "张三:密码123"):
+        assert line_text(text.encode("gb18030"), "gb18030") == text, text
+        assert decode_lines((text + "\n").encode("gb18030"), "gb18030") == [text], text
+    # In a UTF-8 file nothing changes: a line is what it reads as there.
+    assert line_text("谢谢".encode("gb18030"), "utf-8") == "лл"
+
+
+def test_no_two_common_chinese_characters_read_as_another_alphabet():
+    """Every pair of the GB2312 characters whose bytes are also a UTF-8 letter or sign."""
+    both = []
+    for lead in range(0xC2, 0xE0):
+        for trail in range(0xA1, 0xC0):
+            with contextlib.suppress(UnicodeDecodeError):
+                both.append(bytes([lead, trail]).decode("gb2312"))
+    assert len(both) == 930
+    data = "".join(f"{a}{b}\n{a}\n" for a in both for b in both[::7]).encode("gb2312")
+    assert decode_lines(data, "gb18030") == data.decode("gb2312").splitlines()
 
 
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "gb18030"])

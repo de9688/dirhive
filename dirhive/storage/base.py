@@ -69,6 +69,21 @@ class CopyStats:
             self.skipped.append(f"{path}: {reason}")
 
 
+@dataclass
+class KeptStats:
+    """What deleting the original of a copy removed, and what it left where it was (a
+    sample) with the reason: entries the copy does not hold as they are now."""
+
+    removed: int = 0
+    kept_count: int = 0
+    kept: list[str] = field(default_factory=list)
+
+    def keep(self, path: str, reason: str) -> None:
+        self.kept_count += 1
+        if len(self.kept) < 50:
+            self.kept.append(f"{path}: {reason}")
+
+
 class StorageError(Exception):
     code = "storage_error"
     status = 500
@@ -171,8 +186,10 @@ class StorageAdapter(ABC):
         """Move or rename. Never replaces an existing entry."""
 
     @abstractmethod
-    def move_to_trash(self, path: str) -> str:
-        """Move an entry into the location's trash and return its path there."""
+    def move_to_trash(self, path: str, *, expect: EntryInfo | None = None) -> str:
+        """Move an entry into the location's trash and return its path there. With ``expect``
+        only the entry it describes (the same file, size and time) is moved: something else
+        that has the name by now stays, and that fails with code ``changed``."""
 
     @abstractmethod
     def restore_from_trash(self, trash_path: str, dst: str) -> EntryInfo:
@@ -192,7 +209,14 @@ class StorageAdapter(ABC):
 
     @abstractmethod
     def remove(self, path: str) -> None:
-        """Delete a file or a whole folder for good (used after a move between disks)."""
+        """Delete a file or a whole folder for good: only for what the caller made itself and
+        is taking back. For the original of a copy there is ``remove_copied``."""
+
+    @abstractmethod
+    def remove_file(self, path: str, expect: EntryInfo) -> bool:
+        """Delete the file at ``path`` for good if it is still the file ``expect`` describes
+        (the same file, size and time). False, and nothing is deleted, if something else has
+        that name by now. Never deletes a folder."""
 
     @abstractmethod
     def move_to(self, src: str, dest: StorageAdapter, dst: str) -> EntryInfo:
@@ -207,6 +231,15 @@ class StorageAdapter(ABC):
         """Copy a file, link or whole folder to ``dst`` (in this or another location).
         The copy appears at ``dst`` only when complete; ``check`` may raise to stop it,
         and then nothing is left behind."""
+
+    @abstractmethod
+    def remove_copied(self, src: str, dest: StorageAdapter, dst: str, *,
+                      check: Callable[[], None] | None = None) -> KeptStats:
+        """Delete ``src`` for good once it was copied to ``dst`` (a move between disks), but
+        only what the copy holds: a file when the copy has it with the same size and time, a
+        link when the copy has the same link, a folder when nothing is left in it. Whatever
+        was added or changed since it was copied, or is still being written, stays and is
+        listed; so does everything when the copy is not there."""
 
     @abstractmethod
     def walk(self, path: str, *, one_filesystem: bool = True,
@@ -228,7 +261,10 @@ class StorageAdapter(ABC):
         Only one writer at a time; returns an object with ``write``, ``truncate``, ``close``."""
 
     @abstractmethod
-    def commit_temp(self, path: str, temp: str, *, overwrite: bool = False) -> EntryInfo: ...
+    def commit_temp(self, path: str, temp: str, *, overwrite: bool = False,
+                    mode: int | None = None) -> EntryInfo:
+        """Put the finished upload in place. It keeps the permissions of the file it replaces;
+        ``mode`` gives them when that file was moved to the trash first."""
 
     @abstractmethod
     def discard_temp(self, path: str, temp: str) -> None: ...
@@ -247,6 +283,15 @@ class StorageAdapter(ABC):
     @abstractmethod
     def adopt_staging(self, folder: str, staging: str, item: str | None, name: str) -> EntryInfo:
         """Rename the staging folder (item None) or one item in it to ``folder/name``."""
+
+    @abstractmethod
+    def merge_staging(self, folder: str, staging: str, item: str, name: str,
+                      replaced: list[tuple[str, str, EntryInfo]]) -> EntryInfo:
+        """Move what is in the folder ``item`` of a staging folder into the folder
+        ``folder/name``, which is there already. A folder both have is gone into in the same
+        way; anything else whose name is taken goes to the trash first and is added to
+        ``replaced`` as (path, trash path, what it was), also when this fails part of the
+        way. Nothing else in ``folder/name`` is touched."""
 
     @abstractmethod
     def remove_staging(self, folder: str, staging: str) -> None: ...

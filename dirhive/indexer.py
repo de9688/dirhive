@@ -12,6 +12,12 @@ Work is committed folder by folder, so the API keeps serving reads, and a cancel
 leaves a consistent index: finished folders are up to date, and the totals of folders
 that were not finished keep their previous values.
 
+A run stops before it changes anything when the location's folder is another folder than the
+one that was indexed and has nothing of what was in it (``another_folder``): most often its
+disk is not mounted, and what is at the path is the empty folder it is mounted on. Taking
+that for "everything was deleted" would empty the index, checksums included, and bring it
+all back as new once the disk is there again. ``accept_empty=True`` indexes it all the same.
+
 A quick run (``quick=True``, used by scheduled scans) does not list a folder whose own
 times, inode and link count are what the index recorded: nothing was added to it, removed
 from it or renamed in it since, so its children are taken from the index and only its
@@ -54,6 +60,30 @@ _BIG_FOLDER_ENTRIES = 2000
 def _i64(value: int) -> int:
     """Fit an unsigned 64-bit number (device, inode) into a signed BIGINT."""
     return value - (1 << 64) if value >= (1 << 63) else value
+
+
+def another_folder(s: Session, location_id: int, adapter: StorageAdapter) -> bool:
+    """True when the location's folder is not the folder that was indexed (another disk, or a
+    new folder under the old name) and holds nothing of what the index has at its top."""
+    try:
+        now = adapter.stat("")
+    except StorageError:
+        return False  # for the caller to run into
+    root = s.execute(select(Entry.id, Entry.dev, Entry.inode)
+                     .where(Entry.location_id == location_id, Entry.path == "")).first()
+    dev = _i64(now.dev)
+    if root is None or (root.dev, root.inode) == (dev, _i64(now.inode)):
+        return False
+    had = {name: was for name, was in s.execute(select(Entry.name, Entry.dev).where(Entry.parent_id == root.id))}
+    if not had:
+        return False
+    try:
+        there = {info.name for info in adapter.list_dir("")}
+    except StorageError:
+        return False
+    # On another disk, what was written since (an upload into the empty folder) has that
+    # disk's number in the index: it is not something that was in the folder indexed.
+    return not any(name in there and (root.dev == dev or was != dev) for name, was in had.items())
 
 
 def _utf8(name: str) -> bool:
@@ -147,9 +177,11 @@ class Indexer:
         commit_rows: int = 5000,
         path: str = "",
         quick: bool = False,
+        accept_empty: bool = False,
     ):
         self.start = normalize(path)
         self.quick = quick
+        self.accept_empty = accept_empty
         self.sessions = sessions
         self.location_id = location_id
         self.adapter = adapter
@@ -179,6 +211,10 @@ class Indexer:
         self._uncommitted = 0
         self._last_commit = self._last_report = time.monotonic()
         try:
+            if not self.accept_empty and another_folder(self.session, self.location_id, self.adapter):
+                raise StorageError(
+                    "", "this is not the folder that was indexed, and nothing that was in it is here "
+                    "(is its disk mounted?); the index was left as it is", code="another_folder", status=409)
             root = self._sync_root(start_info)
             stack = [root]
             while stack:

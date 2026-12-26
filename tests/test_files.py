@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 DirHive contributors
 import dataclasses
+import os
 
 import pytest
 from fastapi.testclient import TestClient
@@ -9,7 +10,7 @@ from sqlalchemy import select
 from dirhive.api import create_app
 from dirhive.indexer import Indexer
 from dirhive.jobs import Worker
-from dirhive.models import Entry
+from dirhive.models import AuditEvent, Entry, TrashItem
 from dirhive.storage.local import LocalStorage
 
 from conftest import PASSWORD, add_user
@@ -64,6 +65,34 @@ def test_upload_new_and_replace(db, setup, tree):
     assert big.status_code == 201 and big.json()["size"] == 3 * 1024 * 1024 + 5
     assert not [p for p in tree.rglob("*.part")]
     assert snapshot(db, loc)["a"][1:3] == (610, 4)
+    totals_match_a_full_reindex(db, loc, tree)
+
+
+def test_a_replaced_upload_goes_to_the_trash(db, setup, tree):
+    admin, loc, login = setup
+    uid = add_user(db, "writer")
+    admin.put(f"/api/users/{uid}/grants/{loc}", json={"level": "write"})
+    writer = login("writer")
+    os.chmod(tree / "top.txt", 0o750)
+    url = f"/api/locations/{loc}/upload"
+    r = writer.put(url, params={"path": "top.txt", "overwrite": "true"}, content=b"the new version")
+    assert r.status_code == 201 and (tree / "top.txt").read_bytes() == b"the new version"
+    assert (tree / "top.txt").stat().st_mode & 0o777 == 0o750  # a replaced file keeps its permissions
+    # The old version can be restored, and only someone who manages the location can delete it.
+    items = admin.get(f"/api/locations/{loc}/trash").json()["items"]
+    assert [(t["original_path"], t["kind"], t["size"], t["files"]) for t in items] == [("top.txt", "file", 10, 1)]
+    with db.sessions() as s:
+        item = s.get(TrashItem, items[0]["id"])
+        assert (tree / item.trash_path).read_bytes() == b"x" * 10
+        event = s.scalars(select(AuditEvent).where(AuditEvent.action == "file.upload")).all()[-1]
+        assert event.details["trash_id"] == item.id
+    assert writer.delete(f"/api/locations/{loc}/trash/{items[0]['id']}").status_code == 403
+    # Nothing to keep: a new name, and an empty file.
+    assert writer.put(url, params={"path": "fresh.txt", "overwrite": "true"}, content=b"1").status_code == 201
+    (tree / "empty.txt").write_bytes(b"")
+    assert writer.put(url, params={"path": "empty.txt", "overwrite": "true"}, content=b"2").status_code == 201
+    assert len(admin.get(f"/api/locations/{loc}/trash").json()["items"]) == 1
+    assert snapshot(db, loc)["top.txt"][:2] == ("file", 15)
     totals_match_a_full_reindex(db, loc, tree)
 
 
@@ -146,6 +175,25 @@ def test_write_access_is_required(db, setup, tree):
     trashed = viewer.post(f"{base}/trash", json={"paths": ["top.txt"]}).json()["results"][0]
     assert viewer.delete(f"{base}/trash/{trashed['trash_id']}").status_code == 403  # emptying needs manage
     assert not (tree / "top.txt").exists()
+
+
+def test_an_index_run_without_the_disk_fails_and_keeps_the_index(db, setup, tree, tmp_path):
+    admin, loc, _ = setup
+    before = snapshot(db, loc)
+    # The disk drops out: what is left at the path is the empty folder it was mounted on.
+    os.rename(tree, tmp_path / "the-disk")
+    os.mkdir(tree)
+    r = admin.post(f"/api/locations/{loc}/index")
+    Worker(db, settings_of(admin)).run_until_idle()
+    job = admin.get(f"/api/jobs/{r.json()['job']['id']}").json()
+    assert job["state"] == "failed" and job["result"]["error"]["code"] == "another_folder", job
+    assert snapshot(db, loc) == before
+    # Only the whole location is indexed "all the same", and only when that is asked for.
+    r = admin.post(f"/api/locations/{loc}/index", json={"accept_empty": True})
+    assert r.json()["job"]["params"] == {"location_id": loc, "accept_empty": True}
+    Worker(db, settings_of(admin)).run_until_idle()
+    assert admin.get(f"/api/jobs/{r.json()['job']['id']}").json()["state"] == "succeeded"
+    assert set(snapshot(db, loc)) == {""}
 
 
 def test_refresh_one_folder(db, setup, tree):

@@ -74,12 +74,12 @@ def test_append_to_a_master_file(client, db, settings, box, monkeypatch, big):
     before = (box / "master.txt").stat().st_mtime_ns
     job = _job(c, db, settings, loc, "append", paths=["new1.txt"], target="master.txt")
     assert job["result"]["added"] == 0 and (box / "master.txt").stat().st_mtime_ns == before
-    # By a column; a GB18030 master is written out as UTF-8.
+    # By a column; a GB18030 master stays GB18030, and what is added is in it too.
     (box / "db.txt").write_bytes("张三@x.com:1\nb@x.com:2\n".encode("gb18030"))
-    (box / "more.txt").write_text("张三@x.com:changed\nc@x.com:3\n")
+    (box / "more.txt").write_text("张三@x.com:changed\n李四@x.com:3\n")
     job = _job(c, db, settings, loc, "append", paths=["more.txt"], target="db.txt", key=KEY)
-    assert job["result"]["rewritten"] is True
-    assert (box / "db.txt").read_text("utf-8").splitlines() == ["张三@x.com:1", "b@x.com:2", "c@x.com:3"]
+    assert job["result"]["rewritten"] is False and job["result"]["encoding"] == "gb18030"
+    assert (box / "db.txt").read_bytes() == "张三@x.com:1\nb@x.com:2\n李四@x.com:3\n".encode("gb18030")
 
 
 @pytest.mark.parametrize("big", [False, True])

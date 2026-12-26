@@ -16,6 +16,7 @@ from dirhive.api import create_app
 from dirhive.indexer import Indexer
 from dirhive.jobs import Worker
 from dirhive.models import AuditEvent, DavLock, Entry, Location, TrashItem
+from dirhive.storage.base import StorageError
 from dirhive.storage.local import LocalStorage
 from dirhive.types import utcnow
 
@@ -196,9 +197,36 @@ def test_writing(db, env, tree):
     # Empty files and .DS_Store are replaced and deleted without a trip to the trash.
     assert dav.put("/dav/media/empty.txt", content=b"").status_code == 201
     assert dav.put("/dav/media/empty.txt", content=b"now with text").status_code == 204
-    assert dav.put("/dav/media/.DS_Store", content=b"junk").status_code == 201
-    assert dav.put("/dav/media/.DS_Store", content=b"junk 2").status_code == 204
+    ds_store, apple_double = b"\x00\x00\x00\x01Bud1" + b"\x00" * 40, b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X"
+    assert dav.put("/dav/media/.DS_Store", content=ds_store).status_code == 201
+    assert dav.put("/dav/media/.DS_Store", content=ds_store + b"more").status_code == 204
     assert dav.delete("/dav/media/.DS_Store").status_code == 204 and not (tree / ".DS_Store").exists()
+    assert dav.put("/dav/media/a/._one.bin", content=apple_double).status_code == 201
+    assert dav.delete("/dav/media/a/._one.bin").status_code == 204
+    assert dav.put("/dav/media/desktop.ini", content=b"[.ShellClassInfo]\r\nIconIndex=0\r\n").status_code == 201
+    assert dav.delete("/dav/media/desktop.ini").status_code == 204
+    with db.sessions() as s:
+        assert s.scalar(select(func.count()).select_from(TrashItem)) == 1
+    # A file that was only given such a name is not one of those notes: it is kept.
+    for name in ("d/._four.TXT", "d/.DS_Store", "d/Thumbs.db", "d/desktop.ini"):
+        to = {"Destination": f"http://testserver/dav/media/{name}"}
+        assert dav.request("MOVE", "/dav/media/d/four.TXT", headers=to).status_code == 201
+        assert dav.delete(f"/dav/media/{name}").status_code == 204 and not (tree / name).exists()
+        with db.sessions() as s:
+            item = s.scalar(select(TrashItem).where(TrashItem.original_path == name))
+            assert (tree / item.trash_path).read_bytes() == b"x" * 40
+            s.delete(item)
+            s.commit()
+        assert dav.put("/dav/media/d/four.TXT", content=b"x" * 40).status_code == 201
+    # Nor is one that is far too big for one, whatever it begins with.
+    assert dav.put("/dav/media/._big", content=apple_double + b"r" * 70_000).status_code == 201
+    assert dav.put("/dav/media/._big", content=apple_double).status_code == 204
+    with db.sessions() as s:
+        item = s.scalar(select(TrashItem).where(TrashItem.original_path == "._big"))
+        assert (tree / item.trash_path).stat().st_size == len(apple_double) + 70_000
+        s.delete(item)
+        s.commit()
+    assert dav.delete("/dav/media/._big").status_code == 204
     with db.sessions() as s:
         assert s.scalar(select(func.count()).select_from(TrashItem)) == 1
     assert dav.put("/dav/media/nope/x.txt", content=b"x").status_code == 409
@@ -220,6 +248,38 @@ def test_writing(db, env, tree):
     assert dav.delete("/dav/media/").status_code == 403 and dav.delete("/dav/").status_code == 403
     assert not list(tree.rglob("*.part"))
     index_matches_disk(db, loc, tree)
+
+
+def test_an_empty_file_that_became_a_folder_is_not_deleted_for_good(db, env, tree, monkeypatch):
+    dav = env.dav
+    (tree / "holder").write_bytes(b"")
+    real = LocalStorage.remove_file
+
+    def remove_file(self, path, expect):
+        # Between the look at the empty file and its deletion, a folder takes its name.
+        os.unlink(tree / "holder")
+        (tree / "holder").mkdir()
+        (tree / "holder" / "thesis.txt").write_text("months of work")
+        return real(self, path, expect)
+
+    monkeypatch.setattr(LocalStorage, "remove_file", remove_file)
+    assert dav.delete("/dav/media/holder").status_code == 204
+    with db.sessions() as s:
+        (item,) = s.scalars(select(TrashItem)).all()
+        assert (item.original_path, item.kind) == ("holder", "dir")
+        assert (tree / item.trash_path / "thesis.txt").read_text() == "months of work"
+
+
+def test_remove_file_takes_only_the_file_it_was_shown(tree):
+    storage = LocalStorage(str(tree))
+    seen = storage.stat("top.txt")
+    (tree / "top.txt").write_bytes(b"other text")  # the same size, written later
+    os.utime(tree / "top.txt", ns=(seen.mtime_ns + 1, seen.mtime_ns + 1))
+    assert not storage.remove_file("top.txt", seen) and (tree / "top.txt").exists()
+    assert not storage.remove_file("a", storage.stat("a")) and (tree / "a" / "one.bin").exists()
+    assert storage.remove_file("top.txt", storage.stat("top.txt")) and not (tree / "top.txt").exists()
+    with pytest.raises(StorageError):
+        storage.remove_file("top.txt", seen)
 
 
 def test_upload_limit(db, settings, tree):
@@ -281,6 +341,57 @@ def test_copy_and_move(db, env, tree, tmp_path):
         moved = s.scalar(select(AuditEvent).where(AuditEvent.action == "file.move",
                                                   AuditEvent.target_id == f"{loc}:a2"))
         assert moved.details == {"to": "a2", "to_location_id": other, "via": "webdav"}
+
+
+def test_move_between_disks_deletes_only_what_was_copied(db, env, tree, tmp_path, monkeypatch):
+    dav, loc = env.dav, env.loc
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+    other = env.admin.post("/api/locations", json={"name": "other", "root": str(other_root)}).json()["id"]
+    env.admin.post(f"/api/locations/{other}/index")
+    Worker(db, env.app.state.settings).run_until_idle()
+
+    def move_to(self, src, dest, dst):
+        raise StorageError(src, "on another disk", code="cross_device", status=409)
+
+    monkeypatch.setattr(LocalStorage, "move_to", move_to)
+
+    def to(path):
+        return {"Destination": f"http://testserver/dav/{path}"}
+
+    # Nothing in the way: all of it moves.
+    assert dav.request("MOVE", "/dav/media/d", headers=to("other/d")).status_code == 201
+    assert (other_root / "d" / "four.TXT").exists() and not (tree / "d").exists()
+    # Something that cannot be copied: the original stays whole, and the answer says so.
+    os.mkfifo(tree / "a" / "b" / "pipe")
+    r = dav.request("MOVE", "/dav/media/a", headers=to("other/a"))
+    assert r.status_code == 403 and "could not be copied" in r.text
+    assert (tree / "a" / "b" / "c" / "three.bin").exists() and (tree / "a" / "b" / "pipe").exists()
+    assert (other_root / "a" / "one.bin").exists()  # the copy that was made is kept, and indexed
+    r = dav.request("COPY", "/dav/media/a", headers=to("other/a2"))
+    assert r.status_code == 403 and "could not be copied" in r.text and (other_root / "a2" / "one.bin").exists()
+    os.unlink(tree / "a" / "b" / "pipe")
+    # Something added while it was being copied: it stays in the original.
+    real = LocalStorage.copy_to
+
+    def copy_to(self, src, dest, dst, **kw):
+        result = real(self, src, dest, dst, **kw)
+        (tree / "a" / "b" / "late.txt").write_text("saved during the move")
+        return result
+
+    monkeypatch.setattr(LocalStorage, "copy_to", copy_to)
+    r = dav.request("MOVE", "/dav/media/a", headers=to("other/a3"))
+    assert r.status_code == 403 and "stay in the original" in r.text
+    assert (tree / "a" / "b" / "late.txt").read_text() == "saved during the move"
+    assert not (tree / "a" / "one.bin").exists() and (other_root / "a3" / "b" / "c" / "three.bin").exists()
+    Worker(db, env.app.state.settings).run_until_idle()
+    index_matches_disk(db, loc, tree)
+    index_matches_disk(db, other, other_root)
+    assert snapshot(db, loc)["a"] == ("dir", 21, 1, 1)
+    with db.sessions() as s:
+        events = [e.details for e in s.scalars(select(AuditEvent).where(
+            AuditEvent.action == "file.copy", AuditEvent.target_id == f"{loc}:a").order_by(AuditEvent.id))]
+    assert [(e["to"], e["not_copied"], e["left_behind"]) for e in events] == [("a", 1, 0), ("a2", 1, 0), ("a3", 0, 1)]
 
 
 def test_locks(db, env, tree):

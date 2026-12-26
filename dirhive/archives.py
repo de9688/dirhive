@@ -282,6 +282,9 @@ def _sevenzip(settings, *args: str, memory_mb: int = SEVENZIP_MEMORY_MB, cpu: in
 
 _ENCRYPTED = re.compile(rb"encrypted|wrong password|enter password", re.I)
 _WRONG = re.compile(rb"wrong password", re.I)
+# How 7-Zip says the disk it writes to is full (the system's words for errors 28 and 122).
+_FULL = re.compile(rb"no space left on device|disk quota exceeded|not enough space on the disk|errno=(?:28|122)\b",
+                   re.I)
 MAX_PASSWORD = 256
 
 
@@ -621,7 +624,7 @@ def extract(ctx: JobContext, params: dict) -> dict:
 
 
 def _extract(ctx: JobContext, params: dict) -> dict:
-    from .tasks import _index_write, free_name, queue_index
+    from .tasks import free_name
 
     settings = ctx.settings
     with ctx.sessions() as s:
@@ -705,6 +708,7 @@ def _extract(ctx: JobContext, params: dict) -> dict:
         problems = _extraction_problems(result, params["path"], password)
 
         stats = adapter.clean_staging(dest, staging)
+        cleaned_away = stats.removed_count
         if not stats.top:
             raise ArchiveError(params["path"], "nothing could be extracted from the archive"
                                + (": " + problems[0] if problems else ""), "archive_unreadable")
@@ -726,29 +730,43 @@ def _extract(ctx: JobContext, params: dict) -> dict:
             renamed += name != _stem(archive.first)
             made.append(adapter.adopt_staging(dest, staging, None, name))
         else:
-            for item, is_dir in stats.top:
-                want = join(dest, item)
-                there = _stat_or_none(adapter, want)
-                name = item
-                if there is not None:
-                    if policy == "skip":
-                        kept_existing.append(want)
-                        continue
-                    if policy == "replace":
-                        replaced.append((want, adapter.move_to_trash(want), there))
-                    else:
-                        name = free_name(adapter, dest, item, is_dir)
-                        renamed += 1
+            try:
+                for item, is_dir in stats.top:
+                    want = join(dest, item)
+                    there = _stat_or_none(adapter, want)
+                    name = item
+                    if there is not None:
+                        if policy == "skip":
+                            kept_existing.append(want)
+                            continue
+                        if policy == "replace" and is_dir and there.kind == "dir":
+                            # A folder is not replaced whole: what it has besides stays, and only
+                            # what the archive has under the same name inside goes to the trash.
+                            made.append(adapter.merge_staging(dest, staging, item, item, replaced))
+                            continue
+                        if policy == "replace":
+                            replaced.append((want, adapter.move_to_trash(want), there))
+                        else:
+                            name = free_name(adapter, dest, item, is_dir)
+                            renamed += 1
+                    try:
+                        made.append(adapter.adopt_staging(dest, staging, item, name))
+                    except StorageError:
+                        if replaced and replaced[-1][0] == want:
+                            _, trash_path, _ = replaced.pop()
+                            try:
+                                adapter.restore_from_trash(trash_path, want)
+                            except StorageError:
+                                log.exception("could not put %s back from the trash", want)
+                        raise
+            except BaseException:
+                # What is in place stays, so what it replaced must be found in the trash: left
+                # out of the trash list, it would be deleted unseen when the trash is emptied.
                 try:
-                    made.append(adapter.adopt_staging(dest, staging, item, name))
-                except StorageError:
-                    if replaced and replaced[-1][0] == want:
-                        _, trash_path, _ = replaced.pop()
-                        try:
-                            adapter.restore_from_trash(trash_path, want)
-                        except StorageError:
-                            log.exception("could not put %s back from the trash", want)
-                    raise
+                    _record_placed(ctx, location, made, replaced)
+                except Exception:
+                    log.exception("could not record what %s replaced before it failed", params["path"])
+                raise
             adapter.remove_staging(dest, staging)
     except BaseException:
         if staging_fd >= 0:
@@ -760,8 +778,12 @@ def _extract(ctx: JobContext, params: dict) -> dict:
         raise
 
     # The archive itself, when asked: every volume to the trash, now that its files are out.
+    # All of them, that is: an archive with something that did not come out stays where it is.
+    not_out = (len(left_out) + cleaned_away + int(child_result.get("skipped_count") or 0) + len(problems)
+               + int(result.returncode != 0) + int((nested or {}).get("left_out") or 0))
+    source_kept = bool(params.get("trash_source") and made and not_out)
     source_trashed: list[tuple[str, str, EntryInfo]] = []
-    if params.get("trash_source") and made:
+    if params.get("trash_source") and made and not source_kept:
         folder = split(normalize(params["path"]))[0]
         for volume in archive.volumes:
             rel = join(folder, volume)
@@ -772,16 +794,7 @@ def _extract(ctx: JobContext, params: dict) -> dict:
                 source_trashed.append((rel, adapter.move_to_trash(rel), there))
             except StorageError:
                 log.exception("could not move %s to the trash after extracting it", rel)
-    record_trashed(ctx, location, replaced + source_trashed)
-
-    for info in made:
-        def write(s: Session, info=info) -> None:
-            entry = index_ops.record_created(s, location.id, info)
-            if entry is not None and info.kind == "dir":
-                queue_index(s, location.id, info.path, ctx.created_by)
-        _index_write(ctx, write)
-        events.emit("file.created", location_id=location.id, path=info.path, kind=info.kind,
-                    user_id=ctx.created_by)
+    _record_placed(ctx, location, made, replaced + source_trashed)
     skipped = left_out + [list(x) for x in stats.removed] + (child_result.get("skipped") or [])
     return {
         "target": made[0].path if into_folder else dest,
@@ -792,6 +805,7 @@ def _extract(ctx: JobContext, params: dict) -> dict:
         "replaced": [rel for rel, _, _ in replaced][:50],
         "replaced_count": len(replaced),
         "trashed": [rel for rel, _, _ in source_trashed],
+        "source_kept": source_kept,
         "created": [i.path for i in made][:50],
         "files": stats.files, "dirs": stats.dirs, "bytes": stats.bytes,
         "skipped": skipped[:50],
@@ -801,6 +815,23 @@ def _extract(ctx: JobContext, params: dict) -> dict:
         "junk_skipped": junk_files,
         "nested": nested,
     }
+
+
+def _record_placed(ctx: JobContext, location: Location, made: list[EntryInfo],
+                   trashed: list[tuple[str, str, EntryInfo]]) -> None:
+    """Index, trash list and events for what an extraction put in place and what it moved to
+    the trash for that."""
+    from .tasks import _index_write, queue_index
+
+    record_trashed(ctx, location, trashed)
+    for info in made:
+        def write(s: Session, info=info) -> None:
+            entry = index_ops.record_created(s, location.id, info)
+            if entry is not None and info.kind == "dir":
+                queue_index(s, location.id, info.path, ctx.created_by)
+        _index_write(ctx, write)
+        events.emit("file.created", location_id=location.id, path=info.path, kind=info.kind,
+                    user_id=ctx.created_by)
 
 
 def job_password(ctx: JobContext, params: dict) -> str | None:
@@ -818,6 +849,9 @@ def _extraction_problems(result: limits.Result, path: str, password: str | None)
     """The errors 7-Zip reported, once it is clear the extraction did not fail as a whole."""
     if password is not None and result.returncode != 0 and _WRONG.search(result.errors):
         raise _wrong_password(path)
+    if result.returncode == limits.NO_ROOM or (result.returncode != 0 and _FULL.search(result.errors)):
+        # What was written is cut short or empty; none of it is kept, and the archive stays.
+        raise ArchiveError(path, "the disk filled up while the archive was being extracted", "not_enough_space", 507)
     if result.returncode not in (0, 1, 2):
         raise ArchiveError(path, "the archive could not be extracted: "
                            + result.errors.decode(errors="replace").strip()[-300:], "archive_unreadable")
@@ -871,6 +905,12 @@ def _run_extraction(ctx: JobContext, opened: _Opened, listing: Listing, out_fd: 
                     argv.append(f"workers={count}")
             result = limits.stream(argv, on_output=on_output, check=ctx.check,
                                    pass_fds=(*fds, *([list_fd] if list_fd is not None else [])), timeout=timeout)
+        if result.returncode == 0 and not child_result:
+            # It always says how it ended; 1 and 2, which from 7-Zip mean "done, with warnings",
+            # are no answer from it either (it stopped on something unforeseen).
+            result = limits.Result(3, result.output, result.errors or b"the extraction stopped without a result")
+        elif result.returncode in (1, 2):
+            result = limits.Result(3, result.output, result.errors)
         return result, child_result, left_out
     percent = re.compile(rb"(\d{1,3})%")
 
@@ -1072,6 +1112,7 @@ def _extract_nested(ctx: JobContext, root_fd: int, depth: int, password: str | N
     sevenzip = sevenzip_path(ctx.settings) is not None
     extracted: list[str] = []
     skipped: list[list[str]] = []
+    left_out = 0  # entries of the archives inside that did not come out (those archives are gone)
     scan = [""]
     for _level in range(depth):
         made: list[str] = []
@@ -1082,7 +1123,7 @@ def _extract_nested(ctx: JobContext, root_fd: int, depth: int, password: str | N
                 continue
             ctx.progress(message=f"inside: {rel}", force=True)
             try:
-                folder, size = _extract_inner(ctx, root_fd, rel, password, skip_junk, room, sevenzip)
+                folder, size, without = _extract_inner(ctx, root_fd, rel, password, skip_junk, room, sevenzip)
             except ArchiveError as exc:
                 skipped.append([rel, exc.message])
                 continue
@@ -1091,19 +1132,21 @@ def _extract_nested(ctx: JobContext, root_fd: int, depth: int, password: str | N
                 continue
             extracted.append(rel)
             made.append(folder)
+            left_out += without
             if room is not None:
                 room -= size
         scan = made
         if not scan:
             break
     return {"extracted": len(extracted), "archives": extracted[:50], "skipped": skipped[:50],
-            "skipped_count": len(skipped)}
+            "skipped_count": len(skipped), "left_out": left_out}
 
 
 def _extract_inner(ctx: JobContext, root_fd: int, rel: str, password: str | None, skip_junk: bool,
-                   room: int | None, sevenzip: bool) -> tuple[str, int]:
+                   room: int | None, sevenzip: bool) -> tuple[str, int, int]:
     """Extract the archive at ``rel`` (below the staging folder) into a folder next to it
-    and remove it: the new folder's path and the bytes it holds."""
+    and remove it: the new folder's path, the bytes it holds and how many entries of the
+    archive did not come out."""
     settings = ctx.settings
     folder, name = split(rel)
     fmt = _single_archive(name)
@@ -1138,11 +1181,13 @@ def _extract_inner(ctx: JobContext, root_fd: int, rel: str, password: str | None
                 if opened.key != listing.key:
                     raise ArchiveError(rel, "it changed while it was read", "changed")
                 wanted = {e["path"] for e in listing.entries if e["path"] not in junk} if junk else None
-                result, _child, _left = _run_extraction(
+                result, child, left = _run_extraction(
                     ctx, opened, listing, out_fd, only=False, files=files, junk=junk, wanted=wanted,
                     biggest=max((e["size"] for e in files), default=0), password=password,
                     report=lambda done, message: ctx.progress(message=f"inside: {rel}"))
-            _extraction_problems(result, rel, password)
+            problems = _extraction_problems(result, rel, password)
+            without = (len(left) + int(child.get("skipped_count") or 0) + len(problems)
+                       + int(result.returncode != 0))
         except BaseException:
             os.close(out_fd)
             out_fd = -1
@@ -1152,7 +1197,7 @@ def _extract_inner(ctx: JobContext, root_fd: int, rel: str, password: str | None
             if out_fd >= 0:
                 os.close(out_fd)
         os.unlink(name, dir_fd=dir_fd)
-        return join(folder, target), size
+        return join(folder, target), size, without
     finally:
         os.close(dir_fd)
 
@@ -1202,6 +1247,13 @@ def record_trashed(ctx: JobContext, location: Location, items: list[tuple[str, s
         events.emit("file.removed", location_id=location.id, path=rel, user_id=ctx.created_by, trashed=True)
 
 
+def record_volumes_trashed(ctx: JobContext, location: Location, folder: str, volumes: list[EntryInfo],
+                           trashed: list[tuple[str, str]]) -> None:
+    """record_trashed for the volumes of an archive a job replaced."""
+    by_path = {join(folder, v.name): v for v in volumes}
+    record_trashed(ctx, location, [(rel, trash_path, by_path[rel]) for rel, trash_path in trashed])
+
+
 def tar_compression(name: str) -> str:
     lower = name.lower()
     if lower.endswith((".tar.gz", ".tgz")):
@@ -1239,28 +1291,69 @@ def _list_new(settings, fmt: str, staging_fd: int, name: str, password: str | No
     return _parse_slt(result.output.decode("utf-8", errors="replace"), wall_clock=fmt == "zip")
 
 
-def put_in_place(adapter: StorageAdapter, archive: ArchiveSet, staging: str, new_name: str, convert: bool,
-                 replace: bool, trashed: list[tuple[str, str]]) -> EntryInfo:
+def archive_key(location_id: int, path: str) -> str:
+    """The concurrency key of the jobs that make an archive anew: one at a time for each
+    archive, each working on what the one before it left."""
+    digest = hashlib.sha256(path.encode("utf-8", "surrogatepass")).hexdigest()[:40]
+    return f"archive:{location_id}:{digest}"
+
+
+def check_opened(opened: _Opened, listing: Listing | None, volumes: list[EntryInfo], path: str) -> None:
+    """The opened archive is the one that was listed and looked at: it is what the job reads
+    and, when the job replaces it, what goes to the trash."""
+    seen = tuple((v.inode, v.size, v.mtime_ns) for v in volumes)
+    if opened.key != seen or (listing is not None and opened.key != listing.key):
+        raise ArchiveError(path, "the archive changed while it was being checked; try again", "changed", 409)
+
+
+def trash_volumes(adapter: StorageAdapter, archive: ArchiveSet, volumes: list[EntryInfo],
+                  trashed: list[tuple[str, str]]) -> None:
+    """Move every volume of an archive that was made anew to the trash (listed in
+    ``trashed``): the files the new one was made from, and no others. When one of them is
+    another file by now (a second job or an upload was faster), all go back and the job
+    fails, rather than undo what the other one did."""
+    try:
+        for name, was in zip(archive.volumes, volumes, strict=True):
+            rel = join(archive.folder, name)
+            trashed.append((rel, adapter.move_to_trash(rel, expect=was)))
+    except StorageError as exc:
+        put_back(adapter, trashed)
+        if exc.code != "changed":
+            raise
+        raise ArchiveError(join(archive.folder, archive.first),
+                           "the archive was changed while the new one was being made; nothing was changed, try again",
+                           "changed", 409) from exc
+
+
+def put_back(adapter: StorageAdapter, trashed: list[tuple[str, str]]) -> None:
+    """Take what a job moved to the trash out of it again. What cannot go back stays in
+    ``trashed``, for the trash list."""
+    left = []
+    for rel, trash_path in reversed(trashed):
+        try:
+            adapter.restore_from_trash(trash_path, rel)
+        except StorageError:
+            log.exception("could not put %s back from the trash", rel)
+            left.append((rel, trash_path))
+    trashed[:] = left[::-1]
+
+
+def put_in_place(adapter: StorageAdapter, archive: ArchiveSet, volumes: list[EntryInfo], staging: str,
+                 new_name: str, convert: bool, replace: bool, trashed: list[tuple[str, str]]) -> EntryInfo:
     """Give the checked new archive in the staging folder its name: with ``replace`` every
-    volume of the old one goes to the trash first (listed in ``trashed``) and comes back if
-    that fails; otherwise, or when converted, a free name next to it."""
+    volume of the old one (``volumes``: what they were when the job read them) goes to the
+    trash first (listed in ``trashed``) and comes back if that fails; otherwise, or when
+    converted, a free name next to it."""
     folder = archive.folder
     if replace:
-        for volume in archive.volumes:
-            rel = join(folder, volume)
-            trashed.append((rel, adapter.move_to_trash(rel)))
+        trash_volumes(adapter, archive, volumes, trashed)
         final = archive.first if not convert else _free_archive_name(adapter, folder, new_name)
     else:
         final = _free_archive_name(adapter, folder, new_name)
     try:
         info = adapter.adopt_staging(folder, staging, new_name, final)
     except StorageError:
-        for rel, trash_path in reversed(trashed):
-            try:
-                adapter.restore_from_trash(trash_path, rel)
-            except StorageError:
-                log.exception("could not put %s back from the trash", rel)
-        trashed.clear()
+        put_back(adapter, trashed)
         raise
     adapter.remove_staging(folder, staging)
     return info
@@ -1366,8 +1459,7 @@ def _clean(ctx: JobContext, params: dict) -> dict:
     trashed: list[tuple[str, str]] = []
     try:
         with _Opened(adapter, archive, settings) as opened:
-            if opened.key != listing.key:
-                raise ArchiveError(path, "the archive changed while it was being checked; try again", "changed", 409)
+            check_opened(opened, listing, volumes, path)
             fds = (*opened.fds, staging_fd)
             if archive.engine == "python":
                 out_fd = os.open(new_name, _NEW_FILE, 0o644, dir_fd=staging_fd)
@@ -1454,7 +1546,7 @@ def _clean(ctx: JobContext, params: dict) -> dict:
         os.close(staging_fd)
         staging_fd = -1
 
-        info = put_in_place(adapter, archive, staging, new_name, convert, replace, trashed)
+        info = put_in_place(adapter, archive, volumes, staging, new_name, convert, replace, trashed)
     except BaseException:
         if staging_fd >= 0:
             os.close(staging_fd)
@@ -1462,10 +1554,10 @@ def _clean(ctx: JobContext, params: dict) -> dict:
             adapter.remove_staging(folder, staging)
         except StorageError:
             log.exception("could not remove the staging folder %s in %s", staging, folder)
+        record_volumes_trashed(ctx, location, folder, volumes, trashed)  # what could not go back
         raise
 
-    by_path = {join(folder, v.name): v for v in volumes}
-    record_trashed(ctx, location, [(rel, trash_path, by_path[rel]) for rel, trash_path in trashed])
+    record_volumes_trashed(ctx, location, folder, volumes, trashed)
     _index_write(ctx, lambda s: index_ops.record_created(s, location.id, info))
     events.emit("file.created", location_id=location.id, path=info.path, kind="file", user_id=ctx.created_by)
     removed_files = [e for e in removed if e["kind"] == "file"]

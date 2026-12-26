@@ -22,7 +22,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from . import audit
+from .indexer import another_folder
 from .models import Location, TrashItem, UploadSession
+from .paths import PathError
 from .storage import adapter_for
 from .storage.base import StorageError
 from .types import utcnow
@@ -78,22 +80,41 @@ def purge_old_trash(sessions: sessionmaker[Session], days: int, seconds: float =
     most: a job may put many thousands of files there in a day, and the next run goes on."""
     until = time.monotonic() + seconds
     purged = 0
+    away = _locations_away(sessions) if days > 0 else []
     while days > 0:
-        gone = _purge_some(sessions, days)
+        gone = _purge_some(sessions, days, away)
         purged += gone
         if gone < _BATCH or time.monotonic() > until:
             break
     return purged
 
 
-def _purge_some(sessions: sessionmaker[Session], days: int) -> int:
+def _locations_away(sessions: sessionmaker[Session]) -> list[int]:
+    """Locations with a trash whose folder is not the one that was indexed and has nothing of
+    it (see dirhive.indexer): most often a disk that is not mounted. Their trash is not there
+    to be deleted, and its list is kept for when the disk is back."""
+    away = []
+    with sessions() as s:
+        ids = select(TrashItem.location_id).distinct()
+        for location in s.scalars(select(Location).where(Location.enabled.is_(True), Location.id.in_(ids))):
+            try:
+                if another_folder(s, location.id, adapter_for(location)):
+                    away.append(location.id)
+            except (StorageError, PathError):
+                continue
+    if away:
+        log.warning("the trash of locations %s is left alone: their folders are not the ones that were indexed", away)
+    return away
+
+
+def _purge_some(sessions: sessionmaker[Session], days: int, away: list[int]) -> int:
     cutoff = utcnow() - timedelta(days=days)
     purged = 0
     with sessions() as s:
         rows = s.execute(
             select(TrashItem, Location)
             .join(Location, TrashItem.location_id == Location.id)
-            .where(TrashItem.deleted_at < cutoff, Location.enabled.is_(True))
+            .where(TrashItem.deleted_at < cutoff, Location.enabled.is_(True), TrashItem.location_id.not_in(away))
             .order_by(TrashItem.id)
             .limit(_BATCH)
         ).all()

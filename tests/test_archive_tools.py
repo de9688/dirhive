@@ -116,10 +116,71 @@ def test_extract_here_with_taken_names(client, db, settings, box, policy):
         assert sorted(r["kept_existing"]) == ["docs", "readme.txt"] and r["kept_existing_count"] == 2
         assert sorted(p.name for p in (box / "docs").iterdir()) == ["mine.txt"]
     else:
+        # The folder that is there is gone into, not replaced whole: what it has besides stays.
         assert (box / "readme.txt").read_text() == "top readme"
-        assert sorted(p.name for p in (box / "docs").iterdir()) == ["guide.TXT", "img"]
-        assert sorted(r["replaced"]) == ["docs", "readme.txt"]
-        assert _trash(c, loc) == ["docs", "readme.txt"]
+        assert sorted(p.name for p in (box / "docs").iterdir()) == ["guide.TXT", "img", "mine.txt"]
+        assert (box / "docs" / "mine.txt").read_text() == "mine"
+        assert r["replaced"] == ["readme.txt"] and _trash(c, loc) == ["readme.txt"]
+    _no_staging_left(box)
+
+
+def test_replace_takes_only_what_the_archive_has_out_of_a_folder(client, db, settings, box):
+    c, loc = client
+    (box / "docs" / "img" / "old").mkdir(parents=True)
+    (box / "docs" / "guide.TXT").write_text("old guide")
+    (box / "docs" / "mine.txt").write_text("mine")
+    (box / "docs" / "img" / "cover.jpg").write_text("old cover")
+    (box / "docs" / "img" / "old" / "scan.jpg").write_text("mine too")
+    (box / "deep").write_text("a file where the archive has a folder")
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    job = _run(c, db, settings, f"/api/locations/{loc}/extract",
+               {"path": "mixed.zip", "entries": ["docs", "deep"], "into_folder": False, "on_conflict": "replace"})
+    assert job["state"] == "succeeded", job
+    assert _files(box / "docs") == ["guide.TXT", "img/cover.jpg", "img/old/scan.jpg", "mine.txt"]
+    assert (box / "docs" / "guide.TXT").read_bytes() == FILES["docs/guide.TXT"]
+    assert (box / "docs" / "img" / "cover.jpg").read_bytes() == FILES["docs/img/cover.jpg"]
+    assert (box / "deep" / "readme.txt").read_bytes() == FILES["deep/readme.txt"]
+    taken = ["deep", "docs/guide.TXT", "docs/img/cover.jpg"]
+    assert sorted(job["result"]["replaced"]) == taken and job["result"]["replaced_count"] == 3
+    assert _trash(c, loc) == taken
+    # The search index has what is on the disk now.
+    listed = c.get(f"/api/locations/{loc}/entries", params={"path": "docs"}).json()["items"]
+    assert {e["name"]: e["size"] for e in listed} == {"guide.TXT": 5, "mine.txt": 4,
+                                                      "img": len(FILES["docs/img/cover.jpg"]) + len("mine too")}
+    _no_staging_left(box)
+
+
+def test_a_replace_that_fails_lists_what_it_moved_to_the_trash(client, db, settings, box, monkeypatch):
+    from dirhive.storage.base import StorageError
+    from dirhive.storage.local import LocalStorage
+
+    c, loc = client
+    (box / "data.bin").write_text("old data")
+    (box / "readme.txt").write_text("old readme")
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    real = LocalStorage.adopt_staging
+
+    def adopt(self, folder, staging, item, name):
+        if item == "readme.txt":
+            raise StorageError(name, "the disk went away", code="io_error", status=500)
+        return real(self, folder, staging, item, name)
+    monkeypatch.setattr(LocalStorage, "adopt_staging", adopt)
+    job = _run(c, db, settings, f"/api/locations/{loc}/extract",
+               {"path": "mixed.zip", "entries": ["data.bin", "readme.txt"], "into_folder": False,
+                "on_conflict": "replace", "trash_source": True})
+    assert job["state"] == "failed", job
+    # The one that could not be put in place is back; the one that was is new, and what it
+    # replaced is in the trash list, where it can be restored from (and is seen before the
+    # trash is emptied).
+    assert (box / "readme.txt").read_text() == "old readme"
+    assert (box / "data.bin").read_bytes() == FILES["data.bin"]
+    assert _trash(c, loc) == ["data.bin"] and (box / "mixed.zip").exists()
+    item = c.get(f"/api/locations/{loc}/trash").json()["items"][0]
+    assert item["size"] == len("old data")
+    listed = c.get(f"/api/locations/{loc}/entries").json()["items"]
+    assert {e["name"]: e["size"] for e in listed}["data.bin"] == len(FILES["data.bin"])
     _no_staging_left(box)
 
 
@@ -159,6 +220,65 @@ def test_extract_then_trash_the_archive(client, db, settings, box):
     job = _run(c, db, settings, f"/api/locations/{loc}/extract",
                {"path": "other.zip", "extensions": ["jpg"], "trash_source": True})
     assert job["state"] == "failed" and (box / "other.zip").exists()
+
+
+def test_an_archive_with_something_left_out_is_not_moved_to_the_trash(client, db, settings, box):
+    c, loc = client
+    with zipfile.ZipFile(box / "partly.zip", "w") as z:
+        z.writestr("fine.txt", "fine")
+        z.writestr("../outside.txt", "left out: an unsafe path")
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    job = _run(c, db, settings, f"/api/locations/{loc}/extract", {"path": "partly.zip", "trash_source": True})
+    assert job["state"] == "succeeded", job
+    r = job["result"]
+    assert r["skipped_count"] == 1 and r["trashed"] == [] and r["source_kept"] is True
+    assert (box / "partly.zip").exists() and _trash(c, loc) == []
+    assert (box / "partly" / "fine.txt").read_text() == "fine"
+    # What is left out on purpose (Mac leftovers, with skip_junk) does not keep it.
+    job = _run(c, db, settings, f"/api/locations/{loc}/extract", {"path": "mixed.zip", "trash_source": True})
+    assert job["result"]["junk_skipped"] and job["result"]["source_kept"] is False
+    assert _trash(c, loc) == ["mixed.zip"]
+
+
+# The extracting child with a disk that fills up after some bytes: its writes to files fail
+# the way they do then, everything else is the real thing.
+_FULL_DISK = """
+import errno, os, runpy, sys
+real, room = os.write, [int(sys.argv[1])]
+def write(fd, data):
+    room[0] -= len(data)
+    if room[0] < 0:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+    return real(fd, data)
+os.write = write
+sys.argv = ["archive_child", *sys.argv[2:]]
+runpy.run_module("dirhive.archive_child", run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_a_disk_that_fills_up_fails_the_extraction(client, db, settings, box, monkeypatch, workers):
+    import dataclasses
+    import sys
+
+    from dirhive import archives
+
+    monkeypatch.setattr(archives, "PARALLEL_BYTES", 0)
+    monkeypatch.setattr(archives, "_python_child", lambda *args: [sys.executable, "-c", _FULL_DISK, "150000", *args])
+    _zip(box / "big.zip", {f"f{i:02d}.bin": bytes([i]) * 20_000 for i in range(30)})
+    c, loc = client
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    r = c.post(f"/api/locations/{loc}/extract", json={"path": "big.zip", "trash_source": True})
+    assert r.status_code == 202, r.text
+    Worker(db, dataclasses.replace(settings, text_workers=workers)).run_until_idle()
+    job = c.get(f"/api/jobs/{r.json()['id']}").json()
+    # Not "done, with 23 files left out": nothing is kept, and the archive is where it was.
+    assert job["state"] == "failed", job
+    assert job["result"]["error"]["code"] == "not_enough_space"
+    assert not (box / "big").exists() and (box / "big.zip").exists() and _trash(c, loc) == []
+    _no_staging_left(box)
 
 
 @needs_7z

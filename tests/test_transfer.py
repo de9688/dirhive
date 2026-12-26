@@ -125,6 +125,70 @@ def test_move_between_locations_and_remove(tree, tmp_path):
         dst.remove("b")
 
 
+def test_remove_copied_deletes_only_what_the_copy_holds(tree, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    src, dst = LocalStorage(str(tree)), LocalStorage(str(other))
+    (tree / "a" / "link").symlink_to("one.bin")
+    src.copy_to("a", dst, "copy")
+    # Meanwhile: a new file, a file that changed, an upload still being written, a new folder,
+    # and a link that now points elsewhere.
+    (tree / "a" / "b" / "new.txt").write_text("uploaded during the copy")
+    (tree / "a" / "one.bin").write_bytes(b"y" * 100)  # the same size, a newer time
+    temp = new_temp_name()
+    (tree / "a" / "b" / "c" / temp).write_bytes(b"partial")
+    (tree / "a" / "later").mkdir()
+    os.unlink(tree / "a" / "link")
+    (tree / "a" / "link").symlink_to("b/two.bin")
+    kept = src.remove_copied("a", dst, "copy")
+    left = sorted(str(p.relative_to(tree)) for p in (tree / "a").rglob("*"))
+    assert left == ["a/b", "a/b/c", f"a/b/c/{temp}", "a/b/new.txt", "a/later", "a/link", "a/one.bin"]
+    assert kept.kept_count == 5 and kept.removed == 2  # two.bin and three.bin
+    assert sorted(x.split(": ")[0] for x in kept.kept) == [
+        f"a/b/c/{temp}", "a/b/new.txt", "a/later", "a/link", "a/one.bin"]
+    assert (other / "copy" / "b" / "c" / "three.bin").exists()  # the copy is never touched
+
+    # Nothing changed: all of it goes, links too.
+    (tree / "d" / "link").symlink_to("four.TXT")
+    src.copy_to("d", dst, "d")
+    kept = src.remove_copied("d", dst, "d")
+    assert kept.kept_count == 0 and kept.removed == 3 and not (tree / "d").exists()
+    # A file on its own.
+    src.copy_to("top.txt", dst, "top.txt")
+    assert src.remove_copied("top.txt", dst, "top.txt").removed == 1 and not (tree / "top.txt").exists()
+
+
+def test_remove_copied_keeps_everything_without_the_copy(tree, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    src, dst = LocalStorage(str(tree)), LocalStorage(str(other))
+    for to in ("a", "gone/a"):  # not there, nor the folder it was in
+        kept = src.remove_copied("a", dst, to)
+        assert (kept.removed, kept.kept_count) == (0, 1) and kept.kept == ["a: it is not in the copy"]
+    assert (tree / "a" / "b" / "c" / "three.bin").exists()
+    src.copy_to("a", dst, "a")
+    os.unlink(other / "a" / "b" / "two.bin")  # someone took a file out of the copy
+    kept = src.remove_copied("a", dst, "a")
+    assert kept.kept == ["a/b/two.bin: it is not in the copy"] and (tree / "a" / "b" / "two.bin").exists()
+    assert not (tree / "a" / "one.bin").exists() and not (tree / "a" / "b" / "c").exists()
+    with pytest.raises(StorageError):
+        src.remove_copied("nothing", dst, "a")
+
+
+def test_copy_times_on_coarser_filesystems():
+    from dirhive.storage.local import _same_time
+
+    t = 1_766_700_000_123_456_789
+    assert _same_time(t, t)
+    assert _same_time(t, t - t % 100)  # NTFS: 100 ns
+    assert _same_time(t, t - t % 10_000_000)  # exFAT: 10 ms
+    assert _same_time(t, t - t % 1_000_000_000) and _same_time(t, t - t % 1_000_000_000 + 1_000_000_000)
+    assert _same_time(t, t - t % 2_000_000_000)  # FAT: 2 s
+    assert not _same_time(t, t + 1) and not _same_time(t, t - 1_000_000_000)
+    assert not _same_time(t, t - t % 1_000_000_000 - 1_000_000_000)  # a whole second older
+    assert not _same_time(t - t % 1_000_000_000, t)  # changed within the second after
+
+
 def test_makedirs_and_clear_trash(tree):
     st = LocalStorage(str(tree))
     made = st.makedirs("a/x/y")
@@ -262,6 +326,92 @@ def test_move_keeps_the_original_when_the_copy_is_incomplete(db, two, tree, monk
     job = job_of(admin, r["job"]["id"])
     assert job["state"] == "failed" and job["result"]["items"][0]["error"]["code"] == "incomplete_copy"
     assert (tree / "a" / "one.bin").exists() and (other / "a" / "one.bin").exists()
+
+
+def _other_disk(monkeypatch):
+    def move_to(self, src, dest, dst):
+        raise StorageError(src, "on another disk", code="cross_device", status=409)
+
+    monkeypatch.setattr(LocalStorage, "move_to", move_to)
+
+
+def test_move_between_disks_keeps_what_was_added_meanwhile(db, two, tree, monkeypatch):
+    admin, loc, loc2, other, worker, _ = two
+    _other_disk(monkeypatch)
+    real, temp = LocalStorage.copy_to, new_temp_name()
+
+    def copy_to(self, src, dest, dst, **kw):
+        result = real(self, src, dest, dst, **kw)
+        if src == "a":  # while it was copied, someone uploaded a file into it and began another
+            (tree / "a" / "b" / "report.txt").write_text("uploaded during the move")
+            (tree / "a" / temp).write_bytes(b"half an upload")
+        return result
+
+    monkeypatch.setattr(LocalStorage, "copy_to", copy_to)
+    r = admin.post(f"/api/locations/{loc}/move",
+                   json={"paths": ["a", "top.txt"], "target": "", "target_location_id": loc2}).json()
+    worker.run_until_idle()
+    job = job_of(admin, r["job"]["id"])
+    first, second = job["result"]["items"]
+    assert job["state"] == "succeeded" and (job["result"]["done"], job["result"]["failed"]) == (1, 1)
+    assert first["state"] == "failed" and first["error"]["code"] == "original_changed"
+    assert first["left_behind"] == 2 and sorted(x.split(": ")[0] for x in first["left_behind_sample"]) == [
+        f"a/{temp}", "a/b/report.txt"]
+    assert second["state"] == "done" and not (tree / "top.txt").exists()
+    # What the copy holds is gone from the original; the rest is where it was.
+    assert (tree / "a" / "b" / "report.txt").read_text() == "uploaded during the move"
+    assert (tree / "a" / temp).exists()
+    assert not (tree / "a" / "one.bin").exists() and not (tree / "a" / "b" / "c").exists()
+    assert (other / "a" / "b" / "c" / "three.bin").exists() and not (other / "a" / "b" / "report.txt").exists()
+    # The index follows: the folder is still listed, with what is left in it.
+    assert snapshot(db, loc)["a"][1:3] == (24, 1)
+    totals_match_a_full_reindex(db, loc, tree)
+    totals_match_a_full_reindex(db, loc2, other)
+
+
+def test_retrying_a_copied_move_looks_at_the_copy_first(db, settings, two, tree, monkeypatch):
+    admin, loc, loc2, other, worker, _ = two
+    _other_disk(monkeypatch)
+    # The worker dies right after the copy, before the original is deleted, and gives up.
+    undo = crash_on(monkeypatch, tasks, "_delete_original", 1, before=True)
+    r = admin.post(f"/api/locations/{loc}/move",
+                   json={"paths": ["a"], "target": "", "target_location_id": loc2}).json()
+    with pytest.raises(Crash):
+        worker.run_until_idle()
+    undo()
+    with db.sessions() as s:
+        s.execute(update(Job).where(Job.id == r["job"]["id"]).values(
+            attempts=3, lease_expires_at=utcnow() - timedelta(seconds=1)))
+        s.commit()
+    Worker(db, settings).run_until_idle()
+    job = job_of(admin, r["job"]["id"])
+    assert job["state"] == "failed" and job["result"]["items"][0]["state"] == "copied"
+    # The move failed and the original is whole, so the user clears what it left at the target.
+    assert admin.post(f"/api/locations/{loc2}/trash", json={"paths": ["a"]}).json()["results"][0]["ok"]
+    assert admin.delete(f"/api/locations/{loc2}/trash").status_code == 200
+    assert not (other / "a").exists()
+    again = admin.post(f"/api/jobs/{job['id']}/retry").json()
+    Worker(db, settings).run_until_idle()
+    job = job_of(admin, again["id"])
+    # The copy was gone, so it was made again before the original went.
+    assert job["state"] == "succeeded" and job["result"]["items"][0]["state"] == "done"
+    assert not (tree / "a").exists() and (other / "a" / "b" / "c" / "three.bin").read_bytes() == b"x" * 300
+    totals_match_a_full_reindex(db, loc, tree)
+    totals_match_a_full_reindex(db, loc2, other)
+
+
+def test_a_copied_move_keeps_what_its_copy_lost(db, settings, two, tree, monkeypatch):
+    admin, loc, loc2, other, worker, _ = two
+    _other_disk(monkeypatch)
+    undo = crash_on(monkeypatch, tasks, "_delete_original", 1, before=True)
+    r = admin.post(f"/api/locations/{loc}/move",
+                   json={"paths": ["a"], "target": "", "target_location_id": loc2}).json()
+    crash_then_rerun(db, settings, worker, undo, lambda: os.unlink(other / "a" / "b" / "two.bin"))
+    job = job_of(admin, r["job"]["id"])
+    item = job["result"]["items"][0]
+    assert job["state"] == "failed" and item["error"]["code"] == "original_changed"
+    assert item["left_behind_sample"] == ["a/b/two.bin: it is not in the copy"]
+    assert (tree / "a" / "b" / "two.bin").exists() and not (tree / "a" / "one.bin").exists()
 
 
 def test_retry_resumes_where_the_transfer_stopped(db, two, tree):
@@ -448,8 +598,9 @@ def test_a_move_between_disks_saves_before_and_after_deleting(db, settings, two,
         with db.sessions() as s:
             return [i["state"] for i in s.scalars(select(Job).order_by(Job.id.desc())).first().result["items"]]
 
-    seen, remove = [], LocalStorage.remove
-    monkeypatch.setattr(LocalStorage, "remove", lambda self, path: (seen.append(states()), remove(self, path)))
+    seen, remove = [], LocalStorage.remove_copied
+    monkeypatch.setattr(LocalStorage, "remove_copied",
+                        lambda self, *a, **k: (seen.append(states()), remove(self, *a, **k))[1])
     undo = crash_on(monkeypatch, tasks, "_record_new", 3, before=True)
 
     def between():
@@ -546,6 +697,27 @@ def test_resumable_upload(db, two, tree):
     assert admin.post(base, json={"path": "a", "size": 1}).json()["error"]["code"] == "is_a_directory"
     assert admin.post(base, json={"path": "top.txt", "size": 1}).json()["error"]["code"] == "already_exists"
     assert admin.post(base, json={"path": "top.txt", "size": 1, "overwrite": True}).status_code == 201
+
+
+def test_a_replaced_resumable_upload_goes_to_the_trash(db, two, tree):
+    admin, loc, _, _, _, _ = two
+    os.chmod(tree / "top.txt", 0o750)
+    base = f"/api/locations/{loc}/uploads"
+    up = admin.post(base, json={"path": "top.txt", "size": 6, "overwrite": True}).json()
+    assert admin.patch(f"{base}/{up['id']}", content=b"new", headers={"Upload-Offset": "0"}).json() == {
+        "offset": 3, "complete": False}
+    assert (tree / "top.txt").read_bytes() == b"x" * 10  # untouched until the last byte is in
+    with db.sessions() as s:
+        assert s.scalars(select(TrashItem)).all() == []
+    r = admin.patch(f"{base}/{up['id']}", content=b"er!", headers={"Upload-Offset": "3"}).json()
+    assert r["complete"] and (tree / "top.txt").read_bytes() == b"newer!"
+    assert (tree / "top.txt").stat().st_mode & 0o777 == 0o750  # a replaced file keeps its permissions
+    with db.sessions() as s:
+        (item,) = s.scalars(select(TrashItem)).all()
+        assert (item.original_path, item.kind, item.size) == ("top.txt", "file", 10)
+        assert (tree / item.trash_path).read_bytes() == b"x" * 10
+    assert snapshot(db, loc)["top.txt"][:2] == ("file", 6)
+    totals_match_a_full_reindex(db, loc, tree)
 
 
 def test_resumable_upload_belongs_to_its_user(db, two):

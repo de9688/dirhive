@@ -6,6 +6,52 @@ upgrades the database).
 
 ## [Unreleased]
 
+### Fixes: files that could be lost or changed
+
+- A move to another disk deleted the whole original folder once the copy was made, also
+  what had been added to it or changed in it while it was being copied (an upload still
+  being written, a file another program saved). Now only what the copy holds, the same size
+  and time, is deleted from the original; the rest stays where it was, and the item fails
+  with `original_changed` and says how many entries stayed (`left_behind`). The same over
+  WebDAV, where a move or copy that left something out answers `403` instead of `201`.
+- Retrying a move that had stopped between copying and deleting the original deleted the
+  original without looking for the copy. It is now copied again when the copy is gone.
+- Uploading over a file (`overwrite`, also for uploads in parts) replaced it for good; the
+  old version now goes to the trash, as it does over WebDAV and in the editor.
+- WebDAV deleted files named like system notes (`._x`, `.DS_Store`, `Thumbs.db`,
+  `desktop.ini`) for good whatever they were, so renaming a file and deleting it went
+  around the trash. Only small files that start the way such notes do are deleted for good
+  now. An empty file that became a folder between the check and the delete is no longer
+  deleted with everything in it.
+- `text/append` wrote a master file that was not UTF-8 out again as UTF-8. The master is
+  now left byte for byte as it is, and the new lines are added in its encoding.
+- In a GB18030 file, a line of Russian, Greek, Hebrew, Arabic or accented Latin text saved
+  as UTF-8 was read as Chinese characters and written out wrong. Such lines are recognised
+  where the bytes cannot be ordinary Chinese text. A word whose only other letters are ones
+  like é or ü, or a Russian word of fewer than four letters, still reads as GB18030: the
+  same bytes are common Chinese words.
+- Tidying text files in place (`each`), stopped by a crash and started again, tidied files
+  a second time that it had finished since its last saved step. It now knows each original
+  by its size and time and passes over files it replaced before.
+- A disk that filled up while a zip or tar archive was extracted left empty and cut-off
+  files, called the job done and, when asked, moved the archive to the trash. The job now
+  fails with `not_enough_space` and keeps nothing of what it wrote. An archive is only moved
+  to the trash (`trash_source`) when everything in it came out; otherwise it stays and the
+  result says so (`source_kept`).
+- Extracting into the current folder with `replace` moved a whole folder of the same name
+  to the trash, also for one new file in it. Folders are gone into now: only files the
+  archive has under the same name are replaced. When such a job failed part of the way,
+  what it had moved to the trash was missing from the trash list; it is listed now.
+- Two jobs on one archive (remove entries and add files, say) both started from the same
+  archive, and the one that finished last undid the other. They run one after the other
+  now, and a job whose archive was replaced by something else meanwhile fails with
+  `changed` instead of taking the new one away.
+- An index run while the location's disk was not mounted read the empty folder as
+  "everything was deleted" and emptied the index, checksums included; old trash items of
+  that location were dropped from the trash list. The run now fails with `another_folder`
+  and changes nothing (`accept_empty`, or `dirhive index --accept-empty`, for a folder
+  that really is new and empty), and the trash list is kept.
+
 ### Locations
 
 - Administrators can browse the server's folders when adding a location

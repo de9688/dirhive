@@ -30,8 +30,8 @@ import stat
 from . import jobsecrets, limits
 from .archives import (CONVERT_FORMATS, MAX_ENTRIES, _DIR_FD, _WRONG, ArchiveError, ArchiveSet, _for_password,
                        _free_archive_name, _list_new, _needs_password, _Opened, _password_input, _run_extraction,
-                       _sevenzip, _stem, _write_list, _wrong_password, list_archive, record_trashed, resolve,
-                       sevenzip_path)
+                       _sevenzip, _stem, _write_list, _wrong_password, check_opened, list_archive, put_back,
+                       record_volumes_trashed, resolve, sevenzip_path, trash_volumes)
 from .jobs import JobContext, register
 from .paths import join, normalize
 from .storage.base import StorageError
@@ -211,9 +211,7 @@ def convert(ctx: JobContext, params: dict) -> dict:
         content_fd = os.open("c", _DIR_FD, dir_fd=staging_fd)
         try:
             with _Opened(adapter, archive, settings) as opened:
-                if listing is not None and opened.key != listing.key:
-                    raise ArchiveError(path, "the archive changed while it was being checked; try again",
-                                       "changed", 409)
+                check_opened(opened, listing, volumes, path)
                 if listing is not None and not rescue:
                     files = [e for e in listing.entries if e["kind"] == "file"]
                     result, _child, left_out = _run_extraction(
@@ -284,9 +282,7 @@ def convert(ctx: JobContext, params: dict) -> dict:
         os.close(staging_fd)
         staging_fd = -1
         if replace:
-            for volume in archive.volumes:
-                rel = join(folder, volume)
-                trashed.append((rel, adapter.move_to_trash(rel)))
+            trash_volumes(adapter, archive, volumes, trashed)
         try:
             names = _free_names(adapter, folder, _stem(archive.first), fmt, len(made) if volume_mb else 0)
             infos = []
@@ -299,12 +295,7 @@ def convert(ctx: JobContext, params: dict) -> dict:
                     adapter.remove(rel)
                 except StorageError:
                     pass
-            for rel, trash_path in reversed(trashed):
-                try:
-                    adapter.restore_from_trash(trash_path, rel)
-                except StorageError:
-                    pass
-            trashed.clear()
+            put_back(adapter, trashed)
             raise
         adapter.remove_staging(folder, staging)
     except BaseException:
@@ -314,10 +305,10 @@ def convert(ctx: JobContext, params: dict) -> dict:
             adapter.remove_staging(folder, staging)
         except StorageError:
             pass
+        record_volumes_trashed(ctx, location, folder, volumes, trashed)  # what could not go back
         raise
 
-    by_path = {join(folder, v.name): v for v in volumes}
-    record_trashed(ctx, location, [(rel, trash_path, by_path[rel]) for rel, trash_path in trashed])
+    record_volumes_trashed(ctx, location, folder, volumes, trashed)
     for info in infos:
         created(ctx, location, info)
     ctx.progress(done=total, total=total, message="done", force=True)

@@ -67,7 +67,15 @@ LISTING_PAGE_MAX = 5000  # entries on the plain HTML page a browser gets for a f
 _UPLOAD_BUFFER = 1024 * 1024
 _SEEN_EVERY = timedelta(minutes=5)
 _LOCK_TOKEN = re.compile(r"<((?:opaquelocktoken|urn:uuid):[^<>\s]+)>")
-_JUNK = {".ds_store", "thumbs.db", "desktop.ini"}
+# The notes Windows and macOS leave everywhere, by how each begins. Only a file that is one
+# counts as one: a file that was merely given such a name is kept like any other.
+_JUNK = {
+    ".ds_store": (b"\x00\x00\x00\x01Bud1",),
+    "thumbs.db": (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",),
+    "desktop.ini": (b"[", b"\xef\xbb\xbf[", b"\xff\xfe[\x00"),
+}
+_APPLE_DOUBLE = (b"\x00\x05\x16\x07",)  # the "._name" files macOS keeps beside every file
+_JUNK_MAX = 64 * 1024  # they are a few kB
 _XML = "application/xml; charset=utf-8"
 _LIVE = ("resourcetype", "displayname", "getcontentlength", "getlastmodified", "creationdate", "getetag",
          "getcontenttype", "supportedlock", "lockdiscovery")
@@ -661,21 +669,35 @@ def _get(call: Call) -> Response:
     return file_response(call.request, adapter, target.rel)
 
 
-def _disposable(info: EntryInfo) -> bool:
+def _disposable(adapter, rel: str, info: EntryInfo) -> bool:
     """Replaced or deleted for good rather than kept in the trash: empty files (clients make
     them to hold a name before they write) and the notes Windows and macOS leave everywhere."""
-    return info.kind == "file" and (info.size == 0 or info.name.casefold() in _JUNK or info.name.startswith("._"))
+    if info.kind != "file":
+        return False
+    if info.size == 0:
+        return True
+    name = info.name.casefold()
+    starts = _JUNK.get(name) or (_APPLE_DOUBLE if name.startswith("._") else None)
+    if starts is None or info.size > _JUNK_MAX:
+        return False
+    try:
+        with adapter.open_read(rel) as fh:
+            return fh.read(16).startswith(starts)
+    except StorageError:
+        return False
 
 
 def _take_away(call: Call, location: Location, adapter, rel: str, info: EntryInfo) -> bool:
     """Move ``rel`` to the trash (True), or delete it if it is disposable (False)."""
     user_id = call.caller.user.id
-    if _disposable(info):
-        adapter.remove(rel)
-        index_ops.record_removed(call.s, location.id, rel)
-        call.s.commit()
-        events.emit("file.removed", location_id=location.id, path=rel, user_id=user_id, trashed=False)
-        return False
+    if _disposable(adapter, rel, info):
+        # Only the file that was looked at: what took its name since is not disposable.
+        if adapter.remove_file(rel, info):
+            index_ops.record_removed(call.s, location.id, rel)
+            call.s.commit()
+            events.emit("file.removed", location_id=location.id, path=rel, user_id=user_id, trashed=False)
+            return False
+        info = _stat(adapter, rel)
     trash_path = adapter.move_to_trash(rel)
     size, files, _ = index_ops.record_removed(call.s, location.id, rel)
     call.s.add(TrashItem(location_id=location.id, original_path=rel, trash_path=trash_path, kind=info.kind,
@@ -740,7 +762,7 @@ async def _put(call: Call) -> Response:
             if existing is not None:
                 # The old version goes to the trash just before the new one takes its place.
                 current = _stat_or_none(adapter, target.rel)
-                if current is not None and current.kind == "file" and not _disposable(current):
+                if current is not None and current.kind == "file" and not _disposable(adapter, target.rel, current):
                     _take_away(call, location, adapter, target.rel, current)
             info = pending.commit()
         except BaseException:
@@ -842,10 +864,16 @@ def _copy_or_move(call: Call, *, move: bool) -> Response:
         except StorageError as exc:
             if exc.code != "cross_device":
                 raise
-            # Another disk: copy, then delete the original (it is safe at the destination).
-            new, _ = src_adapter.copy_to(source.rel, dst_adapter, dest.rel)
-            src_adapter.remove(source.rel)
+            # Another disk: copy, then delete of the original what the copy holds.
+            new, stats = src_adapter.copy_to(source.rel, dst_adapter, dest.rel)
             in_place = False
+            if stats.skipped_count:
+                raise _copied_in_part(call, source, dest, new, not_copied=stats.skipped_count) from None
+            kept = src_adapter.remove_copied(source.rel, dst_adapter, new.path)
+            if kept.kept_count:
+                if kept.removed:  # the folder is still there, with less in it
+                    queue_index(call.s, source.location.id, source.rel, user_id)
+                raise _copied_in_part(call, source, dest, new, left_behind=kept.kept_count) from None
         if same and in_place:
             index_ops.record_moved(call.s, source.location.id, source.rel, new)
         else:
@@ -862,7 +890,9 @@ def _copy_or_move(call: Call, *, move: bool) -> Response:
         if info.kind == "dir" and depth == "0":
             new = dst_adapter.mkdir(dest.rel)
         else:
-            new, _ = src_adapter.copy_to(source.rel, dst_adapter, dest.rel)
+            new, stats = src_adapter.copy_to(source.rel, dst_adapter, dest.rel)
+            if stats.skipped_count:
+                raise _copied_in_part(call, source, dest, new, not_copied=stats.skipped_count)
         _record_new(call, dest.location.id, new)
         audit(call.request, call.s, "file.copy", call.caller.user, target_type="path",
               target_id=f"{source.location.id}:{source.rel}",
@@ -870,6 +900,26 @@ def _copy_or_move(call: Call, *, move: bool) -> Response:
         call.s.commit()
         events.emit("file.created", location_id=dest.location.id, path=new.path, kind=new.kind, user_id=user_id)
     return Response(status_code=204 if existing is not None else 201)
+
+
+def _copied_in_part(call: Call, source: Target, dest: Target, new: EntryInfo, *, not_copied: int = 0,
+                    left_behind: int = 0) -> DavError:
+    """The answer when a copy is there but the request did not do all it was asked: some
+    entries could not be copied (a move then keeps the whole original), or a move found
+    entries that were added or changed meanwhile, which stay in the original. The copy is
+    recorded, so nothing on disk is unknown to the index."""
+    _record_new(call, dest.location.id, new)
+    audit(call.request, call.s, "file.copy", call.caller.user, target_type="path",
+          target_id=f"{source.location.id}:{source.rel}",
+          details={"to": dest.rel, "to_location_id": dest.location.id, "via": "webdav", "incomplete": True,
+                   "not_copied": not_copied, "left_behind": left_behind})
+    call.s.commit()
+    events.emit("file.created", location_id=dest.location.id, path=new.path, kind=new.kind,
+                user_id=call.caller.user.id)
+    if not_copied:
+        return DavError(403, f"{not_copied} entries could not be copied; the original is whole")
+    return DavError(403, f"{left_behind} entries were added or changed while they were being copied; "
+                         "they stay in the original")
 
 
 def _on_disk(adapter, rel: str) -> str:
