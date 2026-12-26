@@ -24,7 +24,7 @@ from typing import Any
 from collections import Counter
 from collections.abc import Callable, Iterable
 
-from sqlalchemy import false, func, literal, or_, select, update
+from sqlalchemy import false, func, literal, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -194,14 +194,18 @@ class Queue:
         self.sessions = sessions
         self.lease = timedelta(seconds=lease_seconds)
 
-    def claim(self, worker_id: str, kinds: Iterable[str]) -> Job | None:
+    def claim(self, worker_id: str, kinds: Iterable[str], skip: Iterable[int] = ()) -> Job | None:
         """Start the most urgent queued job of one of ``kinds``, or return None.
 
         Workers call this every second, so finding nothing costs one read: the UPDATE runs only
         when there is a job to take (on SQLite even an UPDATE that matches nothing takes the
         database's write lock, and the web server would wait for it).
+
+        ``skip``: the jobs this worker still has a thread for. One of them is queued again
+        when its lease ran out (the database could not be reached for a while), before its
+        thread has heard of it: taken now, it would be run twice at once.
         """
-        kinds = list(kinds)
+        kinds, skip = list(kinds), list(skip)
         if not kinds:
             return None
         jobs = Job.__table__
@@ -219,6 +223,7 @@ class Queue:
                 cand.c.kind.in_(kinds),
                 cand.c.cancel_requested == false(),
                 or_(cand.c.concurrency_key.is_(None), ~key_busy),
+                *([cand.c.id.notin_(skip)] if skip else []),
             )
             .order_by(cand.c.priority.desc(), cand.c.id)
             .limit(1)
@@ -302,6 +307,20 @@ class Queue:
                     handled += 1
                     if state != QUEUED:
                         ended.append((r.id, r.kind, state, r.location_id))
+            # A queued job that is to be cancelled is taken by nobody. None is left that way
+            # any more, but one that an earlier version left is ended here.
+            for r in s.execute(select(Job.id, Job.kind, Job.location_id)
+                               .where(Job.state == QUEUED, Job.cancel_requested == true())).all():
+                result = s.execute(
+                    update(Job)
+                    .where(Job.id == r.id, Job.state == QUEUED, Job.cancel_requested == true())
+                    .values(state=CANCELLED, finished_at=now, updated_at=now)
+                    .execution_options(synchronize_session=False)
+                )
+                if result.rowcount:
+                    add_event(s, r.id, "cancelled before it started")
+                    handled += 1
+                    ended.append((r.id, r.kind, CANCELLED, r.location_id))
             s.commit()
         return handled, ended
 
@@ -374,18 +393,31 @@ class Queue:
             return bool(res.rowcount)
 
     def requeue(self, job_id: int, worker_id: str, reason: str) -> bool:
-        """Give a job back without counting the attempt (the worker is shutting down)."""
+        """Give a job back without counting the attempt (the worker is shutting down). One
+        that was asked to stop in the meantime is cancelled instead: nobody takes a queued job
+        that is to be cancelled, and it would wait for ever, in the way of the next one."""
         now = utcnow()
+        mine = (Job.id == job_id, Job.lease_owner == worker_id, Job.state == RUNNING)
         with self.sessions() as s:
             res = s.execute(
                 update(Job)
-                .where(Job.id == job_id, Job.lease_owner == worker_id, Job.state == RUNNING)
+                .where(*mine, Job.cancel_requested == false())
                 .values(state=QUEUED, lease_owner=None, lease_expires_at=None,
                         attempts=Job.attempts - 1, updated_at=now)
                 .execution_options(synchronize_session=False)
             )
             if res.rowcount:
                 add_event(s, job_id, f"queued again: {reason}", level="warning")
+            else:
+                res = s.execute(
+                    update(Job)
+                    .where(*mine)
+                    .values(state=CANCELLED, lease_owner=None, lease_expires_at=None, finished_at=now,
+                            updated_at=now)
+                    .execution_options(synchronize_session=False)
+                )
+                if res.rowcount:
+                    add_event(s, job_id, "cancelled")
             s.commit()
             return bool(res.rowcount)
 
@@ -516,7 +548,9 @@ class Worker:
         so an idle worker makes a single query per round however many kinds it runs."""
         started = 0
         while not self.stopping.is_set():
-            job = self.queue.claim(self.worker_id, self._kinds_with_room())
+            with self._lock:
+                running = list(self._running)
+            job = self.queue.claim(self.worker_id, self._kinds_with_room(), running)
             if job is None:
                 break
             ctx = JobContext(self, job)

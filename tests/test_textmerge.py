@@ -3,6 +3,8 @@
 """Merging text files and removing repeated lines."""
 
 import codecs
+import dataclasses
+import os
 
 import pytest
 from fastapi.testclient import TestClient
@@ -45,6 +47,118 @@ def _merge(c, db, settings, loc, **body):
     assert r.status_code == 202, r.text
     Worker(db, settings).run_until_idle()
     return c.get(f"/api/jobs/{r.json()['id']}").json()
+
+
+# An expression that takes about twice as long with every "a" more: seconds on this line.
+SLOW = {"find": "(a+)+$", "to": "", "regex": True}
+SLOW_LINE = "a" * 26 + "b\n"
+
+
+@pytest.mark.parametrize("body", [
+    {"replace": [SLOW]},
+    {"replace": [SLOW], "sort": "asc"},
+    {"filter": {"mode": "drop", "words": ["(a+)+$"], "regex": True}},
+    {"check": {"format": "regex", "pattern": "(a+)+"}},
+    {"replace": [SLOW], "each": True, "each_mode": "replace"},
+    {"replace": [SLOW], "each": True, "each_mode": "new", "min_length": 1, "max_length": 40, "by_length": True},
+], ids=["replace", "sorted", "filter", "check", "each", "each by length"])
+@pytest.mark.parametrize("workers", [1, 3])
+def test_an_expression_that_does_not_end_fails_the_job(client, db, settings, box, monkeypatch, body, workers):
+    c, loc = client
+    monkeypatch.setattr(textmerge, "PATTERN_SECONDS", 0.2)
+    monkeypatch.setattr(textmerge, "_PER_HELPER", 1)
+    before = (box / "lists" / "a.txt").read_bytes() + b"\n" + SLOW_LINE.encode()
+    (box / "lists" / "a.txt").write_bytes(before)
+    r = c.post(f"/api/locations/{loc}/text/merge", json={"paths": ["lists"], "name": "all.txt", **body})
+    assert r.status_code == 202, r.text
+    Worker(db, dataclasses.replace(settings, text_workers=workers)).run_until_idle()
+    job = c.get(f"/api/jobs/{r.json()['id']}").json()
+    assert job["state"] == "failed" and job["result"]["error"]["code"] == "slow_pattern", job
+    assert (box / "lists" / "a.txt").read_bytes() == before and not (box / "all.txt").exists()
+    assert not list((settings.data_dir / "tmp").glob("*"))
+
+
+def test_an_expression_of_the_users_is_not_run_by_the_job_itself(client, db, settings, box, monkeypatch):
+    """The process of the jobs would stand still for as long as the expression takes: no other
+    job would go on, and this one could not be cancelled."""
+    c, loc = client
+    here = os.getpid()
+    ran = []
+    real = textmerge.line_steps
+
+    def steps(params, stats):
+        if os.getpid() == here:
+            ran.append(params)
+        return real(params, stats)
+
+    monkeypatch.setattr(textmerge, "line_steps", steps)
+    for extra in ({"name": "all.txt"}, {"name": "sorted.txt", "sort": "desc"},
+                  {"name": "x.txt", "each": True, "each_mode": "new", "name_suffix": "-t"}):
+        job = _merge(c, db, dataclasses.replace(settings, text_workers=1), loc, paths=["lists"],
+                     replace=[{"find": "(an)+", "to": "<\\1>", "regex": True}], **extra)
+        assert job["state"] == "succeeded", job
+    assert not ran
+    lines = ["apple", "b<an>a", "", "cherry", "B<an>a", "  cherry  ", "香蕉", "date"]
+    assert (box / "all.txt").read_text().split("\n") == [*lines, ""]
+    assert (box / "sorted.txt").read_text().split("\n") == [*sorted(lines, reverse=True), ""]
+    assert (box / "lists" / "a-t.txt").read_text() == "apple\nb<an>a\n\ncherry\n"
+    assert job["result"]["files"] == 3 and job["result"]["replaced"] == 2, job
+    # Without such an expression the job does the work itself.
+    job = _merge(c, db, dataclasses.replace(settings, text_workers=1), loc, paths=["lists"], name="plain.txt",
+                 replace=[{"find": "an", "to": "AN"}])
+    assert job["state"] == "succeeded" and ran, job
+
+
+def test_a_long_line_gets_more_time(monkeypatch):
+    """The time is for a line of an ordinary length: a very long one may take as long again
+    for every so many characters."""
+    import signal
+
+    monkeypatch.setattr(textmerge, "_PATTERN_ROOM", 100)
+    step = textmerge.line_steps({"replace": [SLOW]}, textmerge.Stats())
+    old = signal.getsignal(signal.SIGVTALRM)
+    textmerge.watch_patterns(0.05)
+    try:
+        with pytest.raises(textmerge.SlowPattern):
+            step(SLOW_LINE)
+        assert step("a" * 21 + "b" + " " * 100_000) is not None  # some tenths of a second
+    finally:
+        signal.setitimer(signal.ITIMER_VIRTUAL, 0)
+        signal.signal(signal.SIGVTALRM, old)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "gb18030", "utf-16"])
+@pytest.mark.parametrize("end", ["\n", "\r\n", "\r"])
+def test_a_line_may_be_so_long_and_no_longer(tmp_path, monkeypatch, encoding, end):
+    """Bytes, or characters in UTF-16; however the file is read in, and whatever ends the line."""
+    from dirhive.storage.local import LocalStorage
+
+    monkeypatch.setattr(textmerge, "MAX_LINE", 1000)
+    adapter = LocalStorage(str(tmp_path))
+    mark = codecs.BOM_UTF16_LE if encoding == "utf-16" else b""
+    codec = "utf-16-le" if encoding == "utf-16" else encoding
+    wide = "中" if encoding == "gb18030" else "x"  # two bytes in GB18030
+
+    def read(text: str) -> list[str]:
+        (tmp_path / "f.txt").write_bytes(mark + text.encode(codec))
+        files = [("f.txt", 0)]
+        return [line for _, lines in textmerge._pieces(adapter, files, textmerge.Stats(), lambda n: None, lambda: None)
+                for line in lines or ()]
+
+    longest = "y" * (1000 - 2 * (encoding == "gb18030")) + wide * (encoding == "gb18030")
+    for read_at_once in (64, 999, 1000, 1001, 1024 * 1024):
+        monkeypatch.setattr(textmerge, "_READ", read_at_once)
+        text = f"中文{end}{longest}{end}b{end}{longest}"
+        assert read(text) == ["中文", longest, "b", longest]
+        for long in (f"a{end}{longest}y{end}b{end}", f"{longest}y", f"a{end}" + "y" * 5000):
+            with pytest.raises(textmerge.TextError) as caught:
+                read(long)
+            assert caught.value.code == "long_line" and "f.txt" in caught.value.message
+    # A piece a helper process reads whole: the same rule.
+    piece = (f"a{end}{longest}{end}" * 3).encode(codec)
+    assert textmerge.decode_lines(piece, codec) == ["a", longest] * 3
+    with pytest.raises(textmerge.TextError):
+        textmerge.decode_lines((f"a{end}{longest}y{end}b").encode(codec), codec)
 
 
 def test_detect_encoding():

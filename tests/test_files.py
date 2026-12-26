@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 DirHive contributors
 import dataclasses
+import json
 import os
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from dirhive.api import create_app
+from dirhive.api import create_app, deps
 from dirhive.indexer import Indexer
 from dirhive.jobs import Worker
 from dirhive.models import AuditEvent, Entry, TrashItem
@@ -48,6 +49,54 @@ def totals_match_a_full_reindex(db, loc, root):
     before = snapshot(db, loc)
     Indexer(db.sessions, loc, LocalStorage(str(root))).run()
     assert snapshot(db, loc) == before
+
+
+def test_downloads_in_progress_keep_no_database_connection(db, setup, tree):
+    """A download takes as long as its client likes. Each kept a connection of the pool until
+    its last byte had gone, and with all of them out every other request waited, then failed."""
+    import asyncio
+
+    admin, loc, _ = setup
+    (tree / "movie.bin").write_bytes(b"m" * 3_000_000)
+    cookie = "; ".join(f"{k}={v}" for k, v in admin.cookies.items())
+
+    async def get(path: str, query: str = "", gate=None, started=None) -> dict:
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
+                 "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": query.encode(),
+                 "root_path": "", "client": ("127.0.0.1", 5), "server": ("t", 80),
+                 "headers": [(b"host", b"t"), (b"cookie", cookie.encode())]}
+        got = {"bytes": 0}
+
+        async def receive():
+            await asyncio.Event().wait()
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                got["status"] = message["status"]
+                return
+            got["bytes"] += len(message.get("body", b""))
+            if gate is not None and message.get("more_body"):
+                started.set()
+                await gate.wait()  # a client that reads no further for now
+
+        await admin.app(scope, receive, send)
+        return got
+
+    async def main():
+        gate, slow = asyncio.Event(), []
+        for _ in range(10):
+            started = asyncio.Event()
+            slow.append(asyncio.create_task(get(f"/api/locations/{loc}/download", "path=movie.bin", gate, started)))
+            await started.wait()
+        in_use = db.engine.pool.checkedout()
+        other = await get("/api/locations")
+        gate.set()
+        return in_use, other, await asyncio.gather(*slow)
+
+    in_use, other, done = asyncio.run(main())
+    assert in_use == 0 and other["status"] == 200
+    assert [(d["status"], d["bytes"]) for d in done] == [(200, 3_000_000)] * 10
+    assert db.engine.pool.checkedout() == 0
 
 
 def test_upload_new_and_replace(db, setup, tree):
@@ -107,6 +156,44 @@ def test_upload_limit(db, settings, tree):
     r = c.put(f"/api/locations/{loc}/upload", params={"path": "x.bin"}, content=b"x" * 101)
     assert r.status_code == 413 and not (tree / "x.bin").exists()
     assert not [p for p in tree.rglob("*.part")]
+
+
+def test_a_body_that_is_no_upload_may_be_so_large_and_no_larger(db, setup, tree, monkeypatch):
+    """A JSON body was read whole into memory and made into objects whatever its size,
+    before anyone had looked at who sent it: one request could take all the memory."""
+    admin, loc, _ = setup
+    monkeypatch.setattr(deps, "MAX_BODY", 2000)
+    anonymous = TestClient(admin.app)
+    big = json.dumps({"username": "admin", "password": "x" * 3000}).encode()
+    as_json = {"Content-Type": "application/json"}
+    r = anonymous.post("/api/auth/login", content=big, headers=as_json)
+    assert r.status_code == 413 and r.json()["error"]["code"] == "too_large", r.text
+    r = anonymous.post("/api/auth/login", content=iter([big[:1500], big[1500:]]), headers=as_json)  # no length
+    assert r.status_code == 413 and r.json()["error"]["code"] == "too_large", r.text
+    r = admin.post(f"/api/locations/{loc}/trash", json={"paths": ["a/one.bin", "x" * 3000]})
+    assert r.status_code == 413 and (tree / "a" / "one.bin").exists()
+    small = anonymous.post("/api/auth/login", json={"username": "admin", "password": "x" * 100})
+    assert small.status_code == 401
+    # A body nobody asked for breaks no answer.
+    r = admin.request("GET", f"/api/locations/{loc}/download", params={"path": "top.txt"}, content=big)
+    assert r.status_code == 200 and r.content == (tree / "top.txt").read_bytes()
+
+    # Uploads go to disk a piece at a time and have their own limit: in one request, in
+    # parts, to a share link, and over WebDAV.
+    data = os.urandom(5000)
+    r = admin.put(f"/api/locations/{loc}/upload", params={"path": "one.bin"}, content=data)
+    assert r.status_code == 201 and (tree / "one.bin").read_bytes() == data
+    started = admin.post(f"/api/locations/{loc}/uploads", json={"path": "parts.bin", "size": 5000}).json()
+    r = admin.patch(f"/api/locations/{loc}/uploads/{started['id']}", content=data, headers={"Upload-Offset": "0"})
+    assert r.status_code == 200 and (tree / "parts.bin").read_bytes() == data
+    link = admin.post(f"/api/locations/{loc}/shares", json={"path": "d", "kind": "upload"}).json()
+    started = anonymous.post(f"/api/s/{link['token']}/uploads", json={"name": "shared.bin", "size": 5000}).json()
+    r = anonymous.patch(f"/api/s/{link['token']}/uploads/{started['id']}", content=data,
+                        headers={"Upload-Offset": "0"})
+    assert r.status_code == 200 and (tree / "d" / "shared.bin").read_bytes() == data
+    token = admin.post("/api/auth/tokens", json={"name": "laptop", "scope": "dav"}).json()["token"]
+    r = anonymous.put("/dav/media/dav.bin", content=data, auth=("admin", token))
+    assert r.status_code == 201 and (tree / "dav.bin").read_bytes() == data
 
 
 def test_folder_rename_move_trash_restore_purge(db, setup, tree):

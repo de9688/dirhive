@@ -513,7 +513,7 @@ def _against(keep_lines, look_lines, key_keep, key_look, *, want_in: bool, dedup
     """The lines of ``keep_lines`` whose key is (``want_in``) or is not among the keys of
     ``look_lines``, in their order; with ``deduping`` only the first line of each key. A line
     without a key is never "in". ``look_lines`` is read first, all of it."""
-    def wanted(key, seen) -> bool:
+    def wanted(key, look, seen) -> bool:
         if (key is not None and key in look) != want_in:
             return False
         if deduping and key is not None:
@@ -523,11 +523,46 @@ def _against(keep_lines, look_lines, key_keep, key_look, *, want_in: bool, dedup
             seen.add(key)
         return True
 
+    def settle(a: str, b: str, out: str, level: int = 1) -> None:
+        """The wanted records of the bucket ``a``, by the keys of ``b``, into ``out``. Both
+        are deleted. Buckets too big for memory are split again first (textmerge._SPLITS)."""
+        keys = os.path.getsize(b)
+        if level <= tm._SPLITS and (keys > tm.BUCKET_BYTES or (deduping and tm.too_big(a))):
+            def part_of(key: bytes) -> int:
+                return int.from_bytes(key[4 * level:4 * level + 4], "little")
+
+            def target(seq: int, nokey: int, data: bytes) -> int:
+                return seq if nokey else part_of(key_keep(tm._decode(data)))
+
+            parts = tm.bucket_count(max(os.path.getsize(a), 4 * keys))
+            with contextlib.ExitStack() as stack:
+                outs = [stack.enter_context(open(f"{b}.{j}", "wb", buffering=64 * 1024)) for j in range(parts)]
+                with open(b, "rb", buffering=1024 * 1024) as f:
+                    while key := f.read(16):
+                        outs[part_of(key) % parts].write(key)
+            os.unlink(b)
+            for j, part in enumerate(tm.split_again(a, parts, target)):
+                settle(part, f"{b}.{j}", f"{part}.out", level + 1)
+                check()
+            tm.join_again([f"{a}.{j}.out" for j in range(parts)], out)
+            return
+        with open(b, "rb") as f:
+            raw = f.read()
+        look = {raw[j:j + 16] for j in range(0, len(raw), 16)}
+        del raw
+        seen: set[bytes] = set()
+        with open(a, "rb", buffering=1024 * 1024) as src, open(out, "wb", buffering=1024 * 1024) as dst:
+            for seq, nokey, data in tm.records(src):
+                if wanted(None if nokey else key_keep(tm._decode(data)), look, seen):
+                    dst.write(tm._RECORD.pack(seq, 0, len(data)) + data)
+        os.unlink(a)
+        os.unlink(b)
+
     if not big:
         look = {k for line in look_lines if (k := key_look(line)) is not None}
         seen: set[bytes] = set()
         for line in keep_lines:
-            if wanted(key_keep(line), seen):
+            if wanted(key_keep(line), look, seen):
                 yield line
         return
     os.makedirs(workdir, mode=0o700)
@@ -546,18 +581,7 @@ def _against(keep_lines, look_lines, key_keep, key_look, *, want_in: bool, dedup
             key = key_keep(line)
             outs[_bucket_of(key, seq, count)].write(tm._RECORD.pack(seq, key is None, len(data)) + data)
     for i in range(count):
-        with open(os.path.join(workdir, f"b-{i}"), "rb") as f:
-            raw = f.read()
-        look = {raw[j:j + 16] for j in range(0, len(raw), 16)}
-        del raw
-        seen = set()
-        with open(os.path.join(workdir, f"a-{i}"), "rb", buffering=1024 * 1024) as src, \
-                open(os.path.join(workdir, f"out-{i}"), "wb", buffering=1024 * 1024) as dst:
-            for seq, nokey, data in tm.records(src):
-                if wanted(None if nokey else key_keep(tm._decode(data)), seen):
-                    dst.write(tm._RECORD.pack(seq, 0, len(data)) + data)
-        os.unlink(os.path.join(workdir, f"a-{i}"))
-        os.unlink(os.path.join(workdir, f"b-{i}"))
+        settle(os.path.join(workdir, f"a-{i}"), os.path.join(workdir, f"b-{i}"), os.path.join(workdir, f"out-{i}"))
         check()
     for _, line in tm.merge_back(workdir, count):
         yield line
@@ -617,7 +641,8 @@ def compare(ctx: JobContext, params: dict) -> dict:
     dest = tm.folder_of(adapter, params.get("dest") if params.get("dest") is not None
                         else split(normalize(paths[0]))[0])
     tm.dest_space(adapter, dest, keep_total)
-    big = look_total > tm.MEMORY_LIMIT
+    # The keys of the second side are kept, and with ``dedupe`` those of the lines written.
+    big = max(look_total, keep_total if params.get("dedupe", True) else 0) > tm.MEMORY_LIMIT
     parallel = textparallel.can_run(ctx, adapter, keep_total + look_total)
     if big or parallel:
         tm.tmp_space(ctx, dest, 2 * keep_total + look_total // 2)
@@ -869,7 +894,7 @@ def append(ctx: JobContext, params: dict) -> dict:
     src_total = sum(s for _, s in sources)
     folder = split(target)[0]
     tm.dest_space(adapter, folder, before.size + src_total)
-    big = before.size > tm.MEMORY_LIMIT
+    big = max(before.size, src_total) > tm.MEMORY_LIMIT  # the keys of both are kept
     parallel = textparallel.can_run(ctx, adapter, before.size + src_total)
     if big or parallel:
         tm.tmp_space(ctx, folder, 2 * src_total + before.size // 2)

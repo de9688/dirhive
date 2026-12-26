@@ -10,7 +10,6 @@ import os
 import re
 import shutil
 import time
-import zipfile
 from email.utils import formatdate
 from typing import Literal
 from urllib.parse import quote
@@ -29,6 +28,7 @@ from ...roots import RootError, allowed, check_root, inside, not_readable_messag
 from ...storage import adapter_for
 from ...storage.base import StorageError
 from ...tasks import INDEX, SCHEDULE_MAX_MINUTES, SCHEDULE_MIN_MINUTES, TRANSFER, index_key, schedule_minutes
+from ...zipstream import ZipStream
 from ..deps import RANK_NAME, Principal, audit, db_session, load_location, principal, require_admin
 from ..errors import ApiError
 from ..out import entry_out, job_out
@@ -602,99 +602,95 @@ def file_response(request: Request, adapter, rel: str, inline: bool = False) -> 
                              media_type=media_type, headers=headers)
 
 
-class _ZipSink:
-    """A write-only, unseekable file for zipfile; the response takes the bytes as they come."""
-
-    def __init__(self):
-        self.parts: list[bytes] = []
-        self.pos = 0
-
-    def write(self, data) -> int:
-        self.parts.append(bytes(data))
-        self.pos += len(data)
-        return len(data)
-
-    def tell(self) -> int:
-        return self.pos
-
-    def flush(self) -> None:
-        pass
-
-    def take(self) -> bytes:
-        data = b"".join(self.parts)
-        self.parts.clear()
-        return data
-
-
 def _zip_time(mtime_ns: int) -> tuple:
-    t = time.gmtime(max(mtime_ns // 1_000_000_000, 315532800))  # zip cannot go before 1980
+    # A zip file keeps times from 1980 to 2107.
+    t = time.gmtime(min(max(mtime_ns // 1_000_000_000, 315532800), 4354819198))
     return t[:6]
 
 
-def _zip_stream(adapter, items: list[tuple[str, str]], one_filesystem: bool):
+_ZIP_PROBLEMS = 1000  # entries left out that the zip names; of any more it gives the number
+
+
+class _ZipProblems:
+    def __init__(self):
+        self.lines: list[str] = []
+        self.more = 0
+
+    def add(self, line: str) -> None:
+        if len(self.lines) < _ZIP_PROBLEMS:
+            self.lines.append(line)
+        else:
+            self.more += 1
+
+    def text(self) -> bytes:
+        more = f"\nand {self.more} more\n" if self.more else ""
+        text = "These entries are not in this zip file:\n\n" + "\n".join(self.lines) + "\n" + more
+        return text.encode("utf-8", "backslashreplace")
+
+
+def _zip_stream(adapter, items: list[tuple[str, str]], one_filesystem: bool, tmp_dir=None):
     """Yield a zip of ``items`` ((path, name in the zip) pairs). Files are stored, not
-    compressed: most large files are compressed already, and the CPU stays free."""
-    sink = _ZipSink()
-    problems: list[str] = []
-    with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
-        for path, arcname in items:
-            try:
-                top = adapter.stat(path)
-            except StorageError as exc:
-                problems.append(f"{path}: {exc.message}")
-                continue
-            yield from _zip_entry(zf, sink, adapter, top, arcname, problems)
-            if top.kind != "dir":
-                continue
-            skipped: list[tuple[str, str]] = []
-            prefix = f"{path}/" if path else ""
-            for info in adapter.walk(path, one_filesystem=one_filesystem, skipped=skipped):
-                rest = info.path[len(prefix):]
-                yield from _zip_entry(zf, sink, adapter, info, f"{arcname}/{rest}" if arcname else rest,
-                                      problems)
-            problems.extend(f"{p}: {why}" for p, why in skipped)
-        if problems:
-            text = "These entries are not in this zip file:\n\n" + "\n".join(problems) + "\n"
-            zf.writestr("DIRHIVE-ERRORS.txt", text.encode("utf-8", "backslashreplace"))
-    yield sink.take()
+    compressed: most large files are compressed already, and the CPU stays free. Nothing is
+    kept in memory for an entry once it is written, however many there are."""
+    problems = _ZipProblems()
+    waiting = bytearray()  # small pieces go out together: each one sent is a turn of a thread
+    with ZipStream(tmp_dir) as out:
+        def pieces():
+            for path, arcname in items:
+                try:
+                    top = adapter.stat(path)
+                except StorageError as exc:
+                    problems.add(f"{path}: {exc.message}")
+                    continue
+                yield from _zip_entry(out, adapter, top, arcname, problems)
+                if top.kind != "dir":
+                    continue
+                skipped: list[tuple[str, str]] = []
+                prefix = f"{path}/" if path else ""
+                for info in adapter.walk(path, one_filesystem=one_filesystem, skipped=skipped):
+                    rest = info.path[len(prefix):]
+                    yield from _zip_entry(out, adapter, info, f"{arcname}/{rest}" if arcname else rest, problems)
+                    for p, why in skipped:
+                        problems.add(f"{p}: {why}")
+                    skipped.clear()
+                for p, why in skipped:
+                    problems.add(f"{p}: {why}")
+            if problems.lines:
+                yield from out.entry("DIRHIVE-ERRORS.txt", time.localtime()[:6], 0o600 << 16, [problems.text()])
+            yield from out.end()
+
+        for piece in pieces():
+            waiting += piece
+            if len(waiting) >= 64 * 1024:
+                yield bytes(waiting)
+                waiting.clear()
+        if waiting:
+            yield bytes(waiting)
 
 
-def _zip_entry(zf: zipfile.ZipFile, sink: _ZipSink, adapter, info, name: str, problems: list[str]):
+def _zip_entry(out: ZipStream, adapter, info, name: str, problems: _ZipProblems):
     if not name:
         return  # the top of the archive
     try:
         name.encode("utf-8")
     except UnicodeEncodeError:
-        problems.append(f"{name.encode('utf-8', 'backslashreplace').decode()}: the name is not valid UTF-8")
+        problems.add(f"{name.encode('utf-8', 'backslashreplace').decode()}: the name is not valid UTF-8")
         return
     if info.kind == "dir":
-        zi = zipfile.ZipInfo(name + "/", _zip_time(info.mtime_ns))
-        zi.external_attr = ((0o40000 | (info.mode & 0o7777)) << 16) | 0x10
-        zf.writestr(zi, b"")
+        yield from out.entry(name + "/", _zip_time(info.mtime_ns), ((0o40000 | (info.mode & 0o7777)) << 16) | 0x10)
     elif info.kind == "file":
         try:
             handle = adapter.open_read(info.path)
         except StorageError as exc:
-            problems.append(f"{info.path}: {exc.message}")
+            problems.add(f"{info.path}: {exc.message}")
             return
         try:
-            zi = zipfile.ZipInfo(name, _zip_time(info.mtime_ns))
-            zi.external_attr = (0o100000 | (info.mode & 0o7777)) << 16
-            zi.file_size = os.fstat(handle.fileno()).st_size
-            with zf.open(zi, "w", force_zip64=zi.file_size > 0xFFFF0000) as out:
-                while True:
-                    block = handle.read(1024 * 1024)
-                    if not block:
-                        break
-                    out.write(block)
-                    yield sink.take()
+            yield from out.entry(name, _zip_time(info.mtime_ns), (0o100000 | (info.mode & 0o7777)) << 16,
+                                 iter(lambda: handle.read(1024 * 1024), b""), os.fstat(handle.fileno()).st_size)
         finally:
             handle.close()
     else:
-        problems.append(f"{info.path}: links and special files are not included")
-        return
-    if sink.parts:
-        yield sink.take()
+        problems.add(f"{info.path}: links and special files are not included")
 
 
 @router.get("/{location_id}/zip")
@@ -705,7 +701,7 @@ def download_zip(location_id: int, request: Request, dir: str = "",
     (no ``names``), as one zip file built on the fly."""
     location, _ = load_location(s, p, location_id, "read")
     folder = normalize(dir)
-    response = zip_response(adapter_for(location), folder, names, location.name,
+    response = zip_response(request.app.state.settings, adapter_for(location), folder, names, location.name,
                             bool((location.options or {}).get("one_filesystem", True)))
     audit(request, s, "file.zip", p.user, target_type="path", target_id=f"{location.id}:{folder}",
           details={"names": names[:50], "count": len(names)})
@@ -713,7 +709,7 @@ def download_zip(location_id: int, request: Request, dir: str = "",
     return response
 
 
-def zip_response(adapter, folder: str, names: list[str], top_name: str, one_filesystem: bool,
+def zip_response(settings, adapter, folder: str, names: list[str], top_name: str, one_filesystem: bool,
                  top: str = "") -> StreamingResponse:
     """A zip of ``names`` in ``folder``, or of the whole folder. ``top`` is the folder that
     counts as the top (the location root, or a shared folder) and ``top_name`` its name."""
@@ -733,7 +729,9 @@ def zip_response(adapter, folder: str, names: list[str], top_name: str, one_file
         items = [(folder, base if folder else "")]
     headers = {"Content-Disposition": _content_disposition(f"{base}.zip"),
                "Cache-Control": "no-store"}
-    return StreamingResponse(_zip_stream(adapter, items, one_filesystem),
+    tmp_dir = settings.data_dir / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    return StreamingResponse(_zip_stream(adapter, items, one_filesystem, tmp_dir),
                              media_type="application/zip", headers=headers)
 
 

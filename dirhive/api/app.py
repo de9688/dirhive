@@ -16,7 +16,7 @@ from .. import __version__, plugins
 from ..config import Settings
 from ..db import Database
 from . import errors
-from .deps import Principal, principal
+from .deps import LimitBody, Principal, ReleaseSession, principal
 from .routes import (archives, audit, auth, bookmarks, duplicates, editor, files, jobs, locations, notifications,
                      preview, search, shares, text, users, webdav)
 
@@ -42,6 +42,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     )
     app.state.settings = settings
     app.state.db = db
+    # Added first, which makes it the innermost: what it raises reaches whoever reads the
+    # body as it is, not wrapped by the middleware around it.
+    app.add_middleware(LimitBody)
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):
@@ -63,6 +66,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
         return response
 
+    app.add_middleware(ReleaseSession)
     errors.install(app)
     for module in (auth, users, locations, search, files, editor, preview, archives, duplicates, text, shares,
                    jobs, notifications, bookmarks, audit):

@@ -9,6 +9,8 @@
 - Thumbnails not shown for ``DIRHIVE_THUMBNAIL_DAYS`` days, and those of deleted
   locations, are deleted.
 - Notifications sent or given up on more than two weeks ago are deleted.
+- Audit events older than ``DIRHIVE_AUDIT_DAYS`` days are deleted (0, the default, keeps
+  them all).
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ def run(sessions: sessionmaker[Session], settings) -> dict:
         "thumbnails_purged": purge_thumbnails(sessions, settings),
         "notifications_purged": _purge_notifications(sessions),
         "secrets_removed": _sweep_secrets(settings),
+        "audit_purged": audit.purge(sessions, settings.audit_days),
     }
 
 

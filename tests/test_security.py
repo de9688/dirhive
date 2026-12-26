@@ -11,12 +11,13 @@ import stat
 import sys
 import tarfile
 from collections import Counter
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 from fastapi import APIRouter
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from dirhive import limits, plugins, preview
 from dirhive.api import create_app
@@ -220,7 +221,35 @@ def test_sign_in_limits_cannot_be_dodged_or_used_to_lock_others_out(db, settings
     with db.sessions() as s:
         rows = s.execute(select(AuditEvent.ip, AuditEvent.outcome).where(AuditEvent.action == "auth.login")).all()
     assert {ip for ip, _ in rows} == {"10.0.0.1", "10.0.0.2", "10.0.0.3"}
-    assert Counter(outcome for _, outcome in rows) == {"failure": 18, "blocked": 22, "success": 1}
+    # Of the attempts that were refused, the log keeps the first from each address: one row
+    # for each of them, and whoever kept trying made the database as large as they liked.
+    assert Counter(outcome for _, outcome in rows) == {"failure": 18, "blocked": 2, "success": 1}
+    assert sorted(ip for ip, outcome in rows if outcome == "blocked") == ["10.0.0.1", "10.0.0.3"]
+
+
+def test_old_audit_events_go_when_a_time_to_keep_them_is_set(db, settings, monkeypatch):
+    from dirhive import audit, maintenance
+    from dirhive.types import utcnow
+
+    assert settings.audit_days == 0
+    assert Settings.from_env({"DIRHIVE_AUDIT_DAYS": "90"}).audit_days == 90
+    with pytest.raises(ValueError):
+        Settings.from_env({"DIRHIVE_AUDIT_DAYS": "-1"})
+    now = utcnow()
+    with db.sessions() as s:
+        for days in (0, 5, 29, 31, 31, 31, 31, 400):
+            audit.record(s, "auth.login", username="carol").created_at = now - timedelta(days=days, minutes=1)
+        s.commit()
+
+    def left() -> int:
+        with db.sessions() as s:
+            return s.scalar(select(func.count()).select_from(AuditEvent))
+
+    assert maintenance.run(db.sessions, settings)["audit_purged"] == 0 and left() == 8  # kept unless asked
+    monkeypatch.setattr(audit, "_PURGE_ROWS", 2)  # a part at a time
+    assert maintenance.run(db.sessions, dataclasses.replace(settings, audit_days=30))["audit_purged"] == 5
+    assert left() == 3
+    assert maintenance.run(db.sessions, dataclasses.replace(settings, audit_days=30))["audit_purged"] == 0
 
 
 def test_a_password_set_by_an_administrator_revokes_api_tokens(db, site):

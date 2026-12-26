@@ -230,3 +230,88 @@ def test_worker_loop_looks_for_expired_leases_every_few_seconds(db, settings):
     loop.join(timeout=10)
     assert calls["reap"] == 1
     assert calls["rounds"] > 5
+
+
+def test_a_worker_does_not_take_a_job_it_is_still_running(db, settings):
+    """Its lease ran out while the database could not be reached, and it was queued again.
+    The worker took it a second time: two threads did the same work at once, and the first
+    never heard that the job was no longer its own."""
+    go, started = threading.Event(), threading.Semaphore(0)
+    at_once = []
+    lock = threading.Lock()
+    inside = 0
+
+    def handler(ctx, params):
+        nonlocal inside
+        with lock:
+            inside += 1
+            at_once.append(inside)
+        try:
+            started.release()
+            while not go.wait(0.01):
+                ctx.check()
+            return {"done": True}
+        finally:
+            with lock:
+                inside -= 1
+
+    worker = Worker(db, dataclasses.replace(settings, worker_concurrency={"slow": 2}), handlers={"slow": handler})
+    jid = queue(db, kind="slow")
+    other = queue(db, kind="slow")
+    assert worker.start_available() == 2 and started.acquire(timeout=5) and started.acquire(timeout=5)
+    with db.sessions() as s:  # the second one ends: there is room for another of the kind
+        request_cancel(s, s.get(Job, other))
+        s.commit()
+    worker.heartbeat_once()
+    deadline = time.monotonic() + 10
+    while len(worker._running) > 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert list(worker._running) == [jid] and job(db, other).state == "cancelled"
+    expire(db, jid)
+    assert worker.queue.reap() == 1 and job(db, jid).state == "queued"
+    # Its thread is still at it: not taken, though it is queued and there is room.
+    assert worker.start_available() == 0 and job(db, jid).state == "queued"
+    worker.heartbeat_once()  # now the thread hears of it, and stops
+    assert worker.join(timeout=10)
+    assert job(db, jid).state == "queued"
+    go.set()
+    assert worker.start_available() == 1 and worker.join(timeout=10)
+    done = job(db, jid)
+    assert (done.state, done.attempts, done.result) == ("succeeded", 2, {"done": True})
+    assert max(at_once) == 2 and at_once.count(2) == 1  # only the two different jobs, at the start
+
+
+def test_a_job_asked_to_stop_is_not_queued_again_when_its_worker_stops(db, settings):
+    """Queued again and to be cancelled, it was taken by no worker: it stayed "queued" for
+    ever, and nothing else with its key was started, such as the next index run of its
+    location."""
+    started = threading.Event()
+    worker = Worker(db, settings, handlers={"slow": _slow(started)})
+    jid = queue(db, kind="slow", concurrency_key="index:1")
+    worker.start_available()
+    assert started.wait(5)
+    with db.sessions() as s:
+        request_cancel(s, s.get(Job, jid))
+        s.commit()
+    worker.stop()  # before a heartbeat has brought the cancellation to the job
+    assert worker.join(timeout=10)
+    j = job(db, jid)
+    assert (j.state, j.lease_owner, j.finished_at is not None) == ("cancelled", None, True)
+    assert events(db, jid)[-1] == "cancelled"
+    # The next one with its key runs.
+    after = queue(db, kind="slow", concurrency_key="index:1")
+    assert Queue(db.sessions).claim("w2", ["slow"]).id == after
+
+
+def test_a_job_an_earlier_version_left_queued_and_to_be_cancelled_is_ended(db, settings):
+    jid = queue(db, kind="slow", concurrency_key="index:1")
+    with db.sessions() as s:
+        s.execute(update(Job).where(Job.id == jid).values(cancel_requested=True))
+        s.commit()
+    q = Queue(db.sessions)
+    assert q.claim("w", ["slow"]) is None
+    assert q.reap() == 1
+    j = job(db, jid)
+    assert (j.state, j.finished_at is not None) == ("cancelled", True)
+    assert events(db, jid)[-1] == "cancelled before it started"
+    assert q.reap() == 0

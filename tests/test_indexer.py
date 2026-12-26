@@ -331,3 +331,76 @@ def test_an_emptied_folder_and_a_new_one_when_asked(db, tree, tmp_path):
     with pytest.raises(StorageError):
         run(db, loc, tree)
     assert run(db, loc, tree, accept_empty=True).deleted == 1 and set(rows(db, loc)) == {""}
+
+
+def _steps(db, loc, monkeypatch, change) -> list[int]:
+    """How many rows the index had, for everyone else, before each commit of ``change``."""
+    from sqlalchemy import event, func
+
+    from dirhive import indexer
+
+    monkeypatch.setattr(indexer, "REMOVE_ROWS", 10)
+    left = []
+
+    def count(_connection) -> None:
+        with db.sessions() as other:
+            left.append(other.scalar(select(func.count()).select_from(Entry).where(Entry.location_id == loc)))
+
+    event.listen(db.engine, "commit", count)
+    try:
+        change()
+    finally:
+        event.remove(db.engine, "commit", count)
+    return left
+
+
+def _big_folder(root) -> None:
+    for i in range(6):
+        folder = root / "big" / f"f{i}" / "deep"
+        folder.mkdir(parents=True)
+        for j in range(8):
+            (folder / f"{j}.bin").write_bytes(b"x" * 10)
+    (root / "big.txt").write_bytes(b"not in it")
+    (root / "big0").mkdir()  # sorts right after everything in it
+
+
+def test_a_big_folder_leaves_the_index_a_part_at_a_time(db, tree, monkeypatch):
+    """One DELETE for a folder of a million entries kept the database to itself for most of
+    a minute: nothing else was written meanwhile, and jobs lost their leases."""
+    _big_folder(tree)
+    loc = add_location(db, tree)
+    run(db, loc, tree)
+    before = rows(db, loc)
+    assert len(before) == 73 and before["big"].tree_files == 48
+
+    def remove() -> None:
+        with db.sessions() as s:
+            assert index_ops.record_removed(s, loc, "big") == (480, 48, 13)
+            s.commit()
+
+    left = _steps(db, loc, monkeypatch, remove)
+    assert left == [73, 63, 53, 43, 33, 23, 13]  # ten at a time, then the folder itself
+    r = rows(db, loc)
+    assert set(r) == {p for p in before if p != "big" and not p.startswith("big/")}
+    assert (r[""].size, r[""].tree_files, r[""].tree_dirs) == (659, 6, 5)
+
+    # A folder of few entries goes with whatever else the caller changes, or not at all.
+    with db.sessions() as s:
+        assert index_ops.record_removed(s, loc, "a") == (600, 3, 3)
+        s.rollback()
+    assert rows(db, loc).keys() == r.keys()
+
+
+def test_an_index_run_drops_a_big_folder_that_is_gone_a_part_at_a_time(db, tree, monkeypatch):
+    _big_folder(tree)
+    loc = add_location(db, tree)
+    run(db, loc, tree)
+    before = rows(db, loc)
+    shutil.rmtree(tree / "big")
+    stats = []
+    left = _steps(db, loc, monkeypatch, lambda: stats.append(run(db, loc, tree)))
+    assert left[:7] == [73, 63, 53, 43, 33, 23, 13]
+    assert stats[0].deleted == 61
+    r = rows(db, loc)
+    assert set(r) == {p for p in before if p != "big" and not p.startswith("big/")}
+    assert (r[""].size, r[""].tree_files, r[""].tree_dirs) == (659, 6, 5)

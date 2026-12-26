@@ -3,11 +3,12 @@
 """Tidying lines when merging; splitting, comparing and counting text files."""
 
 import codecs
+import dataclasses
 
 import pytest
 from fastapi.testclient import TestClient
 
-from dirhive import textmerge
+from dirhive import textmerge, texttools
 from dirhive.api import create_app
 from dirhive.jobs import Worker
 from dirhive.textmerge import Stats, line_steps, parse_fields
@@ -212,6 +213,78 @@ def test_compare(client, db, settings, box, monkeypatch, big):
                dedupe=False)
     assert (box / "only_b.txt").read_text() == "five\n"
     assert not list((settings.data_dir / "tmp").glob("compare-*"))
+
+
+@pytest.mark.parametrize("what", ["compare", "append"])
+def test_the_bigger_side_decides_whether_keys_go_to_disk(client, db, settings, box, monkeypatch, what):
+    """The keys of the lines written are kept to find the repeats among them, so a small
+    second side (or master file) does not make a large first one fit in memory."""
+    c, loc = client
+    settings = dataclasses.replace(settings, text_workers=1)  # the job does it all itself
+    lines = [f"line {i % 700}" for i in range(1000)]
+    (box / "many.txt").write_text("\n".join(lines) + "\n")
+    (box / "few.txt").write_text("line 3\nline 5\n")
+    monkeypatch.setattr(textmerge, "MEMORY_LIMIT", 100)
+    monkeypatch.setattr(textmerge, "BUCKET_BYTES", 300)
+    monkeypatch.setattr(textmerge, "MAX_BUCKETS", 3)
+    said, real = [], texttools._against
+
+    def against(*args, **kwargs):
+        said.append(kwargs["big"])
+        return real(*args, **kwargs)
+
+    again, split = [], textmerge.split_again
+
+    def split_again(*args):
+        again.append(args[0])
+        return split(*args)
+
+    monkeypatch.setattr(texttools, "_against", against)
+    monkeypatch.setattr(textmerge, "split_again", split_again)
+    want = [line for line in dict.fromkeys(lines) if line not in ("line 3", "line 5")]
+    if what == "compare":
+        job = _job(c, db, settings, loc, "compare", a=["many.txt"], b=["few.txt"], name="out.txt")
+        assert job["state"] == "succeeded", job
+        assert (box / "out.txt").read_text().split("\n") == [*want, ""]
+        # Without removing repeats nothing of the first side is kept: it is only read.
+        job = _job(c, db, settings, loc, "compare", a=["many.txt"], b=["few.txt"], name="all.txt", dedupe=False)
+        assert job["state"] == "succeeded", job
+        assert said == [True, False]
+    else:
+        job = _job(c, db, settings, loc, "append", target="few.txt", paths=["many.txt"])
+        assert job["state"] == "succeeded", job
+        assert (box / "few.txt").read_text().split("\n") == ["line 3", "line 5", *want, ""]
+        assert said == [True]
+    assert job["result"]["duplicates"] == (0 if what == "compare" else 298)  # two are in the master file
+    # With three buckets at most they came out too big, and were split again.
+    assert again and not list((settings.data_dir / "tmp").glob("*"))
+
+
+@pytest.mark.parametrize("keep_last", [False, True])
+@pytest.mark.parametrize("lines", [
+    [f"line {i % 900}" for i in range(3000)],
+    ["the same"] * 2500 + ["another"],  # nothing splits these: one key
+    [f"{i % 40}|{i}" for i in range(2000)],
+], ids=["many keys", "one key", "by a column"])
+def test_buckets_that_came_out_too_big_are_split_again(tmp_path, monkeypatch, lines, keep_last):
+    """Past MAX_BUCKETS times BUCKET_BYTES of input the buckets grow with it, and so would
+    what is kept in memory of each."""
+    monkeypatch.setattr(textmerge, "MEMORY_LIMIT", 100)
+    monkeypatch.setattr(textmerge, "BUCKET_BYTES", 200)
+    monkeypatch.setattr(textmerge, "MAX_BUCKETS", 2)
+    seen = []
+    split = textmerge.split_again
+    monkeypatch.setattr(textmerge, "split_again", lambda *args: seen.append(args[0]) or split(*args))
+    key_of = textmerge.key_function({"dedupe_key": {"separator": "|", "fields": "1"}} if "|" in lines[0] else {})
+    marked = [(i % 500 == 0, line) for i, line in enumerate(lines)]  # some are headers: never repeats
+    total = sum(len(line) + 1 for line in lines)
+    work = tmp_path / "work"
+    got = list(textmerge.dedupe(iter(marked), textmerge.Stats(), key_of, total, str(work), keep_last))
+    stats = textmerge.Stats()
+    monkeypatch.setattr(textmerge, "MEMORY_LIMIT", 10 ** 9)
+    assert got == list(textmerge.dedupe(iter(marked), stats, key_of, total, str(tmp_path / "none"), keep_last))
+    assert len(got) < len(lines) and stats.duplicates == len(lines) - len(got)
+    assert seen and sorted(p.name for p in work.iterdir()) == ["out-0", "out-1"]
 
 
 # -- counting --------------------------------------------------------------------------------

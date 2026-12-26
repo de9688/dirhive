@@ -88,6 +88,7 @@ import pathlib
 import random
 import re
 import shutil
+import signal
 import struct
 import uuid
 from dataclasses import dataclass, field
@@ -163,6 +164,9 @@ MEMORY_LIMIT = 64 * 1024 * 1024  # bytes of input handled in memory; more goes t
 LINES_MEMORY = 1024 * 1024 * 1024
 BUCKET_BYTES = 32 * 1024 * 1024  # input bytes per bucket (or sorted run), roughly
 MAX_BUCKETS = 256
+# One line of a file: bytes, or characters in UTF-16. A file with a longer one (no line end
+# for all that, as in a file that only looks like text) is not read: a line is held whole.
+MAX_LINE = 64 * 1024 * 1024
 MAX_RUNS = 1000  # sorted runs merged at once
 MAX_REPLACE = 20
 MAX_WORDS = 200
@@ -180,6 +184,66 @@ _FIELDS = re.compile(r"^\s*(\d+)?\s*(-)?\s*(\d+)?\s*$")
 class TextError(StorageError):
     def __init__(self, path: str, message: str, code: str, status: int = 422):
         super().__init__(path, message, code=code, status=status)
+
+
+def long_line(path: str = "") -> TextError:
+    return TextError(path, f"{path or 'a file'} has a line of more than {MAX_LINE // (1024 * 1024)} MiB:"
+                           " it is not read as lines of text", "long_line")
+
+
+class SlowPattern(TextError):
+    """A regular expression of the user's does not come to an end on some line."""
+
+    def __init__(self, path: str = ""):
+        super().__init__(path, "a regular expression took too long on one line; write it another way", "slow_pattern")
+
+
+# The standard ``re`` cannot be given a time limit, and while it works on a line every other
+# thread of its process stands still: the other jobs, the lease that says this one is alive,
+# the check that would cancel it. An expression like (a+)+$ takes longer than anyone waits on
+# a line of forty letters. So the job's own process never runs an expression the user wrote
+# (user_patterns): a helper process does (textparallel), which can be stopped whatever it is
+# doing, and which stops such a line by itself (watch_patterns).
+PATTERN_SECONDS = 10.0  # processor time one line may keep the user's expressions busy; twice this at most
+_PATTERN_ROOM = 8 * 1024 * 1024  # characters of a line that get as much time once more
+
+
+def user_patterns(params: dict) -> bool:
+    """Whether a step uses a regular expression the user wrote."""
+    words = params.get("filter") or {}
+    return (any(item.get("regex") and item.get("find") for item in (params.get("replace") or [])[:MAX_REPLACE])
+            or bool(words.get("regex") and any(words.get("words") or []))
+            or (params.get("check") or {}).get("format") == "regex")
+
+
+class _Watch:
+    line: str | None = None  # the line the steps are at work on
+    lines = 0  # counted, to tell a line from the one before it
+    seen = -1  # ``lines`` when the timer last looked
+    ticks = 0  # times it found the same line since
+
+
+_WATCH = _Watch()
+
+
+def watch_patterns(seconds: float) -> None:
+    """Called once by a helper process, in its main thread (where signals arrive, and where
+    ``re`` looks for them now and then): from now on SlowPattern is raised out of the steps
+    of a line that has kept them busy for ``seconds`` of the processor's time or more. That
+    time is not the clock's: a process that waits for the disk or was stopped loses none."""
+
+    def tick(_signum, _frame) -> None:
+        watch = _WATCH
+        if watch.line is None or watch.lines != watch.seen:
+            watch.seen, watch.ticks = watch.lines, 0
+            return
+        watch.ticks += 1
+        if watch.ticks > len(watch.line) // _PATTERN_ROOM:
+            watch.line = None
+            raise SlowPattern
+
+    signal.signal(signal.SIGVTALRM, tick)
+    signal.setitimer(signal.ITIMER_VIRTUAL, seconds, seconds)
 
 
 _BAD = "\N{REPLACEMENT CHARACTER}"
@@ -366,10 +430,15 @@ def _split_text(text: str) -> list[str]:
     return lines
 
 
-def decode_lines(data: bytes, encoding: str) -> list[str]:
+def decode_lines(data: bytes, encoding: str, path: str = "") -> list[str]:
     """The lines of a piece of a file made of whole lines, without their ends; ``encoding``
     as detect_encoding gives it for the file (or "utf-16-le"/"-be" past its start). In UTF-8
     and GB18030 each line is what line_text makes of it."""
+    if len(data) > MAX_LINE:  # a piece that long may hold a line _pieces would not read
+        lines = _split_text(data.decode(encoding, "replace")) if encoding.startswith("utf-16") else _split_raw(data)
+        if len(max(lines, key=len, default="")) > MAX_LINE:
+            raise long_line(path)
+        del lines
     if encoding.startswith("utf-16"):
         return _split_text(data.decode(encoding, "replace"))
     if encoding == "utf-8-sig":
@@ -507,10 +576,11 @@ def counted(handle, on_bytes) -> io.BufferedReader:
     return io.BufferedReader(_Counting(handle, on_bytes), 1024 * 1024)
 
 
-def _whole_lines(handle, on_bytes):
+def _whole_lines(handle, on_bytes, path: str = ""):
     """The rest of a file (UTF-8 or GB18030) in pieces of about a megabyte, each ending with a
-    line end; one line longer than that is a piece of its own."""
+    line end; one line longer than that is a piece of its own, up to MAX_LINE."""
     parts: list[bytes] = []
+    held = 0
     while data := handle.read(_READ):
         on_bytes(len(data))
         # A "\r" at the very end may be half of a "\r\n": left for the next piece.
@@ -518,10 +588,22 @@ def _whole_lines(handle, on_bytes):
         if cut:
             yield b"".join((*parts, data[:cut]))
             parts.clear()
+            held = 0
         if cut < len(data):
             parts.append(data[cut:])
+            held += len(data) - cut
+            if held - data.endswith(b"\r") > MAX_LINE:
+                raise long_line(path)
     if parts:
         yield b"".join(parts)
+
+
+def _text_lines(reader, path: str = ""):
+    """The lines of a text reader, none longer than MAX_LINE."""
+    while line := reader.readline(MAX_LINE + 2):
+        if len(line) - line.endswith("\n") > MAX_LINE:
+            raise long_line(path)
+        yield line
 
 
 def _pieces(adapter: StorageAdapter, files: list[tuple[str, int]], stats: Stats, on_bytes, check):
@@ -542,14 +624,15 @@ def _pieces(adapter: StorageAdapter, files: list[tuple[str, int]], stats: Stats,
             stats.encodings[encoding] = stats.encodings.get(encoding, 0) + 1
             yield path, None
             if encoding.startswith("utf-16"):
-                reader = io.TextIOWrapper(counted(handle, on_bytes), encoding=encoding, errors="replace", newline=None)
+                reader = _text_lines(io.TextIOWrapper(counted(handle, on_bytes), encoding=encoding, errors="replace",
+                                                      newline=None), path)
                 while lines := list(itertools.islice(reader, 20_000)):
                     check()
                     yield path, [line[:-1] if line.endswith("\n") else line for line in lines]
                 continue
-            for data in _whole_lines(handle, on_bytes):
+            for data in _whole_lines(handle, on_bytes, path):
                 check()
-                yield path, decode_lines(data, encoding)
+                yield path, decode_lines(data, encoding, path)
                 encoding = "utf-8" if encoding == "utf-8-sig" else encoding  # the mark is only at the start
         finally:
             handle.close()
@@ -945,7 +1028,19 @@ def line_steps(params: dict, stats: Stats):
             return None
         return line
 
-    return step
+    if not user_patterns(params):
+        return step
+    watch = _WATCH
+
+    def watched(line: str) -> str | None:
+        watch.line = line
+        watch.lines += 1
+        try:
+            return step(line)
+        finally:
+            watch.line = None
+
+    return watched
 
 
 def bulk_steps(params: dict, stats: Stats):
@@ -1057,30 +1152,93 @@ def _bucketed(lines, stats: Stats, key_of, total_bytes: int, workdir: str, keep_
     # Each bucket holds its lines in their order and every copy of a key, so the first (or
     # the last) of each key is found within the bucket.
     for i in range(count):
-        with open(os.path.join(workdir, f"in-{i}"), "rb", buffering=1024 * 1024) as src, \
-                open(os.path.join(workdir, f"out-{i}"), "wb", buffering=1024 * 1024) as dst:
-            if keep_last:
-                held = [(seq, header, data, None if header else key_of(_decode(data)))
-                        for seq, header, data in records(src)]
-                last = {key: n for n, (_s, _h, _d, key) in enumerate(held) if key is not None}
-                for n, (seq, header, data, key) in enumerate(held):
-                    if key is not None and last[key] != n:
-                        stats.duplicates += 1
-                        continue
-                    dst.write(_RECORD.pack(seq, header, len(data)) + data)
-            else:
-                seen: set[bytes] = set()
-                for seq, header, data in records(src):
-                    if not header:
-                        key = key_of(_decode(data))
-                        if key is not None:
-                            if key in seen:
-                                stats.duplicates += 1
-                                continue
-                            seen.add(key)
-                    dst.write(_RECORD.pack(seq, header, len(data)) + data)
-        os.unlink(os.path.join(workdir, f"in-{i}"))
+        _without_repeats(os.path.join(workdir, f"in-{i}"), os.path.join(workdir, f"out-{i}"), stats, key_of, keep_last)
     yield from merge_back(workdir, count)
+
+
+# The buckets are made for about BUCKET_BYTES of input each, but there are MAX_BUCKETS of them
+# at most (they are all open at once): past 8 GB of input they grow with it, and what is
+# kept of a bucket in memory grows too. A bucket that came out too big is therefore split
+# again, by bytes of its keys that the split before did not use.
+_SPLITS = 3  # so many times, four bytes of a key each
+
+
+def too_big(path: str) -> bool:
+    return os.path.getsize(path) > 4 * BUCKET_BYTES
+
+
+def split_again(path: str, count: int, target) -> list[str]:
+    """Splits the bucket ``path`` into ``count`` smaller ones, which take its place: a record
+    goes to number target(seq, header, data), modulo their count, and stays in its order."""
+    names = [f"{path}.{i}" for i in range(count)]
+    with contextlib.ExitStack() as stack:
+        outs = [stack.enter_context(open(name, "wb", buffering=256 * 1024)) for name in names]
+        with open(path, "rb", buffering=1024 * 1024) as src:
+            for seq, header, data in records(src):
+                outs[target(seq, header, data) % count].write(_RECORD.pack(seq, header, len(data)) + data)
+    os.unlink(path)
+    return names
+
+
+def join_again(names: list[str], path: str) -> None:
+    """The records of the files ``names``, each in its order, into ``path`` in the order of
+    them all; the files are deleted."""
+    with contextlib.ExitStack() as stack, open(path, "wb", buffering=1024 * 1024) as dst:
+        parts = [stack.enter_context(open(name, "rb", buffering=256 * 1024)) for name in names]
+        for seq, header, data in heapq.merge(*(records(f) for f in parts), key=lambda r: r[0]):
+            dst.write(_RECORD.pack(seq, header, len(data)) + data)
+    for name in names:
+        os.unlink(name)
+
+
+def _without_repeats(path: str, out: str, stats: Stats, key_of, keep_last: bool, level: int = 1) -> None:
+    """The records of the bucket ``path`` without the repeated ones into ``out``; the bucket
+    is deleted."""
+    if level <= _SPLITS and too_big(path):
+        def target(seq: int, header: int, data: bytes) -> int:
+            key = None if header else key_of(_decode(data))
+            return (0 if header else seq) if key is None else int.from_bytes(key[4 * level:4 * level + 4], "little")
+
+        parts = split_again(path, bucket_count(os.path.getsize(path)), target)
+        for part in parts:
+            _without_repeats(part, f"{part}.out", stats, key_of, keep_last, level + 1)
+        join_again([f"{part}.out" for part in parts], out)
+        return
+    with open(path, "rb", buffering=1024 * 1024) as src, open(out, "wb", buffering=1024 * 1024) as dst:
+        if keep_last and too_big(path):
+            # Still big after every split: one key, over and over. Read twice, so that only
+            # where the last copy of each key is has to be kept.
+            last: dict[bytes, int] = {}
+            for seq, header, data in records(src):
+                if not header and (key := key_of(_decode(data))) is not None:
+                    last[key] = seq
+            src.seek(0)
+            for seq, header, data in records(src):
+                if not header and (key := key_of(_decode(data))) is not None and last[key] != seq:
+                    stats.duplicates += 1
+                    continue
+                dst.write(_RECORD.pack(seq, header, len(data)) + data)
+        elif keep_last:
+            held = [(seq, header, data, None if header else key_of(_decode(data)))
+                    for seq, header, data in records(src)]
+            last = {key: n for n, (_s, _h, _d, key) in enumerate(held) if key is not None}
+            for n, (seq, header, data, key) in enumerate(held):
+                if key is not None and last[key] != n:
+                    stats.duplicates += 1
+                    continue
+                dst.write(_RECORD.pack(seq, header, len(data)) + data)
+        else:
+            seen: set[bytes] = set()
+            for seq, header, data in records(src):
+                if not header:
+                    key = key_of(_decode(data))
+                    if key is not None:
+                        if key in seen:
+                            stats.duplicates += 1
+                            continue
+                        seen.add(key)
+                dst.write(_RECORD.pack(seq, header, len(data)) + data)
+    os.unlink(path)
 
 
 def merge_back(workdir: str, count: int, prefix: str = "out"):
@@ -1423,6 +1581,8 @@ def _tidy(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]]
 
     if textparallel.can_run(ctx, adapter, total):
         return textparallel.tidy(ctx, adapter, files, total, params, stats, out, workdir, on_bytes, headers)
+    if user_patterns(params) and not ctx.alone:  # not in the job's own process: see PATTERN_SECONDS
+        return textparallel.tidy_apart(ctx, adapter, files, total, params, stats, out, workdir, on_bytes, headers)
     if total <= MEMORY_LIMIT and _bulk(params, headers):
         return _tidy_bulk(ctx, adapter, files, params, stats, out, on_bytes)
     sorting = params.get("sort") in ("asc", "desc", "shuffle")
@@ -1882,7 +2042,7 @@ class _EachFile:
             return
         if isinstance(exc, TextError) and exc.code == "skipped":
             why = exc.message
-        elif exc.code in (("changed", "not_enough_space") if isinstance(exc, TextError)
+        elif exc.code in (("changed", "not_enough_space", "long_line") if isinstance(exc, TextError)
                           else ("not_found", "permission_denied")):
             why = exc.code
         else:
@@ -2038,6 +2198,8 @@ class _EachFile:
                                            Stats(), _FdOut(work.fd), work.workdir, on_bytes))
             finally:
                 self.end(work)
+        except SlowPattern:
+            raise  # the next file would take as long: the job fails
         except StorageError as exc:
             self.left_out(index, exc)
 
@@ -2050,14 +2212,17 @@ class _EachFile:
         from .storage.local import LocalStorage
 
         workers = textparallel.workers_for(self.ctx.settings)
-        if self.by_length or workers < 2 or not isinstance(self.adapter, LocalStorage):
+        # With an expression of the user's no file is tidied in the job's own process
+        # (PATTERN_SECONDS), so one helper is worth having too.
+        fewest = 1 if user_patterns(self.params) else 2
+        if self.by_length or workers < fewest or not isinstance(self.adapter, LocalStorage):
             return [], 0
         amount = sum(self.files[i][1] for i in todo)
         most = max(MEMORY_LIMIT, amount // workers, 4 * MEMORY_LIMIT if _bulk(self.params) else 0)
         whole = [i for i in todo if self.files[i][1] <= min(most, _WHOLE_MOST)]
         amount = sum(self.files[i][1] for i in whole)
-        count = min(workers, len(whole), amount // _PER_HELPER)
-        return (whole, count) if count > 1 else ([], 0)
+        count = max(2 - fewest, min(workers, len(whole), amount // _PER_HELPER))
+        return (whole, count) if whole and count >= fewest else ([], 0)
 
     def together(self, indexes: list[int], count: int) -> None:
         from . import textparallel
@@ -2084,7 +2249,7 @@ class _EachFile:
         def done(work: _Work, reply: dict) -> None:
             try:
                 if "error" in reply:
-                    raise (TextError if reply["error"][2] in ("skipped", "changed") else StorageError)(
+                    raise (TextError if reply["error"][2] in ("skipped", "changed", "long_line") else StorageError)(
                         *reply["error"][:2], code=reply["error"][2], status=reply["error"][3])
                 self.place(work, reply["stats"])
             except StorageError as exc:
@@ -2140,6 +2305,8 @@ class _EachFile:
                     self.trashed += 1
                 except StorageError as exc:
                     self.skip(index, path, exc.code or "not moved to the trash")
+        except SlowPattern:
+            raise
         except StorageError as exc:
             self.left_out(index, exc)
             return

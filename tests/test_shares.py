@@ -4,6 +4,7 @@
 
 import io
 import zipfile
+from collections import Counter
 from datetime import timedelta
 
 import pytest
@@ -12,7 +13,7 @@ from sqlalchemy import select, update
 
 from dirhive.api import create_app
 from dirhive.jobs import Worker
-from dirhive.models import Entry, Share, UploadSession
+from dirhive.models import AuditEvent, Entry, Share, UploadSession
 from dirhive.types import utcnow
 
 from conftest import PASSWORD, add_user
@@ -105,7 +106,7 @@ def test_a_shared_file(env):
     assert v.get("/api/s/not-a-real-token-at-all").json()["error"]["code"] == "share_not_found"
 
 
-def test_a_password_protects_a_share(env, monkeypatch):
+def test_a_password_protects_a_share(db, env, monkeypatch):
     from dirhive.api.routes import shares as routes
 
     ann = env["ann"]
@@ -137,6 +138,13 @@ def test_a_password_protects_a_share(env, monkeypatch):
     answers = [guesser.post(f"{base}/unlock", json={"password": f"guess {i}"}).status_code for i in range(5)]
     assert answers == [401, 401, 401, 429, 429]
     assert guesser.post(f"{base}/unlock", json={"password": "again"}).status_code == 429
+    # With every request too.
+    script = env["visitor"](**{"X-Share-Password": "guess"})
+    assert [script.get(f"{base}/download", params={"path": "one.bin"}).status_code for _ in range(4)] == [429] * 4
+    # What is refused does not add a row to the log each time: the first of them shows it.
+    with db.sessions() as s:
+        outcomes = s.scalars(select(AuditEvent.outcome).where(AuditEvent.action == "share.unlock")).all()
+    assert Counter(outcomes) == {"failure": 5, "blocked": 1, "success": 1}
 
 
 def test_download_limits_and_expiry(db, env):

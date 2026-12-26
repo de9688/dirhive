@@ -55,7 +55,7 @@ server.
 | `DIRHIVE_WORKER_CONCURRENCY` | `index=1,transfer=2` | How many jobs of each kind one worker runs at once, as `kind=N,...`. Kinds not listed run one at a time; `0` turns a kind off for this worker. Kinds: `index`, `transfer`, `extract`, `duplicates`, `dedupe`, and those of plugins |
 | `DIRHIVE_JOB_LEASE_SECONDS` | `60` | A running job whose worker has been silent this long is given to another worker |
 | `DIRHIVE_FULL_INDEX_HOURS` | `24` | Scheduled index runs are quick, but a run is a full one when the last full run of the location is older than this |
-| `DIRHIVE_TEXT_WORKERS` | `0` | Helper processes one large merge, comparison, join, addition to a master file, count or split by a rule (more than 64 MB of text) runs on; also the processes compressing a large zip archive (more than 64 MB), the processes hashing files when looking for duplicates and those extracting a zip, an uncompressed tar or a 7z or RAR archive of several blocks with more than 64 MB in it. `0` means half the processors, at most 64 and no more than one per GB of free memory; `1` does the work in the job's own process. Each helper holds up to about 1 GB. The result is the same whatever the number |
+| `DIRHIVE_TEXT_WORKERS` | `0` | Helper processes one large merge, comparison, join, addition to a master file, count or split by a rule (more than 64 MB of text) runs on; also the processes compressing a large zip archive (more than 64 MB), the processes hashing files when looking for duplicates and those extracting a zip, an uncompressed tar or a 7z or RAR archive of several blocks with more than 64 MB in it. `0` means half the processors, at most 64 and no more than one per GB of free memory; `1` does the work in the job's own process, except the steps of a text job that use a regular expression of the user's: those always run in one helper, which can be stopped when an expression does not finish. Each helper holds up to about 1 GB. The result is the same whatever the number |
 
 How often each location is indexed again is set per location, in the web interface
 (Administration, Locations) or with `index_every_minutes` in `PATCH /api/locations/{id}`.
@@ -85,13 +85,14 @@ downloaded from, but uploads and other changes fail.
 | `DIRHIVE_MAX_UPLOAD_MB` | `0` | Largest file that can be uploaded; `0` means no limit |
 | `DIRHIVE_UPLOAD_EXPIRE_HOURS` | `24` | Unfinished resumable uploads idle this long are removed |
 | `DIRHIVE_TRASH_DAYS` | `30` | Trash older than this is deleted for good by the worker; `0` keeps it until emptied |
+| `DIRHIVE_AUDIT_DAYS` | `0` | Audit events older than this many days are deleted by the worker; `0` keeps them all. Failed sign-ins and wrong share passwords are audit events too, and anyone can cause those |
 
 ## Previews and thumbnails
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `DIRHIVE_THUMBNAILS` | `true` | Make thumbnails of images and videos |
-| `DIRHIVE_THUMBNAIL_WORKERS` | `2` | Thumbnails one server process makes at once; more requests wait up to 20 seconds, then are told to retry |
+| `DIRHIVE_THUMBNAIL_WORKERS` | `2` | Thumbnails one server process makes at once; more requests wait up to 20 seconds, then are told to retry, and at once when 200 are waiting |
 | `DIRHIVE_THUMBNAIL_MAX_MEGAPIXELS` | `100` | Images larger than this get no thumbnail |
 | `DIRHIVE_THUMBNAIL_DAYS` | `60` | Thumbnails not shown for this long are deleted |
 | `DIRHIVE_FFMPEG` | `ffmpeg` | The ffmpeg program for video thumbnails; `off` for none |

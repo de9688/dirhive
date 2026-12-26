@@ -707,8 +707,34 @@ def task_whole(fds, *, root, path, size, params, workdir, memory):
     try:
         return {"stats": tm._tidy_one(_Alone(memory), _STORAGES[root], path, size, params, tm.Stats(),
                                       tm._FdOut(fds[0]), workdir, on_bytes)}
+    except tm.SlowPattern:
+        raise  # not this file's fault: the job fails
     except tm.StorageError as exc:
         return {"error": [exc.path, exc.message, exc.code, exc.status]}
+
+
+def task_tidy(fds, *, root, files, total, params, stats, workdir, headers):
+    """textmerge._tidy as one process does it, into the new file ``fds[0]`` (tidy_apart): the
+    Stats it was given, counted on, and the number of lines written."""
+    from .storage.local import LocalStorage
+
+    read, told = 0, time.monotonic()
+
+    def on_bytes(n: int) -> None:
+        nonlocal read, told
+        read += n
+        if time.monotonic() - told > 0.5:
+            _tell(read)
+            told = time.monotonic()
+
+    try:
+        lines = tm._tidy(_Alone(0), LocalStorage(root), files, total, params, stats, tm._FdOut(fds[0]), workdir,
+                         on_bytes, headers)
+    except tm.SlowPattern:
+        raise
+    except tm.StorageError as exc:
+        return {"error": [exc.path, exc.message, exc.code, exc.status]}
+    return {"stats": stats, "lines": lines, "read": read}
 
 
 class _Alone:
@@ -731,7 +757,7 @@ TASKS = {"read": task_read, "repeats": task_repeats, "write": task_write, "route
          "kept": task_kept, "table": task_table, "match": task_match, "joined": task_joined,
          "count": task_count, "tally": task_tally, "split": task_split,
          "gather": task_gather, "deflate": task_deflate,
-         "hash": task_hash, "whole": task_whole}
+         "hash": task_hash, "whole": task_whole, "tidy": task_tidy}
 
 
 # -- the helper processes ------------------------------------------------------------------
@@ -776,6 +802,7 @@ _SOCKET: list[socket.socket] = []
 def main() -> int:
     sock = socket.socket(fileno=int(sys.argv[1]))
     _SOCKET.append(sock)
+    tm.watch_patterns(float(sys.argv[2]))
     while True:
         try:
             (name, kwargs), fds = _recv(sock)
@@ -783,6 +810,8 @@ def main() -> int:
             os._exit(0)  # nothing is left to do, and taking the interpreter down takes a while
         try:
             reply = ("ok", TASKS[name](fds, **kwargs))
+        except tm.TextError as exc:  # the job fails with it, as when it does this work itself
+            reply = ("failed", [exc.path, exc.message, exc.code, exc.status])
         except BaseException:
             reply = ("error", traceback.format_exc(limit=8))
         finally:
@@ -810,7 +839,8 @@ class Helpers:
                 mine, theirs = socket.socketpair()
                 try:
                     proc = subprocess.Popen(  # nosec B603 - this module, by the running Python
-                        [sys.executable, "-P", "-m", "dirhive.textparallel", str(theirs.fileno())],
+                        [sys.executable, "-P", "-m", "dirhive.textparallel", str(theirs.fileno()),
+                         str(tm.PATTERN_SECONDS)],
                         pass_fds=(theirs.fileno(),), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                         env=env, cwd="/", start_new_session=True)
                 finally:
@@ -879,6 +909,8 @@ class Helpers:
                     sel.unregister(sock)
                     tag = busy.pop(sock)
                     idle.append(sock)
+                    if status == "failed":
+                        raise tm.SlowPattern if result[2] == "slow_pattern" else tm.TextError(*result)
                     if status != "ok":
                         raise HelperError(result)
                     on_done(tag, result)
@@ -906,9 +938,11 @@ class Helpers:
 # -- the job's side --------------------------------------------------------------------------
 
 
-def _cuts(fd: int, size: int, piece: int, unit: bytes) -> list[tuple[int, int]]:
+def _cuts(fd: int, size: int, piece: int, unit: bytes, path: str = "") -> list[tuple[int, int]]:
     """(offset, length) of pieces of about ``piece`` bytes, each ending after a line end
-    (``unit``: b"\\n", or the two bytes of one in UTF-16, found only at even offsets)."""
+    (``unit``: b"\\n", or the two bytes of one in UTF-16, found only at even offsets). A piece
+    is read whole by a helper: where no line ends for longer than a line may be
+    (textmerge.MAX_LINE), the file is not cut and nothing reads it."""
     step = len(unit)
     out = []
     start = 0
@@ -918,6 +952,7 @@ def _cuts(fd: int, size: int, piece: int, unit: bytes) -> list[tuple[int, int]]:
         if end >= size:
             out.append((start, size - start))
             break
+        quiet = 0  # bytes since a line end, from where the piece was to end
         while True:
             window = os.pread(fd, 64 * 1024, end)
             if len(window) < step:
@@ -926,11 +961,19 @@ def _cuts(fd: int, size: int, piece: int, unit: bytes) -> list[tuple[int, int]]:
             at = window.find(unit)
             while at >= 0 and at % step:
                 at = window.find(unit, at + 1)
+            # ``end`` stays a multiple of ``step``, so no line end lies across two windows,
+            # and it goes on by a whole unit at least: the last window has an end too.
+            whole = len(window) - len(window) % step
+            passed = at if at >= 0 else whole
+            # Lines that end with "\r" alone are lines too, though no piece ends at one.
+            cr = window.rfind(b"\r", 0, passed)
+            quiet = passed - cr - 1 if cr >= 0 else quiet + passed
+            if quiet - quiet % step > tm.MAX_LINE * step:
+                raise tm.long_line(path)
             if at >= 0:
                 end += at + step
                 break
-            end += len(window) - len(window) % step - (step - 1 if step > 1 else 0)
-            end -= end % step
+            end += whole
         out.append((start, end - start))
         start = end
     return out
@@ -997,7 +1040,7 @@ def _plan(adapter, files, stats: tm.Stats, piece_bytes: int, headers: bool, piec
                 unit, later = _utf16(encoding, os.pread(fd, 2, 0))
             else:
                 unit, later = b"\n", ("utf-8" if encoding == "utf-8-sig" else encoding)
-            cuts = _cuts(fd, size, piece_bytes, unit)
+            cuts = _cuts(fd, size, piece_bytes, unit, path)
             if current is not None and (headers or (cuts and (current.size + cuts[0][1] > piece_bytes
                                                               or len(current.parts) >= MAX_FDS))):
                 yield current
@@ -1142,6 +1185,39 @@ def tidy(ctx, adapter, files, total: int, params: dict, stats: tm.Stats, out, wo
         raise
     finally:
         helpers.close()
+
+
+def tidy_apart(ctx, adapter, files, total: int, params: dict, stats: tm.Stats, out, workdir: str, on_bytes,
+               headers: bool) -> int:
+    """textmerge._tidy done by one helper process, as that process does it by itself: for
+    steps with a regular expression the user wrote, which the job's own process must not
+    run (textmerge.PATTERN_SECONDS). The same lines written to ``out``; their number."""
+    os.makedirs(workdir, mode=0o700, exist_ok=True)
+    made = os.path.join(workdir, "apart")
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(made)  # of a call before this one that did not come to its end
+    fd = os.open(made, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    got: dict = {}
+    told = 0
+
+    def word(_tag, read: int) -> None:
+        nonlocal told
+        on_bytes(read - told)
+        told = read
+
+    try:
+        task = ("tidy", {"root": adapter.root, "files": files, "total": total, "params": params, "stats": stats,
+                         "workdir": os.path.join(workdir, "apart.d"), "headers": headers}, [fd], None)
+        _with_helpers(1, ctx.check, lambda helpers: helpers.run([task], lambda _tag, reply: got.update(reply), word))
+    finally:
+        os.close(fd)
+    if "error" in got:
+        path, message, code, status = got["error"]
+        raise tm.StorageError(path, message, code=code, status=status)
+    word(None, got["read"])
+    vars(stats).update(vars(got["stats"]))
+    _copy(made, out, ctx.check)
+    return got["lines"]
 
 
 def _close_sent(open_handles: list, keep) -> None:

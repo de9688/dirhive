@@ -49,6 +49,33 @@ _CHILD_COLUMNS = (
 )
 _PROBLEM_SAMPLES = 20
 _DELETE_CHUNK = 500
+
+# Rows deleted in one statement. A folder of a million entries deleted in one takes most of
+# a minute, and for as long nothing else is written to an SQLite database: nobody signs in,
+# no upload goes on, and a job cannot say it is still alive, so it is started a second time.
+REMOVE_ROWS = 5000
+
+
+def remove_below(s: Session, location_id: int, path: str, commit=None) -> int:
+    """Deletes what the index has below ``path`` except for the last few rows, a part at a
+    time, and commits (``commit``, or the session) after each. The rows go from the last
+    path on: one that is deleted takes those under it along, and they come after it.
+    Returns how many rows went. The folders above keep counting them: their totals are the
+    caller's to set, with what is left."""
+    high = path + "0"  # byte order: every path under "a/b" sorts between "a/b/" and "a/b0"
+    below = and_(Entry.location_id == location_id, Entry.path >= path + "/", Entry.path < high)
+    removed = 0
+    while True:
+        first = s.scalar(select(Entry.path).where(below).order_by(Entry.path.desc())
+                         .offset(REMOVE_ROWS - 1).limit(1))
+        if first is None:
+            return removed
+        s.execute(delete(Entry).where(Entry.location_id == location_id, Entry.path >= first, Entry.path < high)
+                  .execution_options(synchronize_session=False))
+        removed += REMOVE_ROWS
+        (commit or s.commit)()
+
+
 # SQLite: before reading a folder from disk, commit when the write lock has been held this
 # long, or when the folder looks big (a folder's own size grows with the names in it:
 # 64 KiB is about 2,000 names on ext4), so other writers never wait for a slow read.
@@ -523,8 +550,11 @@ class Indexer:
         # Count first: the parent_id cascade removes children before the DELETE reaches them,
         # so the statement's own row count is too low.
         count = self.session.scalar(select(func.count()).select_from(Entry).where(condition))
+        # A part at a time, each committed: one statement for a folder of a million entries
+        # keeps everything else from writing for most of a minute.
+        remove_below(self.session, self.location_id, path, self._commit)
         self.session.execute(
             delete(Entry).where(condition).execution_options(synchronize_session=False)
         )
         self.stats.deleted += count
-        self._uncommitted += count
+        self._uncommitted += min(count, REMOVE_ROWS)
