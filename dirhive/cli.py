@@ -135,7 +135,8 @@ def cmd_index(db: Database, settings: Settings, args) -> int:
         location = s.scalar(select(Location).where(Location.name == args.location))
         if location is None:
             raise SystemExit(f"no location named {args.location}")
-        params = {"location_id": location.id, **({"quick": True} if args.quick else {})}
+        params = {"location_id": location.id, **({"quick": True} if args.quick else {}),
+                  **({"accept_empty": True} if args.accept_empty else {})}
         job = active_job(s, index_key(location.id)) or enqueue(
             s, INDEX, params, location_id=location.id, concurrency_key=index_key(location.id))
         s.commit()
@@ -202,6 +203,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--wait", action="store_true", help="run it in this process and wait")
     p.add_argument("--quick", action="store_true",
                    help="do not list folders whose own times are unchanged (misses edits inside files)")
+    p.add_argument("--accept-empty", action="store_true",
+                   help="index although the folder is another one than was indexed and has nothing that "
+                        "was in it (a new folder, not a disk that is not mounted): the index is emptied")
     p = sub.add_parser("serve", help="run the API server")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)

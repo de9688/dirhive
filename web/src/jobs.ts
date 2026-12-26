@@ -129,6 +129,7 @@ function announceExtract(job: Job): void {
   if (r?.kept_existing_count) notify(t('archive.keptExisting', { n: r.kept_existing_count }), 'info', 8000)
   if (r?.replaced_count) notify(t('archive.replacedToTrash', { n: r.replaced_count }), 'info', 8000)
   if (r?.trashed?.length) notify(t('archive.sourceTrashed', { n: r.trashed.length }), 'info', 8000)
+  if (r?.source_kept) notify(t('archive.sourceKept'), 'info', 8000)
   if (r?.nested?.extracted) notify(t('archive.nestedDone', { n: r.nested.extracted }), 'info', 8000)
   if (r?.nested?.skipped_count) notify(t('archive.nestedSkipped', { n: r.nested.skipped_count }), 'info', 8000)
 }

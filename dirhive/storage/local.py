@@ -28,6 +28,7 @@ from .base import (
     CopyStats,
     EntryInfo,
     IsADirectory,
+    KeptStats,
     NotADirectory,
     NotFound,
     OffsetMismatch,
@@ -157,6 +158,20 @@ def _translate(exc: OSError, path: str) -> StorageError:
         return StorageError(path, "a folder cannot be moved into itself", code="invalid_move",
                             status=400)
     return StorageError(path, exc.strerror or str(exc), code="io_error")
+
+
+def _open_below(fd: int, parts: tuple[str, ...], rel: str) -> int:
+    """An fd, to list it, of the folder ``parts`` below the folder ``fd``; no link is followed."""
+    at = os.dup(fd)
+    try:
+        for part in parts:
+            nfd = os.open(part, _LIST, dir_fd=at)
+            os.close(at)
+            at = nfd
+    except OSError as exc:
+        os.close(at)
+        raise _translate(exc, rel) from exc
+    return at
 
 
 def _check_target(pfd: int, name: str, rel: str, overwrite: bool) -> os.stat_result | None:
@@ -363,21 +378,45 @@ class LocalStorage(StorageAdapter):
             except OSError as exc:
                 raise _translate(exc, drel if exc.errno == errno.EEXIST else srel) from exc
 
-    def move_to_trash(self, path: str) -> str:
+    def move_to_trash(self, path: str, *, expect: EntryInfo | None = None) -> str:
         if not self._parts(path):
             raise PathError("the location root cannot be moved to the trash")
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         bucket = [RESERVED_DIR, "trash", f"{stamp}-{uuid.uuid4().hex[:12]}"]
         self._makedirs(bucket)
+        other = False
         with self._parent(path) as (sfd, name, rel):
             dfd = self._open_dir(bucket)
             try:
                 _rename_noreplace(sfd, name, dfd, name)
+                if expect is not None:
+                    # Looked at once it is moved: what is in the trash now is what had the name,
+                    # whatever was done to that name a moment before.
+                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    other = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (
+                        expect.dev, expect.inode, expect.size, expect.mtime_ns)
+                    if other:
+                        _rename_noreplace(dfd, name, sfd, name)
             except OSError as exc:
-                raise _translate(exc, rel) from exc
+                if not other:
+                    raise _translate(exc, rel) from exc
+                # The name was taken again before it could go back: it stays in the trash, as
+                # one more entry the caller moved there.
+                other = False
             finally:
                 os.close(dfd)
+        if other:
+            self._drop_empty_trash(bucket)
+            raise StorageError(rel, "it is not what it was when it was looked at", code="changed", status=409)
         return "/".join([*bucket, name])
+
+    def _drop_empty_trash(self, bucket: list[str]) -> None:
+        with contextlib.suppress(OSError, StorageError):
+            fd = self._open_dir(bucket[:-1])
+            try:
+                os.rmdir(bucket[-1], dir_fd=fd)
+            finally:
+                os.close(fd)
 
     def restore_from_trash(self, trash_path: str, dst: str) -> EntryInfo:
         """Move an entry out of the trash back into the location (never replacing anything)."""
@@ -529,6 +568,23 @@ class LocalStorage(StorageAdapter):
         b = os.path.join(dest.root, dst)
         return b == a or b.startswith(a + os.sep)
 
+    def remove_file(self, path: str, expect: EntryInfo) -> bool:
+        with self._parent(path) as (pfd, name, rel):
+            try:
+                st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+                same = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) == (
+                    expect.dev, expect.inode, expect.size, expect.mtime_ns)
+                if not stat.S_ISREG(st.st_mode) or not same:
+                    return False
+                os.unlink(name, dir_fd=pfd)  # refuses a folder, should one have taken the name just now
+            except OSError as exc:
+                if exc.errno in (errno.EISDIR, errno.EPERM):
+                    with contextlib.suppress(OSError):
+                        if stat.S_ISDIR(os.stat(name, dir_fd=pfd, follow_symlinks=False).st_mode):
+                            return False
+                raise _translate(exc, rel) from exc
+        return True
+
     def move_to(self, src: str, dest: StorageAdapter, dst: str) -> EntryInfo:
         dest = self._same_kind(dest)
         if self._inside(normalize(src), dest, normalize(dst)):
@@ -582,6 +638,29 @@ class LocalStorage(StorageAdapter):
                 os.close(dpfd)
         finally:
             os.close(spfd)
+
+    def remove_copied(self, src: str, dest: StorageAdapter, dst: str, *,
+                      check: Callable[[], None] | None = None) -> KeptStats:
+        dest = self._same_kind(dest)
+        dparts = dest._parts(dst)
+        if not dparts:
+            raise PathError("this needs a path inside the location, not the root")
+        stats = KeptStats()
+        with self._parent(src) as (spfd, sname, srel):
+            try:
+                st = os.stat(sname, dir_fd=spfd, follow_symlinks=False)
+            except OSError as exc:
+                raise _translate(exc, srel) from exc
+            try:
+                dpfd = dest._open_dir(dparts[:-1])
+            except StorageError:
+                dpfd = -1  # the folder of the copy is gone, and the copy with it: everything stays
+            try:
+                _CopyRemover(stats, check or (lambda: None)).remove(spfd, sname, st, dpfd, dparts[-1], srel)
+            finally:
+                if dpfd >= 0:
+                    os.close(dpfd)
+        return stats
 
     def walk(self, path: str, *, one_filesystem: bool = True,
              skipped: list[tuple[str, str]] | None = None) -> Iterator[EntryInfo]:
@@ -654,16 +733,19 @@ class LocalStorage(StorageAdapter):
             os.close(fd)
             raise
 
-    def commit_temp(self, path: str, temp: str, *, overwrite: bool = False) -> EntryInfo:
+    def commit_temp(self, path: str, temp: str, *, overwrite: bool = False,
+                    mode: int | None = None) -> EntryInfo:
         _check_temp(temp)
         with self._parent(path) as (pfd, name, rel):
             old = _check_target(pfd, name, rel, overwrite)  # something may have appeared meanwhile
+            if old is not None:
+                mode = old.st_mode
             try:
                 fd = os.open(temp, _APPEND, dir_fd=pfd)
                 try:
-                    if old is not None:  # keep the permissions of the file being replaced
+                    if mode is not None:  # keep the permissions of the file being replaced
                         with contextlib.suppress(OSError):
-                            os.fchmod(fd, stat.S_IMODE(old.st_mode) & 0o777)
+                            os.fchmod(fd, stat.S_IMODE(mode) & 0o777)
                     os.fsync(fd)
                 finally:
                     os.close(fd)
@@ -795,6 +877,47 @@ class LocalStorage(StorageAdapter):
                 os.chmod(sfd, 0o755)  # nosec B103
             try:
                 _rename_noreplace(src_fd, src_name, pfd, name)
+                return entry_info(rel, name, os.stat(name, dir_fd=pfd, follow_symlinks=False))
+            except OSError as exc:
+                raise _translate(exc, rel) from exc
+        finally:
+            os.close(sfd)
+            os.close(pfd)
+
+    def merge_staging(self, folder: str, staging: str, item: str, name: str,
+                      replaced: list[tuple[str, str, EntryInfo]]) -> EntryInfo:
+        rel = join(folder, name)
+        pfd, sfd = self._staging_fd(folder, staging)
+        try:
+            # One folder at a time, each opened from the top: a tree of any shape, few fds.
+            pending: list[tuple[str, ...]] = [()]
+            while pending:
+                below = pending.pop()
+                at = "/".join((rel, *below))
+                src = dst = -1
+                try:
+                    src = _open_below(sfd, (item, *below), at)
+                    dst = _open_below(pfd, (name, *below), at)
+                    for entry in sorted(os.listdir(src)):
+                        path = f"{at}/{entry}"
+                        new = os.stat(entry, dir_fd=src, follow_symlinks=False)
+                        try:
+                            old = os.stat(entry, dir_fd=dst, follow_symlinks=False)
+                        except FileNotFoundError:
+                            old = None
+                        if old is not None and stat.S_ISDIR(new.st_mode) and stat.S_ISDIR(old.st_mode):
+                            pending.append((*below, entry))
+                            continue
+                        if old is not None:
+                            replaced.append((path, self.move_to_trash(path), entry_info(path, entry, old)))
+                        _rename_noreplace(src, entry, dst, entry)
+                except OSError as exc:
+                    raise _translate(exc, at) from exc
+                finally:
+                    for fd in (src, dst):
+                        if fd >= 0:
+                            os.close(fd)
+            try:
                 return entry_info(rel, name, os.stat(name, dir_fd=pfd, follow_symlinks=False))
             except OSError as exc:
                 raise _translate(exc, rel) from exc
@@ -1081,6 +1204,139 @@ class _Copier:
         # Copied as a link; DirHive never follows it, wherever it points.
         os.symlink(os.readlink(sname, dir_fd=spfd), dname, dir_fd=dpfd)
         self.stats.links += 1
+
+
+# Coarser time units of filesystems a copy may be on: NTFS 100 ns, some network shares 1 µs,
+# exFAT 10 ms, ext3 and HFS+ 1 s, FAT 2 s.
+_TIME_UNITS = (100, 1_000, 10_000_000, 1_000_000_000, 2_000_000_000)
+
+
+def _same_time(original_ns: int, copy_ns: int) -> bool:
+    """A copy is given its original's modification time; a filesystem that keeps coarser
+    times cuts or rounds it, to a multiple of its unit less than one unit away."""
+    if original_ns == copy_ns:
+        return True
+    apart = abs(original_ns - copy_ns)
+    return any(copy_ns % unit == 0 and apart < unit for unit in _TIME_UNITS)
+
+
+class _CopyRemover:
+    """Deletes the original of a copy (a whole folder tree, iteratively), but only what the
+    copy holds as it is now: what was added or changed while it was being copied stays."""
+
+    def __init__(self, stats: KeptStats, check):
+        self.stats = stats
+        self.check = check
+
+    def remove(self, spfd: int, sname: str, st, dpfd: int, dname: str, rel: str) -> None:
+        if stat.S_ISDIR(st.st_mode):
+            self._tree(spfd, sname, dpfd, dname, rel)
+        elif self._copied(spfd, sname, st, dpfd, dname, rel):
+            self._delete(os.unlink, spfd, sname, rel)
+
+    def _delete(self, how, pfd: int, name: str, rel: str) -> bool:
+        try:
+            how(name, dir_fd=pfd)
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            if how is os.rmdir and exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                self.stats.keep(rel, "something was added to it")  # after it was listed
+            else:
+                self.stats.keep(rel, f"could not be deleted: {exc.strerror or exc}")
+            return False
+        self.stats.removed += 1
+        return True
+
+    def _copied(self, spfd: int, sname: str, st, dpfd: int, dname: str, rel: str) -> bool:
+        """Does the copy hold this file or link as it is now? Lists it as kept if not."""
+        cst = None
+        if dpfd >= 0:
+            with contextlib.suppress(OSError):
+                cst = os.stat(dname, dir_fd=dpfd, follow_symlinks=False)
+        if cst is None:
+            self.stats.keep(rel, "it is not in the copy")
+            return False
+        try:
+            if stat.S_ISREG(st.st_mode):
+                same = (stat.S_ISREG(cst.st_mode) and cst.st_size == st.st_size
+                        and _same_time(st.st_mtime_ns, cst.st_mtime_ns))
+            elif stat.S_ISLNK(st.st_mode):
+                same = (stat.S_ISLNK(cst.st_mode)
+                        and os.readlink(sname, dir_fd=spfd) == os.readlink(dname, dir_fd=dpfd))
+            else:
+                self.stats.keep(rel, "special files are not copied")
+                return False
+        except OSError:
+            same = False
+        if not same:
+            self.stats.keep(rel, "it changed after it was copied")
+        return same
+
+    def _tree(self, spfd: int, sname: str, dpfd: int, dname: str, rel: str) -> None:
+        # One frame for each open folder: its fd, the fd of its copy, the names still to look
+        # at, where it is (parent fd, name, path) and whether something in it was kept.
+        stack: list[list] = []
+
+        def enter(sp: int, sn: str, dp: int, dn: str, r: str) -> bool:
+            dfd = -1
+            if dp >= 0:
+                with contextlib.suppress(OSError):
+                    dfd = os.open(dn, _LIST, dir_fd=dp)
+            if dfd < 0:
+                self.stats.keep(r, "it is not in the copy")
+                return False
+            try:
+                sfd = os.open(sn, _LIST, dir_fd=sp)
+                try:
+                    names = os.listdir(sfd)
+                except BaseException:
+                    os.close(sfd)
+                    raise
+            except OSError as exc:
+                os.close(dfd)
+                self.stats.keep(r, f"cannot be read: {exc.strerror or exc}")
+                return False
+            stack.append([sfd, dfd, names, sp, sn, r, False])
+            return True
+
+        try:
+            enter(spfd, sname, dpfd, dname, rel)
+            while stack:
+                frame = stack[-1]
+                sfd, dfd, names, sp, sn, r, kept = frame
+                if names:
+                    self.check()
+                    name = names.pop()
+                    crel = f"{r}/{name}"
+                    if is_temp_name(name):
+                        self.stats.keep(crel, "it is still being written")
+                        frame[6] = True
+                        continue
+                    try:
+                        cst = os.stat(name, dir_fd=sfd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(cst.st_mode):
+                        # A folder the copy left out (another filesystem mounted there, or not
+                        # readable) is not in the copy, and stays.
+                        if not enter(sfd, name, dfd, name, crel):
+                            frame[6] = True
+                    elif not (self._copied(sfd, name, cst, dfd, name, crel)
+                              and self._delete(os.unlink, sfd, name, crel)):
+                        frame[6] = True
+                    continue
+                os.close(sfd)
+                os.close(dfd)
+                stack.pop()
+                if not kept:
+                    kept = not self._delete(os.rmdir, sp, sn, r)
+                if kept and stack:
+                    stack[-1][6] = True
+        finally:
+            for sfd, dfd, *_ in stack:
+                os.close(sfd)
+                os.close(dfd)
 
 
 class PendingWrite:

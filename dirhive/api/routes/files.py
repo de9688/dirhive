@@ -30,7 +30,7 @@ from ...jobs import enqueue
 from ...models import TrashItem, UploadSession
 from ...paths import PathError, join, normalize
 from ...storage import adapter_for
-from ...storage.base import OffsetMismatch, StorageError
+from ...storage.base import EntryInfo, NotFound, OffsetMismatch, StorageError
 from ...tasks import TRANSFER, queue_index
 from ...types import utcnow
 from ..deps import Principal, audit, db_session, load_location, principal
@@ -524,7 +524,12 @@ async def upload(location_id: int, path: str, request: Request, overwrite: bool 
                 buffer.clear()
         if buffer:
             await run_in_threadpool(pending.write, bytes(buffer))
-        info = await run_in_threadpool(pending.commit)
+
+        def finish():
+            old = _keep_replaced(s, location, adapter, rel, p.user.id) if overwrite else None
+            return pending.commit(), old
+
+        info, old = await run_in_threadpool(finish)
     except BaseException:
         pending.abort()
         raise
@@ -532,12 +537,33 @@ async def upload(location_id: int, path: str, request: Request, overwrite: bool 
     def record():
         entry = index_ops.record_created(s, location.id, info)
         audit(request, s, "file.upload", p.user, target_type="path", target_id=f"{location.id}:{rel}",
-              details={"size": info.size, "overwrite": overwrite})
+              details={"size": info.size, "overwrite": overwrite, "trash_id": old[1] if old else None})
         s.commit()
         events.emit("file.created", location_id=location.id, path=rel, kind="file", user_id=p.user.id)
         return entry_out(entry) if entry is not None else _info_out(info)
 
     return await run_in_threadpool(record)
+
+
+def _keep_replaced(s: Session, location, adapter, rel: str, user_id: int) -> tuple[EntryInfo, int] | None:
+    """An upload is about to replace the file at ``rel``: the old version goes to the trash
+    first, as it does over WebDAV and in the editor, so that replacing is no way around the
+    trash. Returns what was there and its trash item; None if there is nothing to keep (no
+    file, or an empty one)."""
+    try:
+        current = adapter.stat(rel)
+    except NotFound:
+        return None
+    if current.kind != "file" or current.size == 0:
+        return None  # anything but a file is refused when the upload is put in place
+    trash_path = adapter.move_to_trash(rel)
+    size, files, _ = index_ops.record_removed(s, location.id, rel)
+    item = TrashItem(location_id=location.id, original_path=rel, trash_path=trash_path, kind="file",
+                     size=size or current.size, files=files or 1, deleted_by=user_id, deleted_at=utcnow())
+    s.add(item)
+    s.commit()
+    events.emit("file.removed", location_id=location.id, path=rel, user_id=user_id, trashed=True)
+    return current, item.id
 
 
 def _make_parents_and_commit(s: Session, location, adapter, path: str) -> None:
@@ -573,10 +599,14 @@ def _load_upload(s: Session, p: Principal, location_id: int, upload_id: str):
 
 
 def _finish_upload(request: Request, s: Session, p: Principal, location, upload: UploadSession) -> dict:
-    info = adapter_for(location).commit_temp(upload.path, upload.temp_name, overwrite=upload.overwrite)
+    adapter = adapter_for(location)
+    old = _keep_replaced(s, location, adapter, upload.path, p.user.id) if upload.overwrite else None
+    info = adapter.commit_temp(upload.path, upload.temp_name, overwrite=upload.overwrite,
+                               mode=old[0].mode if old else None)
     entry = index_ops.record_created(s, location.id, info)
     audit(request, s, "file.upload", p.user, target_type="path", target_id=f"{location.id}:{upload.path}",
-          details={"size": info.size, "overwrite": upload.overwrite, "resumable": True})
+          details={"size": info.size, "overwrite": upload.overwrite, "resumable": True,
+                   "trash_id": old[1] if old else None})
     s.delete(upload)
     s.commit()
     events.emit("file.created", location_id=location.id, path=info.path, kind="file", user_id=p.user.id)

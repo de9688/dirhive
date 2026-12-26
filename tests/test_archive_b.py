@@ -230,6 +230,27 @@ def test_nested_levels(client, db, settings, box):
     _no_staging_left(box)
 
 
+def test_an_archive_inside_with_something_left_out_keeps_the_outer_one(client, db, settings, box):
+    c, loc = client
+    inner = _zip_bytes({"fine.txt": b"fine", "../outside.txt": b"left out: an unsafe path"})
+    (box / "partly.zip").write_bytes(_zip_bytes({"top.txt": b"top", "inner.zip": inner}))
+    (box / "whole.zip").write_bytes(_zip_bytes({"top.txt": b"top", "inner.zip": _zip_bytes({"fine.txt": b"fine"})}))
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    url = f"/api/locations/{loc}/extract"
+    job = _run(c, db, settings, url, {"path": "partly.zip", "nested": 1, "trash_source": True})
+    assert job["state"] == "succeeded", job
+    r = job["result"]
+    # inner.zip is gone from what was extracted, and not all of it came out: the only place
+    # that still has it is the archive, which stays.
+    assert _files(box / r["target"]) == ["inner/fine.txt", "top.txt"]
+    assert r["nested"]["left_out"] == 1 and r["source_kept"] is True and r["trashed"] == []
+    assert (box / "partly.zip").exists()
+    job = _run(c, db, settings, url, {"path": "whole.zip", "nested": 1, "trash_source": True})
+    assert job["result"]["nested"]["left_out"] == 0 and job["result"]["trashed"] == ["whole.zip"]
+    _no_staging_left(box)
+
+
 @needs_7z
 def test_nested_encrypted_uses_the_password(client, db, settings, box, tmp_path):
     c, loc = client

@@ -108,8 +108,15 @@ def index_location(ctx: JobContext, params: dict) -> dict:
     path = params.get("path") or ""
     quick = bool(params.get("quick"))
     started = utcnow()
-    stats = Indexer(ctx.sessions, location_id, adapter, check=ctx.check, progress=report,
-                    one_filesystem=one_filesystem, path=path, quick=quick).run()
+    try:
+        stats = Indexer(ctx.sessions, location_id, adapter, check=ctx.check, progress=report,
+                        one_filesystem=one_filesystem, path=path, quick=quick,
+                        accept_empty=bool(params.get("accept_empty"))).run()
+    except StorageError as exc:
+        if exc.code == "another_folder":
+            # Keep the reason as a code too, so the web interface can explain it.
+            ctx.checkpoint({"error": {"code": exc.code, "message": exc.message}})
+        raise
     if not path:
         # The times the run started: anything changed after that may not have been seen.
         values = {"last_indexed_at": started} if quick else {
@@ -282,10 +289,12 @@ def transfer(ctx: JobContext, params: dict) -> dict:
     def one(n: int, item: dict) -> None:
         path = normalize(item["path"])
         if item["state"] == "copied":  # a move that stopped after the copy was complete
-            _delete_original(ctx, src, src_id, path)
-            item["state"] = "done"
-            save()
-            return
+            if _exists(dst, item["to"]) or not _exists(src, path):
+                _delete_original(ctx, src, dst, src_id, path, item)
+                item["state"] = "done"
+                save()
+                return
+            item["state"] = "pending"  # the copy was taken away since: make it again
         if not path:
             raise PathError("the location root cannot be copied or moved")
         if n in planned_before:
@@ -342,7 +351,7 @@ def transfer(ctx: JobContext, params: dict) -> dict:
                                    "was kept", code="incomplete_copy", status=409)
             item["state"] = "copied"
             save()  # always before the original is deleted
-            _delete_original(ctx, src, src_id, path)
+            _delete_original(ctx, src, dst, src_id, path, item)
             item["state"] = "done"
             save()  # and after: a rerun deletes the original of a "copied" item
         item["state"] = "done"
@@ -415,10 +424,24 @@ def _record_move(ctx: JobContext, src_id: int, dst_id: int, path: str, info) -> 
                 user_id=ctx.created_by)
 
 
-def _delete_original(ctx: JobContext, adapter: StorageAdapter, location_id: int, path: str) -> None:
+def _delete_original(ctx: JobContext, src: StorageAdapter, dst: StorageAdapter, location_id: int, path: str,
+                     item: dict) -> None:
+    """Delete the original of a move whose copy is complete at ``item["to"]``: only what the
+    copy holds. What was added or changed while it was being copied (an upload into the
+    folder, say) stays where it is, and the item fails saying so."""
+    item.pop("left_behind", None)
+    item.pop("left_behind_sample", None)
     try:
-        adapter.remove(path)
+        left = src.remove_copied(path, dst, item["to"], check=ctx.check)
     except NotFound:
-        pass  # already gone (a retried job)
+        left = None  # already gone (a retried job)
+    if left is not None and left.kept_count:
+        item.update(left_behind=left.kept_count, left_behind_sample=left.kept[:20])
+        ctx.log(f"{path}: {left.kept_count} entries stay in the original", level="warning",
+                data={"sample": left.kept[:20]})
+        if left.removed:  # the folder is still there, with less in it
+            _index_write(ctx, lambda s: queue_index(s, location_id, path, ctx.created_by))
+        raise StorageError(path, "some contents were added or changed while they were being copied; "
+                           "they stay in the original", code="original_changed", status=409)
     _index_write(ctx, lambda s: index_ops.record_removed(s, location_id, path))
     events.emit("file.removed", location_id=location_id, path=path, user_id=ctx.created_by, trashed=False)

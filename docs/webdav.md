@@ -36,10 +36,16 @@ a lost one can be revoked without touching the others. The password is shown onc
 - **Deleted and replaced files go to the trash**, so they can be restored from the web
   interface. Exceptions, deleted for good: empty files (clients make them to hold a name
   before writing) and the notes systems leave in every folder: `.DS_Store`, `._*`,
-  `Thumbs.db`, `desktop.ini`.
+  `Thumbs.db`, `desktop.ini`. Those go by more than the name: only a file of at most
+  64 KiB that starts the way such a note does is deleted for good, so another file given
+  one of these names goes to the trash like any other.
 - **Copy and move** work within a location and between locations. They are done during the
   request, so a large folder may take longer than a proxy or client waits; for those, use
-  the web interface, which runs them as background jobs.
+  the web interface, which runs them as background jobs. A move to another disk copies
+  first and then deletes from the original only what the copy holds. When something could
+  not be copied (a link, a special file), or was added or changed in the original
+  meanwhile, the answer is `403`: the copy made so far stays, and so does everything in the
+  original that is not in it.
 - **Locks** (exclusive and shared, on a file or on a folder with everything in it) keep two
   clients from writing the same file; Office and macOS take them before saving. They last
   at most an hour unless the client renews them, and bind WebDAV clients only: the web

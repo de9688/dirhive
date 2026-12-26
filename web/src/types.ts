@@ -325,6 +325,7 @@ export interface TransferItem {
   to?: string
   error?: { code: string; message: string }
   not_copied?: number
+  left_behind?: number // added or changed in the original while it was copied, and still there
 }
 
 export interface ArchiveEntry {
@@ -365,7 +366,14 @@ export interface ExtractResult {
   replaced?: string[]
   replaced_count?: number
   trashed?: string[]
-  nested?: { extracted: number; archives: string[]; skipped: [string, string][]; skipped_count: number } | null
+  source_kept?: boolean // asked to go to the trash, left alone: something in it was not extracted
+  nested?: {
+    extracted: number
+    archives: string[]
+    skipped: [string, string][]
+    skipped_count: number
+    left_out?: number // entries of the archives inside that did not come out
+  } | null
   error?: { code: string; message: string }
 }
 

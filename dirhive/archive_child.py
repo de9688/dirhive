@@ -28,6 +28,7 @@ must be regular files. Encrypted entries are reported as such and never opened.
 from __future__ import annotations
 
 import contextlib
+import errno
 import heapq
 import json
 import os
@@ -168,6 +169,17 @@ def _read_list(fd: int) -> set[str]:
         return set(json.loads(f.read().decode("utf-8")))
 
 
+# Errors that are about the place written to, not about one file of the archive. Going on
+# after one would leave files empty or cut short and call the extraction done.
+_STOPS = (errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EROFS)
+
+
+def _drop(name: str, parent: int) -> None:
+    """Removes what was written of a file that could not be written whole."""
+    with contextlib.suppress(OSError):
+        os.unlink(name, dir_fd=parent)
+
+
 def _write_member(opener, wfd: int, mtime: str | None, count) -> None:
     with opener() as src:
         while chunk := src.read(_CHUNK):
@@ -235,10 +247,15 @@ def cmd_extract(fmt: str, fd: int, dest: int, max_file: int, only: set[str] | No
                     later.append((order, path, size, mtime, where))
                 else:
                     _write_member(opener, wfd, mtime, count)
+            except OSError:
+                _drop(parts[-1], parent)  # never a file that is only part of what it should be
+                raise
             finally:
                 os.close(wfd)
             files += 1
         except OSError as exc:
+            if exc.errno in _STOPS:
+                raise
             skip(order, path, exc.strerror or str(exc))
             continue
         now = time.monotonic()
@@ -290,7 +307,8 @@ def _fill(fmt: str, fd: int, dest: int, later: list, workers: int, files_before:
                 _fill_some(fmt, fd, dest, sorted(share), write_end)
             except BaseException as exc:  # reported to the parent, which stops
                 with open(write_end, "w", closefd=False) as w:
-                    w.write(json.dumps({"fatal": f"{type(exc).__name__}: {exc}"}) + "\n")
+                    w.write(json.dumps({"fatal": f"{type(exc).__name__}: {exc}",
+                                        "errno": exc.errno if isinstance(exc, OSError) else None}) + "\n")
                 code = 1
             os._exit(code)
         os.close(write_end)
@@ -300,7 +318,7 @@ def _fill(fmt: str, fd: int, dest: int, later: list, workers: int, files_before:
     total = 0
     failed: list = []
     failed_count = 0
-    fatal = None
+    fatal = stopped = None
     last = 0.0
     open_ends = len(pids)
     while open_ends:
@@ -319,6 +337,8 @@ def _fill(fmt: str, fd: int, dest: int, later: list, workers: int, files_before:
                 item = json.loads(line)
                 if "fatal" in item:
                     fatal = fatal or item["fatal"]
+                    if item.get("errno") in _STOPS:
+                        stopped = stopped or item["errno"]
                 elif "failed" in item:
                     failed.extend(tuple(f) for f in item["failed"])
                     failed_count += item["failed_count"]
@@ -333,6 +353,8 @@ def _fill(fmt: str, fd: int, dest: int, later: list, workers: int, files_before:
     sel.close()
     for pid in pids:
         os.waitpid(pid, 0)
+    if stopped:
+        raise OSError(stopped, os.strerror(stopped))
     if fatal:
         raise zipfile.BadZipFile(fatal)
     return sorted(failed)[:50], failed_count, total
@@ -385,11 +407,17 @@ def _fill_into(fmt: str, src: int, dest: int, share: list, w) -> None:
                         sent_bytes += n
                     opener = (lambda i=infos[where]: archive.open(i)) if fmt == "zip" else \
                         (lambda o=where, n=size: _Range(src, o, n))
-                    _write_member(opener, wfd, mtime, count)
+                    try:
+                        _write_member(opener, wfd, mtime, count)
+                    except OSError:
+                        _drop(parts[-1], parent)
+                        raise
                 finally:
                     os.close(wfd)
                 sent_files += 1
             except OSError as exc:
+                if exc.errno in _STOPS:
+                    raise
                 failed_count += 1
                 if len(failed) < 50:
                     failed.append((order, path, exc.strerror or str(exc)))
@@ -591,3 +619,8 @@ if __name__ == "__main__":
     except (zipfile.BadZipFile, tarfile.TarError, EOFError, ValueError, NotImplementedError) as exc:
         print(f"unreadable: {exc}", file=sys.stderr)
         sys.exit(6)
+    except OSError as exc:
+        if exc.errno not in _STOPS:
+            raise
+        print(f"stopped: {exc.strerror}", file=sys.stderr)
+        sys.exit(limits.NO_ROOM if exc.errno in (errno.ENOSPC, errno.EDQUOT) else 6)

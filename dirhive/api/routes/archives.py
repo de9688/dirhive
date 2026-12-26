@@ -18,8 +18,8 @@ from ... import jobsecrets
 from ...archive_convert import ARCHIVE_CONVERT, MAX_VOLUME_MB, NEW_PARAM
 from ...archive_edit import ARCHIVE_EDIT, MAX_RENAMES
 from ...archive_pack import ARCHIVE_CREATE
-from ...archives import (CLEAN, EXTRACT, MAX_PASSWORD, NESTED_MAX_DEPTH, PREVIEW_MAX, archive_format, check_password,
-                         list_archive, read_entry, sevenzip_path, valid_password)
+from ...archives import (CLEAN, EXTRACT, MAX_PASSWORD, NESTED_MAX_DEPTH, PREVIEW_MAX, archive_format, archive_key,
+                         check_password, list_archive, read_entry, sevenzip_path, valid_password)
 from ...jobs import enqueue
 from ...paths import normalize, split
 from ...preview import IMAGE, TEXT_DEFAULT, decode_text
@@ -112,7 +112,8 @@ def start_convert(location_id: int, body: ConvertIn, request: Request,
         params[jobsecrets.PARAM] = jobsecrets.put(settings, source)
     if new is not None:
         params[NEW_PARAM] = jobsecrets.put(settings, new)
-    job = enqueue(s, ARCHIVE_CONVERT, params, location_id=location.id, created_by=p.user.id)
+    job = enqueue(s, ARCHIVE_CONVERT, params, location_id=location.id, created_by=p.user.id,
+                  concurrency_key=archive_key(location.id, rel))
     audit(request, s, "file.archive_convert", p.user, target_type="path", target_id=f"{location.id}:{rel}",
           details={"format": body.format, "volume_mb": body.volume_mb, "rescue": body.rescue,
                    "replace": body.replace, "password": source is not None, "new_password": body.new_password,
@@ -322,7 +323,7 @@ def start_clean(location_id: int, body: CleanIn, request: Request,
     job = enqueue(s, CLEAN, {"location_id": location.id, "path": rel, "replace": body.replace,
                              "convert_to": body.convert_to, **(rules.out() if rules else {}),
                              **({"entries": body.entries} if body.entries else {})},
-                  location_id=location.id, created_by=p.user.id)
+                  location_id=location.id, created_by=p.user.id, concurrency_key=archive_key(location.id, rel))
     audit(request, s, "file.archive_clean", p.user, target_type="path", target_id=f"{location.id}:{rel}",
           details={"replace": body.replace, "convert_to": body.convert_to, **(rules.out() if rules else {}),
                    "entries": len(body.entries), "job_id": job.id})
@@ -374,7 +375,8 @@ def start_edit(location_id: int, body: EditIn, request: Request,
     params = {"location_id": location.id, "path": rel, "rename": [list(x) for x in body.rename], "add": adds,
               "add_to": body.add_to, "on_conflict": body.on_conflict, "replace": body.replace,
               "convert_to": body.convert_to}
-    job = enqueue(s, ARCHIVE_EDIT, params, location_id=location.id, created_by=p.user.id)
+    job = enqueue(s, ARCHIVE_EDIT, params, location_id=location.id, created_by=p.user.id,
+                  concurrency_key=archive_key(location.id, rel))
     audit(request, s, "file.archive_edit", p.user, target_type="path", target_id=f"{location.id}:{rel}",
           details={"rename": len(body.rename), "add": len(adds), "add_to": body.add_to,
                    "on_conflict": body.on_conflict, "replace": body.replace, "job_id": job.id})

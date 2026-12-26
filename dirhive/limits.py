@@ -54,6 +54,9 @@ class Result:
     errors: bytes
 
 
+NO_ROOM = 28  # the exit code of DirHive's own helpers when the disk they write to is full
+
+
 def child_env() -> dict[str, str]:
     """The environment helper programs get: none of the server's own settings (the database
     address, plugin secrets), only what they need to run and to read names as UTF-8."""

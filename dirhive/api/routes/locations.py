@@ -60,6 +60,9 @@ class LocationIn(BaseModel):
 class IndexIn(BaseModel):
     path: str = Field(default="", max_length=4096)
     quick: bool = False  # skip folders whose own times are unchanged (see dirhive.indexer)
+    # Index the whole location although its folder is another one than was indexed and has
+    # nothing of what was in it: the index is emptied (see dirhive.indexer).
+    accept_empty: bool = False
 
 
 class LocationPatch(BaseModel):
@@ -380,16 +383,22 @@ def start_index(location_id: int, request: Request, response: Response,
         folder = s.scalar(select(Entry).where(Entry.location_id == location.id, Entry.path == path))
         if folder is None or folder.kind != "dir":
             raise ApiError(404, "not_found", "this folder is not in the index")
+    accept_empty = bool(body and body.accept_empty and not path)
     existing = active_job(s, index_key(location.id))
     if existing is not None:
         params = existing.params or {}
         if existing.state == QUEUED and params.get("quick") and not (body and body.quick):
-            existing.params = {**params, "quick": False}  # asked for a full run: make it one
+            params = {**params, "quick": False}  # asked for a full run: make it one
+        if existing.state == QUEUED and accept_empty and not params.get("path"):
+            params = {**params, "accept_empty": True}
+        if params != (existing.params or {}):
+            existing.params = params
             s.commit()
         response.status_code = 200
         return {"job": job_out(existing), "existing": True}
     params = {"location_id": location.id, **({"path": path} if path else {}),
-              **({"quick": True} if body and body.quick else {})}
+              **({"quick": True} if body and body.quick else {}),
+              **({"accept_empty": True} if accept_empty else {})}
     job = enqueue(s, INDEX, params, location_id=location.id,
                   created_by=p.user.id, concurrency_key=index_key(location.id))
     audit(request, s, "location.index", p.user, target_type="location", target_id=location.id,

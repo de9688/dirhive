@@ -30,8 +30,8 @@ from . import limits
 from .archive_child import clean_path
 from .archive_pack import _members
 from .archives import (CONVERT_FORMATS, MAX_ENTRIES, _DIR_FD, _NEW_FILE, _SPLIT, ArchiveError, _Opened,
-                       _files_of, _list_new, _python_child, _sevenzip, _stem, _write_list, list_archive,
-                       put_in_place, record_trashed, resolve, sevenzip_path, tar_compression)
+                       _files_of, _list_new, _python_child, _sevenzip, _stem, _write_list, check_opened,
+                       list_archive, put_in_place, record_volumes_trashed, resolve, sevenzip_path, tar_compression)
 from .jobs import JobContext, register
 from .paths import join, normalize, split
 from .storage.base import StorageError
@@ -192,8 +192,7 @@ def edit(ctx: JobContext, params: dict) -> dict:
     trashed: list[tuple[str, str]] = []
     try:
         with _Opened(adapter, archive, settings) as opened:
-            if opened.key != listing.key:
-                raise ArchiveError(path, "the archive changed while it was being checked; try again", "changed", 409)
+            check_opened(opened, listing, volumes, path)
             if archive.engine == "python":
                 _rewrite(ctx, adapter, opened, plan, drop, added, parent, staging_fd, new_name, max_out)
             else:
@@ -208,7 +207,7 @@ def edit(ctx: JobContext, params: dict) -> dict:
                                "verify_failed")
         os.close(staging_fd)
         staging_fd = -1
-        info = put_in_place(adapter, archive, staging, new_name, convert, replace, trashed)
+        info = put_in_place(adapter, archive, volumes, staging, new_name, convert, replace, trashed)
     except BaseException:
         if staging_fd >= 0:
             os.close(staging_fd)
@@ -216,10 +215,10 @@ def edit(ctx: JobContext, params: dict) -> dict:
             adapter.remove_staging(folder, staging)
         except StorageError:
             pass
+        record_volumes_trashed(ctx, location, folder, volumes, trashed)  # what could not go back
         raise
 
-    by_path = {join(folder, v.name): v for v in volumes}
-    record_trashed(ctx, location, [(rel, trash_path, by_path[rel]) for rel, trash_path in trashed])
+    record_volumes_trashed(ctx, location, folder, volumes, trashed)
     created(ctx, location, info)
     return {
         "path": info.path, "format": fmt, "converted": convert, "replaced": replace,

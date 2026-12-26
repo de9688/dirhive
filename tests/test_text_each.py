@@ -7,15 +7,17 @@ import dataclasses
 import json
 import os
 import random
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from dirhive import textmerge, textparallel
 from dirhive.api import create_app
 from dirhive.jobs import Worker
 from dirhive.models import Job, TrashItem
+from dirhive.types import utcnow
 
 from conftest import PASSWORD, add_user
 
@@ -169,6 +171,53 @@ def test_goes_on_where_it_stopped(client, db, settings, box, monkeypatch, mode, 
     assert len(placed) == len(set(placed)) == wanted["files"]  # each file once, also those written meanwhile
     assert _files(box) == files
     assert done["result"] == wanted  # what was counted before the stop is counted too
+    _clean(box, settings)
+
+
+class Killed(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_a_killed_job_tidies_no_file_twice(client, db, settings, box, monkeypatch, workers):
+    """The progress saved may be a second old when the worker is killed. Going on from it used
+    to tidy again the files replaced since: a prefix twice, the second column of the second."""
+    c, loc = client
+    before = _files(box)
+    steps = {"prefix": "> ", "dedupe": False, "column": {"separator": "|", "fields": "2-"}}
+    whole = _start(c, loc, **steps)
+    Worker(db, dataclasses.replace(settings, text_workers=1)).run_until_idle()
+    wanted, files = _job(c, whole)["result"], _files(box)
+    _put_back(box, before)
+
+    job = _start(c, loc, **steps)
+    real, placed, kept = textmerge._EachFile.place, [], []
+    listed = settings.data_dir / "tmp" / f"each-{job}.json"
+
+    def place(self, work, stats):
+        real(self, work, stats)
+        placed.append(work.path)
+        if len(placed) == 25:
+            kept.append(listed.read_bytes())
+            raise Killed  # nothing more is saved
+
+    monkeypatch.setattr(textmerge._EachFile, "place", place)
+    with pytest.raises(Killed):
+        Worker(db, dataclasses.replace(settings, text_workers=workers)).run_until_idle()
+    listed.write_bytes(kept[0])  # a killed process clears nothing away
+    with db.sessions() as s:
+        saved = s.get(Job, job).result or {}
+        assert sum(after - first for first, after in saved.get("done") or []) < 25  # less than was done
+        s.execute(update(Job).where(Job.id == job).values(lease_expires_at=utcnow() - timedelta(seconds=1)))
+        s.commit()
+    Worker(db, dataclasses.replace(settings, text_workers=workers)).run_until_idle()
+    done = _job(c, job)
+    assert done["state"] == "succeeded", done
+    assert len(placed) == len(set(placed)) == wanted["files"]  # each file once
+    assert _files(box) == files
+    result = done["result"]
+    assert (result["files"], result["trashed"], result["skipped_count"], result["skipped_why"]) == (
+        wanted["files"], wanted["trashed"], wanted["skipped_count"], wanted["skipped_why"])
     _clean(box, settings)
 
 

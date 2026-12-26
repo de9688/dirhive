@@ -809,6 +809,28 @@ def join_files(ctx: JobContext, params: dict) -> dict:
 # -- adding to a master file -----------------------------------------------------------------
 
 
+def _codec_of(encoding: str, sample: bytes) -> str:
+    """The codec that writes more lines into a file tm.encoding_of takes for ``encoding``."""
+    if encoding == "utf-8-sig":
+        return "utf-8"  # the mark is at the start only
+    if encoding == "utf-16":
+        return "utf-16-be" if sample.startswith(codecs.BOM_UTF16_BE) else "utf-16-le"
+    return encoding
+
+
+class _Recoded:
+    """Writes to ``pending``, in ``codec``, what it is given as UTF-8 in pieces of any size."""
+
+    def __init__(self, pending, codec: str):
+        self._pending = pending
+        self._codec = codec
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def write(self, data: bytes) -> None:
+        if text := self._decoder.decode(data):
+            self._pending.write(text.encode(self._codec, "replace"))
+
+
 @register(TEXT_APPEND)
 @tm.failing
 def append(ctx: JobContext, params: dict) -> dict:
@@ -835,8 +857,15 @@ def append(ctx: JobContext, params: dict) -> dict:
         handle.close()
     if encoding is None:
         raise tm.TextError(target, "the master file is not a text file", "binary", 400)
-    newline = "\r\n" if b"\r\n" in sample else "\n"
-    as_is = encoding == "utf-8"  # copied byte for byte; other encodings are written out as UTF-8
+    # The master's own bytes are copied as they are, whatever it is in: reading it and writing
+    # it out again would lose what does not read cleanly (a file put together from several
+    # has lines in more than one encoding). The new lines are added in its encoding.
+    codec = _codec_of(encoding, sample)
+    wide = codec.startswith("utf-16")
+    if wide and before.size % 2:
+        raise tm.TextError(target, "the master file is not whole UTF-16 text", "binary", 400)
+    crlf = "\r\n" in sample[:len(sample) // 2 * 2].decode(codec, "replace") if wide else b"\r\n" in sample
+    newline = "\r\n" if crlf else "\n"
     src_total = sum(s for _, s in sources)
     folder = split(target)[0]
     tm.dest_space(adapter, folder, before.size + src_total)
@@ -855,32 +884,27 @@ def append(ctx: JobContext, params: dict) -> dict:
     workdir = tm.workdir_for(ctx, "append")
     counter = {"duplicates": 0}
     pending = adapter.begin_write(target, overwrite=True)
+    out = pending if codec == "utf-8" else _Recoded(pending, codec)  # the new lines arrive as UTF-8
     try:
-        if as_is:
-            last = b""
-            with adapter.open_read(target) as f:
-                while chunk := f.read(1024 * 1024):
-                    pending.write(chunk)
-                    read.on_bytes(len(chunk))
-                    last = chunk[-1:]
-                    ctx.check()
-            if last and last != b"\n":
-                pending.write(newline.encode())
-        else:
-            copy_stats = tm.Stats()
-            tm.write_lines(pending, (line for _, line in tm._lines(adapter, master, copy_stats, headers=False,
-                                                                     on_bytes=read.on_bytes, check=ctx.check)),
-                           newline, ctx.check)
+        end, last = "\n".encode(codec), b""
+        with adapter.open_read(target) as f:
+            while chunk := f.read(1024 * 1024):
+                pending.write(chunk)
+                read.on_bytes(len(chunk))
+                last = (last + chunk)[-len(end):]
+                ctx.check()
+        if last and last != end:
+            pending.write(newline.encode(codec))
         if parallel:
             added, counter["duplicates"] = textparallel.against(
-                ctx, adapter, sources, master, stats_new, stats_master, pending,
+                ctx, adapter, sources, master, stats_new, stats_master, out,
                 key={"ignore_case": ignore_case, "dedupe_key": key_spec}, trim=trim, want_in=False, deduping=True,
                 newline=newline, workdir=workdir, advance=read.advance)
         else:
             lines = _against(read(sources, stats_new), read(master, stats_master), key_of, key_of, want_in=False,
                              deduping=True, big=big, workdir=workdir,
                              count=tm.bucket_count(max(before.size, src_total)), counter=counter, check=ctx.check)
-            added = tm.write_lines(pending, lines, newline, ctx.check)
+            added = tm.write_lines(out, lines, newline, ctx.check)
         now = adapter.stat(target)
         if (now.size, now.mtime_ns) != (before.size, before.mtime_ns):
             raise tm.TextError(target, "the master file changed while it was read", "changed", 409)
@@ -901,7 +925,8 @@ def append(ctx: JobContext, params: dict) -> dict:
         "path": target, "files": stats_new.files, "lines_in": stats_new.lines_in, "lines_master": stats_master.lines_in,
         "added": added, "already": stats_new.lines_in - added - counter["duplicates"],
         "duplicates": counter["duplicates"], "bytes_before": before.size, "bytes_out": info.size,
-        "rewritten": added > 0 and not as_is, "skipped": stats_new.skipped[:50],
+        "encoding": encoding, "rewritten": False,  # never any more; kept for those who read it
+        "skipped": stats_new.skipped[:50],
         "skipped_count": stats_new.skipped_count,
     }
 

@@ -3,6 +3,7 @@
 """Extracting only some entries of an archive, and removing entries from one."""
 
 import io
+import os
 import shutil
 import subprocess
 import tarfile
@@ -360,4 +361,51 @@ def test_clean_stops_when_the_new_archive_does_not_check_out(client, db, setting
     job = _clean(c, db, settings, loc, "mixed.zip", extensions=["url"])
     assert job["state"] == "failed" and job["result"]["error"]["code"] == "verify_failed"
     assert (box / "mixed.zip").read_bytes() == before and _trash(c, loc) == set()
+    _no_staging_left(box)
+
+
+# -- an archive that is being changed by something else too -----------------------------------
+
+
+def test_two_jobs_on_one_archive_both_take_effect(client, db, settings, box):
+    c, loc = client
+    (box / "notes.txt").write_text("added")
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    clean = c.post(f"/api/locations/{loc}/archive/clean", json={"path": "mixed.zip", "extensions": ["url"]})
+    edit = c.post(f"/api/locations/{loc}/archive/edit", json={"path": "mixed.zip", "add": ["notes.txt"]})
+    assert clean.status_code == 202 and edit.status_code == 202, (clean.text, edit.text)
+    worker = Worker(db, settings)
+    # Not both at once: the second works on what the first leaves.
+    assert worker.start_available() == 1 and worker.join(60)
+    assert worker.start_available() == 1 and worker.join(60)
+    for r in (clean, edit):
+        job = c.get(f"/api/jobs/{r.json()['id']}").json()
+        assert job["state"] == "succeeded", job
+    names = _names_zip(box / "mixed.zip")
+    assert "ads/visit.url" not in names and "notes.txt" in names
+    _no_staging_left(box)
+
+
+@pytest.mark.parametrize("kind", ["clean", "edit"])
+def test_an_archive_replaced_meanwhile_is_not_taken_away(client, db, settings, box, monkeypatch, kind):
+    c, loc = client
+    (box / "notes.txt").write_text("added")
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    from dirhive import archive_edit
+
+    real = archives._list_new
+
+    def upload_first(*args):
+        # Someone puts a new version there while the job is checking the archive it made.
+        _zip(box / "new.zip", {"newer.txt": b"a newer version"})
+        os.replace(box / "new.zip", box / "mixed.zip")
+        return real(*args)
+    monkeypatch.setattr(archives if kind == "clean" else archive_edit, "_list_new", upload_first)
+    body = {"extensions": ["url"]} if kind == "clean" else {"add": ["notes.txt"]}
+    job = _run(c, db, settings, f"/api/locations/{loc}/archive/{kind}", {"path": "mixed.zip", **body})
+    assert job["state"] == "failed" and job["result"]["error"]["code"] == "changed", job
+    assert _names_zip(box / "mixed.zip") == ["newer.txt"] and _trash(c, loc) == set()
+    assert not (box / ".dirhive" / "trash").exists() or list((box / ".dirhive" / "trash").iterdir()) == []
     _no_staging_left(box)

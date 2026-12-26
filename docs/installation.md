@@ -209,6 +209,12 @@ other programs show up after the next index run (**Refresh** on a folder, or the
 button on the location), so schedule `dirhive index <location>` (for example nightly with
 a systemd timer or cron) if other programs write there too.
 
+If a location is on a disk of its own and that disk is not mounted, an index run fails
+("this is not the folder that was indexed, and nothing that was in it is here") instead of
+taking the empty folder for the location with everything deleted: mount the disk and index
+again. For a folder that really was replaced by a new, empty one, run
+`dirhive index <location> --accept-empty` once.
+
 ## Backups
 
 - **The database** (keep its backups private: it holds the share links and the keys for
