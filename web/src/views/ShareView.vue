@@ -144,6 +144,16 @@ function pump() {
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const base = () => `/s/${encodeURIComponent(token.value)}/uploads`
 
+/** What a link that collects files can still take, where it has limits. */
+const leftText = computed(() => {
+  const parts: string[] = []
+  const bytes = info.value?.upload_bytes_left
+  const files = info.value?.uploads_left
+  if (bytes !== null && bytes !== undefined) parts.push(t('visit.spaceLeft', { size: formatSize(bytes) }))
+  if (files !== null && files !== undefined) parts.push(t('visit.filesLeft', { n: files }))
+  return parts.join(' · ')
+})
+
 async function run(item: Upload) {
   item.state = 'uploading'
   item.error = ''
@@ -334,9 +344,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', warnLeaving))
             {{ t('visit.uploadHint', { name: info.shared_by ?? '' }) }}
             <template v-if="info.expires_at"> {{ t('visit.until', { when: formatDate(info.expires_at) }) }}</template>
           </p>
-          <p v-if="info.upload_bytes_left !== null && info.upload_bytes_left !== undefined" class="faint" style="margin: 4px 0 0">
-            {{ t('visit.spaceLeft', { size: formatSize(info.upload_bytes_left) }) }}
-          </p>
+          <p v-if="leftText" class="faint" style="margin: 4px 0 0">{{ leftText }}</p>
         </div>
         <div
           class="drop-zone"

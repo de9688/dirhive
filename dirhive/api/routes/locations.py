@@ -522,6 +522,20 @@ def _parse_range(header: str, size: int) -> tuple[int, int] | None:
     return start, end
 
 
+def first_byte(request: Request, size: int) -> int | None:
+    """The first byte of a file of ``size`` bytes that file_response() sends for this
+    request: 0 for all of it (also for a Range header it does not follow), None when the
+    range is one the file does not have."""
+    wanted = request.headers.get("range")
+    if not wanted:
+        return 0
+    try:
+        span = _parse_range(wanted, size)
+    except ValueError:
+        return None
+    return span[0] if span is not None else 0
+
+
 def _stream(handle, start: int, length: int):
     try:
         handle.seek(start)

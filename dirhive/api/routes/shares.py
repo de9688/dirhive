@@ -5,9 +5,9 @@
 Signed in:
 
     POST   /api/locations/{id}/shares   {path, kind, expires_at, password, max_downloads,
-                                         upload_limit_mb, note}
+                                         upload_limit_mb, max_uploads, note}
     GET    /api/shares                  your shares (?all=true: everyone's, administrators)
-    PATCH  /api/shares/{id}             change expiry, password, limits, note
+    PATCH  /api/shares/{id}             change expiry, password, limits, note; relink
     DELETE /api/shares/{id}
 
 With the link (/s/{token} in the web interface):
@@ -53,7 +53,7 @@ from ..deps import Principal, audit, client_ip, db_session, load_location, princ
 from ..errors import ApiError
 from ..out import entry_out
 from .files import _UPLOAD_BUFFER, _check_limit, _name
-from .locations import file_response, folder_page, zip_response
+from .locations import file_response, first_byte, folder_page, zip_response
 from .preview import text_of, thumb_response
 
 log = logging.getLogger("dirhive.shares")
@@ -67,6 +67,12 @@ MIN_SHARE_PASSWORD = 4
 UNLOCK_MAX_FAILURES = 10
 UNLOCK_WINDOW = timedelta(minutes=15)
 MAX_EXPIRY_DAYS = 3650
+# With a download limit, a part of a file that does not begin at its first byte is the
+# same download going on only for an address that began one of that file this long ago at
+# most. Otherwise it is another download: all of a file can be asked for in such parts.
+RESUME_WINDOW = timedelta(hours=24)
+_RESUME_LOOK = 500  # downloads of one address looked at for that
+_NAME_TRIES = 20  # names tried for an uploaded file whose own name is taken
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -87,12 +93,16 @@ def _check_expiry(value: datetime | None) -> datetime | None:
 
 
 class ShareIn(BaseModel):
+    """A link that collects files gets limits when none are sent (shares.DEFAULT_...);
+    null for one means no limit."""
+
     path: str = Field(default="", max_length=4096)
     kind: Literal["download", "upload"] = "download"
     expires_at: datetime | None = None
     password: str | None = Field(default=None, min_length=MIN_SHARE_PASSWORD, max_length=1024)
     max_downloads: int | None = Field(default=None, ge=1, le=1_000_000)
     upload_limit_mb: int | None = Field(default=None, ge=1, le=100_000_000)
+    max_uploads: int | None = Field(default=None, ge=1, le=1_000_000)
     note: str = Field(default="", max_length=255)
 
     _expiry = field_validator("expires_at")(_check_expiry)
@@ -105,7 +115,10 @@ class SharePatch(BaseModel):
     password: str | None = Field(default=None, min_length=MIN_SHARE_PASSWORD, max_length=1024)
     max_downloads: int | None = Field(default=None, ge=1, le=1_000_000)
     upload_limit_mb: int | None = Field(default=None, ge=1, le=100_000_000)
+    max_uploads: int | None = Field(default=None, ge=1, le=1_000_000)
     note: str | None = Field(default=None, max_length=255)
+    # What the link shared went away, and its owner wants it to share what is at its path now.
+    relink: bool = False
 
     _expiry = field_validator("expires_at")(_check_expiry)
 
@@ -145,9 +158,11 @@ def _share_out(s: Session, share: Share, location: Location, owner: User | None,
         "downloads": share.downloads,
         "upload_limit_bytes": share.upload_limit_bytes,
         "uploaded_bytes": share.uploaded_bytes,
+        "max_uploads": share.max_uploads,
         "uploads": share.uploads,
         "note": share.note,
         "last_used_at": share.last_used_at,
+        "lost_at": share.lost_at,
         "problem": shares.problem(s, share, now, location=location, owner=owner),
     }
 
@@ -172,8 +187,14 @@ def create_share(location_id: int, body: ShareIn, request: Request,
         raise ApiError(400, "not_a_directory", "files can only be collected into a folder")
     if body.kind == "upload" and body.max_downloads is not None:
         raise ApiError(400, "invalid_share", "a download limit applies to download links only")
-    if body.kind == "download" and body.upload_limit_mb is not None:
+    if body.kind == "download" and (body.upload_limit_mb is not None or body.max_uploads is not None):
         raise ApiError(400, "invalid_share", "an upload limit applies to upload links only")
+    limit_mb, max_uploads = body.upload_limit_mb, body.max_uploads
+    if body.kind == "upload":
+        if "upload_limit_mb" not in body.model_fields_set:
+            limit_mb = shares.DEFAULT_UPLOAD_LIMIT_MB
+        if "max_uploads" not in body.model_fields_set:
+            max_uploads = shares.DEFAULT_MAX_UPLOADS
     now = utcnow()
     share = Share(
         token=shares.new_token(), location_id=location.id, path=rel, kind=body.kind,
@@ -181,7 +202,7 @@ def create_share(location_id: int, body: ShareIn, request: Request,
         expires_at=body.expires_at,
         password_hash=hash_password(body.password) if body.password else None,
         max_downloads=body.max_downloads,
-        upload_limit_bytes=body.upload_limit_mb * 1024 * 1024 if body.upload_limit_mb else None,
+        upload_limit_bytes=limit_mb * 1024 * 1024 if limit_mb else None, max_uploads=max_uploads,
         downloads=0, uploaded_bytes=0, uploads=0, note=body.note.strip(),
     )
     s.add(share)
@@ -190,7 +211,7 @@ def create_share(location_id: int, body: ShareIn, request: Request,
           details={"location_id": location.id, "path": rel, "kind": body.kind,
                    "expires_at": body.expires_at.isoformat() if body.expires_at else None,
                    "password": share.password_hash is not None, "max_downloads": body.max_downloads,
-                   "upload_limit_mb": body.upload_limit_mb})
+                   "upload_limit_mb": limit_mb, "max_uploads": max_uploads})
     s.commit()
     return _share_out(s, share, location, p.user, now)
 
@@ -232,6 +253,14 @@ def update_share(share_id: int, body: SharePatch, request: Request,
         raise ApiError(400, "invalid_share", "a download limit applies to download links only")
     if "upload_limit_mb" in sent and share.kind != "upload" and body.upload_limit_mb is not None:
         raise ApiError(400, "invalid_share", "an upload limit applies to upload links only")
+    if "max_uploads" in sent and share.kind != "upload" and body.max_uploads is not None:
+        raise ApiError(400, "invalid_share", "an upload limit applies to upload links only")
+    relinked = body.relink and share.lost_at is not None
+    if relinked:
+        if shares.shared_entry(s, share) is None:
+            raise ApiError(409, "missing", "there is no " + ("folder" if share.is_dir else "file")
+                           + " at this link's path now")
+        share.lost_at = None
     if "expires_at" in sent:
         share.expires_at = body.expires_at
     if "password" in sent:
@@ -240,11 +269,13 @@ def update_share(share_id: int, body: SharePatch, request: Request,
         share.max_downloads = body.max_downloads
     if "upload_limit_mb" in sent:
         share.upload_limit_bytes = body.upload_limit_mb * 1024 * 1024 if body.upload_limit_mb else None
+    if "max_uploads" in sent:
+        share.max_uploads = body.max_uploads
     if "note" in sent and body.note is not None:
         share.note = body.note.strip()
     share.updated_at = utcnow()
     audit(request, s, "share.update", p.user, target_type="share", target_id=share.id,
-          details={"changed": sorted(sent)})
+          details={"changed": sorted(sent - {"relink"}), **({"relinked_to": share.path} if relinked else {})})
     s.commit()
     return _one_out(s, share)
 
@@ -373,8 +404,11 @@ def _info(request: Request, s: Session, share: Share, location: Location) -> dic
         out.update(max_downloads=share.max_downloads, downloads_left=left, previews=share.max_downloads is None)
     else:
         limit = share.upload_limit_bytes
-        left = None if limit is None else max(0, limit - share.uploaded_bytes - shares.pending_upload_bytes(s, share))
+        pending_bytes, pending_files = shares.pending_uploads(s, share)
+        left = None if limit is None else max(0, limit - share.uploaded_bytes - pending_bytes)
+        files_left = None if share.max_uploads is None else max(0, share.max_uploads - share.uploads - pending_files)
         out.update(upload_limit_bytes=limit, upload_bytes_left=left,
+                   max_uploads=share.max_uploads, uploads_left=files_left,
                    max_file_bytes=settings.max_upload_bytes or None)
     return out
 
@@ -413,10 +447,23 @@ def share_entries(token: str, request: Request, path: str = "",
             "next_cursor": next_cursor}
 
 
-def _counts(request: Request) -> bool:
-    """A request for the whole file, or its start, is a download; a resumed one is not."""
-    wanted = request.headers.get("range", "").replace(" ", "")
-    return not wanted or wanted.startswith("bytes=0-")
+def _began_here(request: Request, s: Session, share: Share, path: str) -> bool:
+    """Whether this address began a download of ``path`` that was counted, a while ago at most."""
+    began = s.scalars(select(AuditEvent.details).where(
+        AuditEvent.action == "share.download", AuditEvent.target_type == "share",
+        AuditEvent.target_id == str(share.id), AuditEvent.ip == client_ip(request),
+        AuditEvent.created_at >= utcnow() - RESUME_WINDOW).order_by(AuditEvent.id.desc()).limit(_RESUME_LOOK))
+    return any(d and d.get("what") == "file" and d.get("path") == path for d in began)
+
+
+def _counts(request: Request, s: Session, share: Share, path: str, size: int) -> bool:
+    """A request for the whole file, or for a part from its first byte, is a download; a
+    later part is one that goes on. What the request asks for is read the way the answer is
+    made: a Range header that is not followed gets the whole file, and counts."""
+    first = first_byte(request, size)
+    if not first:
+        return first == 0  # a range the file does not have is answered without any of it
+    return share.max_downloads is not None and not _began_here(request, s, share, path)
 
 
 def _count_download(request: Request, s: Session, share: Share, path: str, what: str) -> None:
@@ -443,10 +490,12 @@ def share_download(token: str, request: Request, path: str = "", inline: bool = 
     if inline and share.max_downloads is not None:
         raise ApiError(403, "previews_off", "files of a link with a download limit are not shown in the browser")
     adapter = adapter_for(location)
-    if adapter.stat(rel).kind != "file":
+    info = adapter.stat(rel)
+    if info.kind != "file":
         raise ApiError(400, "not_a_file", "only files download one by one; folders download as a zip")
-    if _counts(request):
-        _count_download(request, s, share, _relative(share, rel), "file")
+    inside = _relative(share, rel)
+    if _counts(request, s, share, inside, info.size):
+        _count_download(request, s, share, inside, "file")
     return file_response(request, adapter, rel, inline)
 
 
@@ -490,6 +539,8 @@ def share_text(token: str, request: Request, path: str = "",
 
 
 def _upload_out(upload: UploadSession, share: Share, offset: int) -> dict:
+    # The name as it was sent. Under which name the file is kept when that one is taken is
+    # not for the visitor to know: it would tell what is in the folder.
     return {"id": upload.id, "name": _relative(share, upload.path), "size": upload.size, "offset": offset}
 
 
@@ -505,11 +556,16 @@ def _finish(request: Request, s: Session, share: Share, location: Location, uplo
     adapter = adapter_for(location)
     folder = index_ops.parent_of(upload.path)
     path = upload.path
-    try:
-        info = adapter.commit_temp(path, upload.temp_name)
-    except (AlreadyExists, IsADirectory):  # the name was taken meanwhile: never replace, pick another
-        path = join(folder, free_name(adapter, folder, path.rsplit("/", 1)[-1], False))
-        info = adapter.commit_temp(path, upload.temp_name)
+    asked = _relative(share, path)
+    for attempt in range(_NAME_TRIES):
+        try:
+            info = adapter.commit_temp(path, upload.temp_name)
+            break
+        except (AlreadyExists, IsADirectory):  # the name is taken: never replace, pick another
+            # Again if that one was taken meanwhile (two files of one name that end together).
+            if attempt == _NAME_TRIES - 1:
+                raise ApiError(409, "already_exists", "the file could not be put in place; send it again") from None
+            path = join(folder, free_name(adapter, folder, asked.rsplit("/", 1)[-1], False))
     index_ops.record_created(s, location.id, info)
     s.execute(update(Share).where(Share.id == share.id)
               .values(uploaded_bytes=Share.uploaded_bytes + info.size, uploads=Share.uploads + 1,
@@ -526,26 +582,40 @@ def _finish(request: Request, s: Session, share: Share, location: Location, uplo
     except Exception:  # the file is saved; a missing message must not fail the upload
         s.rollback()
         log.exception("could not queue the notification for an upload to share %s", share.id)
-    return {"name": _relative(share, info.path), "size": info.size}
+    return {"name": asked, "size": info.size}
 
 
 @router.post("/api/s/{token}/uploads", status_code=201)
 def share_upload_start(token: str, body: ShareUploadStart, request: Request, s: Session = Depends(db_session)):
     share, location = _open(request, s, token, "upload")
     _check_limit(request, body.size)
-    if share.upload_limit_bytes is not None:
-        left = share.upload_limit_bytes - share.uploaded_bytes - shares.pending_upload_bytes(s, share)
-        if body.size > left:
-            raise ApiError(413, "share_full", "this link cannot take that much more",
-                           {"bytes_left": max(0, left)})
     adapter = adapter_for(location)
     folder = share.path
     try:
         name = normalize(join(folder, _name(body.name))).rsplit("/", 1)[-1]
     except PathError as exc:
         raise ApiError(400, "invalid_name", str(exc)) from None
-    path = join(folder, free_name(adapter, folder, name, False))
-    temp = adapter.create_temp(path)
+    # One upload of a link begins at a time (this takes the share's row until the commit
+    # below): several that began together would each find room that only one of them has.
+    s.execute(update(Share).where(Share.id == share.id).values(updated_at=Share.updated_at)
+              .execution_options(synchronize_session=False))
+    s.refresh(share)
+    pending_bytes, pending_files = shares.pending_uploads(s, share)
+    full = None
+    if share.upload_limit_bytes is not None:
+        left = share.upload_limit_bytes - share.uploaded_bytes - pending_bytes
+        if body.size > left:
+            full = {"bytes_left": max(0, left)}
+    # Files are counted too, begun ones included: an empty file takes none of the bytes.
+    if share.max_uploads is not None and share.uploads + pending_files >= share.max_uploads:
+        full = {**(full or {}), "files_left": 0}
+    if full is not None:
+        s.rollback()
+        raise ApiError(413, "share_full", "this link cannot take that much more", full)
+    # Kept under this name if it is free when the file is complete, else under another.
+    # Whether it is free is not looked at now: the answer would tell what is in the folder.
+    path = join(folder, name)
+    temp = adapter.create_temp(path, check=False)
     now = utcnow()
     upload = UploadSession(id=secrets.token_hex(16), location_id=location.id, user_id=share.created_by,
                            share_id=share.id, path=path, temp_name=temp, size=body.size, received=0,

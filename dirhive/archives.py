@@ -858,7 +858,7 @@ def _extract(ctx: JobContext, params: dict) -> dict:
                 source_trashed.append((rel, adapter.move_to_trash(rel), there))
             except StorageError:
                 log.exception("could not move %s to the trash after extracting it", rel)
-    _record_placed(ctx, location, made, replaced + source_trashed)
+    _record_placed(ctx, location, made, source_trashed, replaced=replaced)
     skipped = left_out + [list(x) for x in stats.removed] + (child_result.get("skipped") or [])
     return {
         "target": made[0].path if into_folder else dest,
@@ -882,11 +882,13 @@ def _extract(ctx: JobContext, params: dict) -> dict:
 
 
 def _record_placed(ctx: JobContext, location: Location, made: list[EntryInfo],
-                   trashed: list[tuple[str, str, EntryInfo]]) -> None:
+                   trashed: list[tuple[str, str, EntryInfo]], *,
+                   replaced: list[tuple[str, str, EntryInfo]] | None = None) -> None:
     """Index, trash list and events for what an extraction put in place and what it moved to
-    the trash for that."""
+    the trash for that. ``replaced``: files whose place a file of the archive has taken."""
     from .tasks import _index_write, queue_index
 
+    record_trashed(ctx, location, replaced or [], replaced=True)
     record_trashed(ctx, location, trashed)
     for info in made:
         def write(s: Session, info=info) -> None:
@@ -1302,17 +1304,20 @@ def _stat_or_none(adapter, path: str) -> EntryInfo | None:
         return None
 
 
-def record_trashed(ctx: JobContext, location: Location, items: list[tuple[str, str, EntryInfo]]) -> None:
-    """Index, trash list and events for entries a job moved to the trash."""
+def record_trashed(ctx: JobContext, location: Location, items: list[tuple[str, str, EntryInfo]], *,
+                   replaced: bool = False) -> None:
+    """Index, trash list and events for entries a job moved to the trash. ``replaced``: files
+    that made way for their new versions (see index_ops.record_removed)."""
     from .tasks import _index_write
 
     for rel, trash_path, info in items:
         def gone(s: Session, rel=rel, trash_path=trash_path, info=info) -> None:
-            size, files, _ = index_ops.record_removed(s, location.id, rel)
+            now = utcnow()  # also of the share links that lose it: restoring finds them by it
+            size, files, _ = index_ops.record_removed(s, location.id, rel, when=now, replaced=replaced)
             kind = "dir" if info.kind == "dir" else "file"
             s.add(TrashItem(location_id=location.id, original_path=rel, trash_path=trash_path, kind=kind,
                             size=size or (info.size if kind == "file" else 0), files=files or 1,
-                            deleted_by=ctx.created_by, deleted_at=utcnow()))
+                            deleted_by=ctx.created_by, deleted_at=now))
         _index_write(ctx, gone)
         events.emit("file.removed", location_id=location.id, path=rel, user_id=ctx.created_by, trashed=True)
 

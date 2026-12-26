@@ -326,6 +326,10 @@ class Share(Base):
     download, write to upload) and the location allows sharing. The path follows renames
     and moves made through DirHive. The token is stored as it is, so that the owner can
     copy the link again.
+
+    ``lost_at`` is when what was shared went away (to the trash, for good, to another
+    location, or an index run found it gone). From then on the link is of nothing, also
+    when something else comes to be at its path; see dirhive.shares.
     """
 
     __tablename__ = "shares"
@@ -345,9 +349,11 @@ class Share(Base):
     downloads: Mapped[int] = mapped_column(Integer, default=0)
     upload_limit_bytes: Mapped[int | None] = mapped_column(BigInteger)
     uploaded_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    max_uploads: Mapped[int | None] = mapped_column(Integer)
     uploads: Mapped[int] = mapped_column(Integer, default=0)
     note: Mapped[str] = mapped_column(String(255), default="")
     last_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    lost_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
     __table_args__ = (
         CheckConstraint("kind IN ('download', 'upload')", name="kind"),

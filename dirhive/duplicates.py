@@ -445,10 +445,11 @@ def resolve(ctx: JobContext, params: dict) -> dict:
                 kind = adapter.stat(other).kind
                 trash_path = adapter.move_to_trash(other)
                 with ctx.sessions() as s:
-                    size, files, _ = index_ops.record_removed(s, location_id, other)
+                    now = utcnow()  # also of the share links that lose it: restoring finds them by it
+                    size, files, _ = index_ops.record_removed(s, location_id, other, when=now)
                     s.add(TrashItem(location_id=location_id, original_path=other, trash_path=trash_path,
                                     kind=kind, size=size, files=files, deleted_by=ctx.created_by,
-                                    deleted_at=utcnow()))
+                                    deleted_at=now))
                     s.commit()
                 events.emit("file.removed", location_id=location_id, path=other, user_id=ctx.created_by,
                             trashed=True)

@@ -351,12 +351,40 @@ def _num(n: Any) -> str:
     return f"{int(n or 0):,}"
 
 
+# File names come from whoever uploads through a link, notes and errors from other people
+# too: in a message each is one line and reads from left to right. Line breaks and other
+# control characters, and the marks that turn the direction of text, become a space.
+_NOT_IN_A_LINE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_LINE_MAX = 500
+
+
+def _in_a_line(value: Any) -> Any:
+    """``value`` with every text in it (also in its lists and dicts) fit for one line."""
+    if isinstance(value, str):
+        text = _NOT_IN_A_LINE.sub(" ", value)
+        return text if len(text) <= _LINE_MAX else text[:_LINE_MAX - 1] + "…"
+    if isinstance(value, dict):
+        return {k: _in_a_line(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_in_a_line(v) for v in value]
+    return value
+
+
+def _slack(line: str) -> str:
+    """A line as Slack and the services that take its format show it and nothing more: in
+    its text, ``<!channel>`` calls everybody and ``<https://…|words>`` is a link, and others
+    take ``@channel`` or ``@everyone`` as they are (a zero-width space keeps them words)."""
+    return line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("@", "@\u200b")
+
+
 def render(settings, topic: str, payload: dict[str, Any], lang: str) -> tuple[list[str], str]:
     """The lines of a message (the first is its title) and a link to open, or ""."""
     lang = lang if lang in _WORDS else "en"
     base = settings.public_url
     if topic == "test":
         return [_w(lang, "test"), _w(lang, "test_body")], base
+    folder = payload.get("path") or ""  # for the link, as it is
+    payload = _in_a_line(payload)
     if topic == "uploads":
         lines = [_w(lang, "uploads", payload.get("count", 0), size=format_size(payload.get("bytes")),
                     name=payload.get("name") or payload.get("location") or "/")]
@@ -366,7 +394,7 @@ def render(settings, topic: str, payload: dict[str, Any], lang: str) -> tuple[li
             lines.append(_w(lang, "more", payload["count"] - len(files)))
         if payload.get("note"):
             lines.append(_w(lang, "note", note=payload["note"]))
-        link = f"{base}/files/{payload.get('location_id')}/{quote(payload.get('path') or '', safe='/')}" if base else ""
+        link = f"{base}/files/{payload.get('location_id')}/{quote(folder, safe='/')}" if base else ""
         return lines, link.rstrip("/")
 
     kind = payload.get("kind", "")
@@ -463,7 +491,7 @@ def deliver(settings, channel: NotificationChannel, topic: str, payload: dict[st
         return
     plain = "\n".join(lines + ([link] if link else []))
     if config.get("format") == "slack":
-        body: dict[str, Any] = {"text": plain}
+        body: dict[str, Any] = {"text": "\n".join([_slack(line) for line in lines] + ([link] if link else []))}
     else:
         body = {"event": EVENT_NAMES.get(topic, topic), "text": plain, "url": link or None,
                 "data": payload, "channel": channel.name}

@@ -138,9 +138,9 @@ curl -H "$H" -H 'Content-Type: application/json' -X POST $DIRHIVE/api/locations/
   -d '{"path": "photos/2026", "expires_at": "2026-12-25T00:00:00Z", "password": "s3cret", "max_downloads": 3}'
 # -> {"id": 5, "token": "TOKEN", "url": "/s/TOKEN", "problem": null, ...}
 
-# A link that collects up to 500 MB into a folder
+# A link that collects up to 500 MB in up to 50 files into a folder
 curl -H "$H" -H 'Content-Type: application/json' -X POST $DIRHIVE/api/locations/1/shares \
-  -d '{"path": "inbox", "kind": "upload", "upload_limit_mb": 500, "note": "scans from the office"}'
+  -d '{"path": "inbox", "kind": "upload", "upload_limit_mb": 500, "max_uploads": 50, "note": "scans from the office"}'
 
 # Your links (administrators: ?all=true for everyone's); the links to one item
 curl -H "$H" "$DIRHIVE/api/shares?location_id=1&path=photos/2026"
@@ -151,8 +151,21 @@ curl -H "$H" -X DELETE $DIRHIVE/api/shares/5
 ```
 
 `problem` says why a link does not work now: `expired`, `used_up`, `full`,
-`owner_lost_access`, `sharing_off` or `missing`. People who open a link see only that it
-expired or is used up; anything else answers `404 share_not_found`.
+`owner_lost_access`, `sharing_off`, `removed` or `missing`. People who open a link see only
+that it expired or is used up; anything else answers `404 share_not_found`.
+
+A link is of the file or folder it was made for, not of its path. It follows that through
+renames and moves made in DirHive. When that goes to the trash, is deleted, moves to
+another location or is found gone by an index run, the link has nothing to share from then
+on (`removed`, with the time in `lost_at`), whatever is at its path later: a folder that
+somebody else makes or renames there is not what was shared. It works again when what went
+to the trash is restored; when DirHive puts a file where a shared file was within a minute
+(an upload over it, a save, a program that deletes a file and writes it again: its new
+version); and when its owner says so, with `PATCH /api/shares/5 -d '{"relink": true}'`,
+which makes it the link of what is at its path now (`409 missing` if nothing is).
+
+A link that collects files takes 1,000 files and 10 GB unless told otherwise
+(`max_uploads`, `upload_limit_mb`; `null` for no limit): anyone who has it can upload.
 
 What a link offers, for scripts (no token needed; give the password in `X-Share-Password`):
 
@@ -164,14 +177,24 @@ curl -H 'X-Share-Password: s3cret' -OJ "$S/download?path=day1/a.jpg"
 curl -H 'X-Share-Password: s3cret' -OJ "$S/zip"                # the whole folder
 ```
 
-Paths are relative to the shared folder. A download counts when it starts from the
-first byte; resuming it does not count again, and a zip counts once. Links with a download
-limit do not show files in the browser (`inline`, `/text`). Ten wrong passwords from one
-address within 15 minutes (fifty from all addresses) pause that link's password.
+Paths are relative to the shared folder. A download counts when it asks for a file from
+its first byte, or gets all of it (as for a `Range` header that is not followed); a zip
+counts once. A later part of a file does not count again; with a download limit, only for
+the address that began a download of that file within the last day (set
+`DIRHIVE_TRUST_PROXY_HEADERS` behind a proxy, or every visitor is the same address). Links
+with a download limit do not show files in the browser (`inline`, `/text`). Ten wrong
+passwords from one address within 15 minutes (fifty from all addresses) pause that link's
+password.
 
 A link that collects files takes them with the same parts protocol as
 [large uploads](#large-uploads), at `$S/uploads`. A name already taken gets a number
-(`report (2).pdf`); nothing is replaced, and the answer gives the name used.
+(`report (2).pdf`) and nothing is replaced; the answers give the name as it was sent, not
+the one the file is kept under, which would tell a visitor what is in the folder. Files
+are counted when they begin, empty ones too: `413 share_full` says what is left
+(`bytes_left`, `files_left`).
+
+Errors at `$S` carry no `details.path`: that is a path in the location, which someone who
+has only the link is not told.
 
 ## Two-step sign-in
 

@@ -64,8 +64,12 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(StorageError)
     async def _storage_error(request: Request, exc: StorageError):
+        # The path is the one in the location. Someone who has only a share link is not
+        # told it: it says where the shared folder is, and under which name a file is kept.
+        route = getattr(request.scope.get("route"), "path", None) or request.url.path
+        visitor = route.startswith("/api/s/")
         return error_response(request, exc.status, exc.code, exc.message,
-                              {"path": exc.path} if exc.path else None)
+                              {"path": exc.path} if exc.path and not visitor else None)
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_error(request: Request, exc: StarletteHTTPException):

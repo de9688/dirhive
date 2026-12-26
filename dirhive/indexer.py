@@ -37,6 +37,7 @@ from collections.abc import Callable
 from sqlalchemy import and_, delete, func, insert, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
+from . import shares
 from .models import Entry
 from .paths import join, normalize
 from .storage.base import EntryInfo, StorageAdapter, StorageError
@@ -385,6 +386,7 @@ class Indexer:
         dir_rows: dict[str, tuple[object, dict]] = {}  # name -> (stored row, values on disk)
         doomed_trees: list[str] = []
         doomed_ids: list[int] = []
+        doomed_paths: list[str] = []  # of doomed_ids, for the share links of what is gone
         dirs: dict[str, tuple[EntryInfo, object]] = {}  # name -> (info, stored row or None)
 
         for info in listing:
@@ -403,6 +405,7 @@ class Indexer:
                     doomed_trees.append(row.path)
                 else:
                     doomed_ids.append(row.id)
+                    doomed_paths.append(row.path)
                 row = None
             if row is None:
                 inserts.append(self._new_row(frame, info, values))
@@ -427,12 +430,14 @@ class Indexer:
                     doomed_trees.append(row.path)
                 else:
                     doomed_ids.append(row.id)
+                    doomed_paths.append(row.path)
 
         # Deletes first, so a replaced entry's path is free for its new row.
         for path in doomed_trees:
             self._delete_tree(path, include_self=True)
         for i in range(0, len(doomed_ids), _DELETE_CHUNK):
             chunk = doomed_ids[i : i + _DELETE_CHUNK]
+            shares.lose_files(s, self.location_id, doomed_paths[i : i + _DELETE_CHUNK], self.now)
             result = s.execute(
                 delete(Entry).where(Entry.id.in_(chunk)).execution_options(synchronize_session=False)
             )
@@ -550,6 +555,8 @@ class Indexer:
         # Count first: the parent_id cascade removes children before the DELETE reaches them,
         # so the statement's own row count is too low.
         count = self.session.scalar(select(func.count()).select_from(Entry).where(condition))
+        # What was shared here is gone: its links do not pass to what comes to be here later.
+        shares.lose(self.session, self.location_id, path, self.now, itself=include_self)
         # A part at a time, each committed: one statement for a folder of a million entries
         # keeps everything else from writing for most of a minute.
         remove_below(self.session, self.location_id, path, self._commit)

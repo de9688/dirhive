@@ -54,10 +54,14 @@ export interface Share {
   downloads: number
   upload_limit_bytes: number | null
   uploaded_bytes: number
+  max_uploads: number | null
   uploads: number
   note: string
   last_used_at: string | null
-  // Why it does not work now (expired, used_up, full, owner_lost_access, sharing_off, missing).
+  // When what it shared went away; it then shares nothing until its owner relinks it.
+  lost_at: string | null
+  // Why it does not work now (expired, used_up, full, owner_lost_access, sharing_off,
+  // removed, missing).
   problem: string | null
 }
 
@@ -77,6 +81,8 @@ export interface ShareInfo {
   previews?: boolean
   upload_limit_bytes?: number | null
   upload_bytes_left?: number | null
+  max_uploads?: number | null
+  uploads_left?: number | null
   max_file_bytes?: number | null
 }
 
