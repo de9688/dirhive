@@ -8,12 +8,13 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from alembic import command
 from sqlalchemy import inspect, text
 
 from dirhive import events, jobs, plugins
 from dirhive.api import create_app
 from dirhive.jobs import Worker
-from dirhive.migrate import plugin_revision, upgrade_plugins
+from dirhive.migrate import plugin_config, plugin_revision, upgrade_plugins
 
 from conftest import PASSWORD, add_user
 
@@ -207,3 +208,46 @@ def test_plugin_settings_come_from_the_environment(tmp_path):
     assert s.plugins == ("example", "other")
     loaded = plugins.LoadedPlugin(name="example", version="1", title={}, obj=None)
     assert plugins.PluginContext(loaded, s).settings == {"color": "blue"}
+
+
+_REVISION = """
+import sqlalchemy as sa
+from alembic import op
+
+revision = {revision!r}
+down_revision = {down!r}
+
+
+def upgrade():
+{body}
+"""
+
+
+def test_a_plugins_migration_that_makes_a_table_anew_keeps_what_hangs_on_it(db, tmp_path):
+    """As for DirHive's own tables: on SQLite, a table of a plugin that is made anew took the
+    rows of its other tables that hang on it."""
+    from types import SimpleNamespace
+
+    (tmp_path / "keeps_0001.py").write_text(_REVISION.format(revision="keeps_0001", down=None, body="""
+    op.create_table("keeps_owners", sa.Column("id", sa.Integer, primary_key=True), sa.Column("name", sa.String(20)))
+    op.create_table("keeps_things", sa.Column("id", sa.Integer, primary_key=True),
+                    sa.Column("owner_id", sa.Integer, sa.ForeignKey("keeps_owners.id", ondelete="CASCADE")))
+"""))
+    (tmp_path / "keeps_0002.py").write_text(_REVISION.format(revision="keeps_0002", down="keeps_0001", body="""
+    with op.batch_alter_table("keeps_owners") as batch:
+        batch.alter_column("name", type_=sa.String(40))
+"""))
+    plugin = SimpleNamespace(name="keeps", migrations=tmp_path, metadata=None)
+    tables = ("keeps_things", "keeps_owners", "alembic_version_keeps")
+    try:
+        command.upgrade(plugin_config(db, plugin), "keeps_0001")
+        with db.engine.begin() as conn:
+            conn.execute(text("INSERT INTO keeps_owners (id, name) VALUES (1, 'ann')"))
+            conn.execute(text("INSERT INTO keeps_things (id, owner_id) VALUES (1, 1)"))
+        assert upgrade_plugins(db, [plugin]) == [("keeps", "keeps_0001", "keeps_0002")]
+        with db.engine.connect() as conn:
+            assert conn.execute(text("SELECT owner_id FROM keeps_things")).all() == [(1,)]
+    finally:
+        with db.engine.begin() as conn:
+            for table in tables:
+                conn.execute(text(f"DROP TABLE IF EXISTS {table}"))

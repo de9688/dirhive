@@ -8,13 +8,13 @@ from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from dirhive import search
 from dirhive.api import create_app
-from dirhive.jobs import Worker
+from dirhive.jobs import Queue, Worker
 from dirhive.models import Grant, Job, Location
-from dirhive.tasks import INDEX, queue_scheduled_indexes
+from dirhive.tasks import INDEX, queue_index, queue_scheduled_indexes
 from dirhive.types import utcnow
 
 from conftest import PASSWORD, add_user
@@ -308,6 +308,115 @@ def test_asking_for_a_full_run_upgrades_a_waiting_quick_one(admin, db, settings,
     with db.sessions() as s:
         location = s.get(Location, loc)
         assert location.last_full_indexed_at == location.last_indexed_at
+
+
+def _ask(admin, loc, **body):
+    r = admin.post(f"/api/locations/{loc}/index", json=body or None)
+    assert r.status_code == (200 if r.json()["existing"] else 202), r.text
+    return r.json()["job"]["id"], r.json()["existing"]
+
+
+def test_an_index_run_is_answered_only_with_a_job_that_does_it(admin, db, settings, loc, files, monkeypatch, capsys):
+    """Whatever index job the location had was handed back for the run that was asked for.
+    A run of the whole location, also the `dirhive index` of a nightly timer, was answered
+    with the refresh of one folder that happened to be waiting, and never done; the refresh
+    of one folder with the refresh of another."""
+    from dirhive.cli import main
+
+    photos, existing = _ask(admin, loc, path="Photos")
+    assert not existing
+    assert _ask(admin, loc, path="Photos") == (photos, True)
+    assert _ask(admin, loc, path="Photos/trip") == (photos, True)  # it is in the folder that will be listed
+    videos, existing = _ask(admin, loc, path="Videos")
+    assert not existing and videos != photos
+    (files / "Music" / "new.flac").write_bytes(b"made by another program")
+    monkeypatch.setenv("DIRHIVE_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("DIRHIVE_DATABASE_URL", db.url_string())
+    assert main(["index", "lib"]) == 0
+    whole = int(capsys.readouterr().out.split()[2])
+    assert whole not in (photos, videos)
+    assert _ask(admin, loc) == (whole, True)
+    # "Index it all the same" is said of the whole location, by who indexes the whole location.
+    assert _ask(admin, loc, path="Music", accept_empty=True) == (whole, True)
+    with db.sessions() as s:
+        waiting = s.scalars(select(Job).where(Job.state == "queued").order_by(Job.id))
+        assert [(j.id, j.params.get("path"), j.params.get("accept_empty")) for j in waiting] == [
+            (photos, "Photos", None), (videos, "Videos", None), (whole, None, None)]
+    assert main(["index", "lib", "--accept-empty"]) == 0 and int(capsys.readouterr().out.split()[2]) == whole
+    with db.sessions() as s:
+        assert s.get(Job, whole).params == {"location_id": loc, "accept_empty": True}
+    Worker(db, settings).run_until_idle()
+    assert names(admin.get(f"/api/locations/{loc}/search", params={"q": "new.flac"})) == ["new.flac"]
+
+
+def test_a_running_index_job_is_not_taken_for_one_that_is_still_to_come(admin, db, settings, loc):
+    """A job that has started may be past the folder that is to be refreshed, and a quick
+    run is not the full one that is asked for."""
+    admin.patch(f"/api/locations/{loc}", json={"index_every_minutes": 30})
+    [quick] = queue_scheduled_indexes(db.sessions, settings, utcnow() + timedelta(minutes=31))
+    queue = Queue(db.sessions, 30)
+    assert queue.claim("a-worker", [INDEX]).id == quick
+    photos, existing = _ask(admin, loc, path="Photos")
+    assert not existing and photos != quick
+    assert _ask(admin, loc, quick=True) == (quick, True)  # what runs is what is asked for
+    full, existing = _ask(admin, loc)
+    assert not existing and full not in (quick, photos)
+    assert _ask(admin, loc) == (full, True)
+    queue.finish(quick, "a-worker", "succeeded")
+    assert queue.claim("a-worker", [INDEX]).id == photos
+    assert _ask(admin, loc) == (full, True) and _ask(admin, loc, path="Photos/trip") == (full, True)
+    queue.finish(photos, "a-worker", "succeeded")
+    assert queue.claim("a-worker", [INDEX]).id == full
+    assert _ask(admin, loc) == (full, True)  # the run that was asked for is on its way
+    with db.sessions() as s:  # not for what a job has put there since it began
+        after = queue_index(s, loc, "", None).id
+        s.commit()
+    assert after != full
+
+
+def test_folder_refreshes_do_not_put_off_the_scheduled_run(admin, db, settings, loc):
+    """The schedule took any index job of the location for its last run, and waited while
+    one was queued. Every copy, extraction and "Refresh" queues the refresh of a folder: a
+    location that is in use was never due."""
+    admin.patch(f"/api/locations/{loc}", json={"index_every_minutes": 15})
+    start = utcnow()
+
+    def ended(job_id, minutes):
+        with db.sessions() as s:
+            s.execute(update(Job).where(Job.id == job_id).values(finished_at=start + timedelta(minutes=minutes)))
+            s.commit()
+
+    def due(minutes):
+        return queue_scheduled_indexes(db.sessions, settings, start + timedelta(minutes=minutes))
+
+    for minutes in (10, 20):  # somebody refreshes a folder every ten minutes
+        job_id, _ = _ask(admin, loc, path="Photos")
+        Worker(db, settings).run_until_idle()
+        ended(job_id, minutes)
+    assert due(14) == []
+    [first] = due(29)  # the whole location was last indexed 29 minutes ago
+    Worker(db, settings).run_until_idle()
+    ended(first, 29)
+    _ask(admin, loc, path="Photos")  # one that is waiting does not stand in for the run either
+    assert due(43) == []
+    [second] = due(45)
+    assert due(46) == [] and _jobs(db, loc)[-1] == ("queued", True, None) and second != first
+
+
+def test_a_waiting_quick_run_does_not_stand_in_for_the_listing_of_a_folder(admin, db, settings, loc):
+    """What a restore, a copy or an extraction has put into a folder comes into the index
+    with a job for that folder. A quick run that was waiting was taken for that job: it
+    takes a folder whose own times are unchanged from the index, which had nothing of it."""
+    admin.patch(f"/api/locations/{loc}", json={"index_every_minutes": 30})
+    r = admin.post(f"/api/locations/{loc}/trash", json={"paths": ["Photos"]})
+    assert r.status_code == 200 and r.json()["results"][0]["ok"], r.text
+    [item] = admin.get(f"/api/locations/{loc}/trash").json()["items"]
+    [quick] = queue_scheduled_indexes(db.sessions, settings, utcnow() + timedelta(minutes=31))
+    restored = admin.post(f"/api/locations/{loc}/trash/{item['id']}/restore").json()
+    assert restored["job"]["id"] != quick and restored["job"]["params"]["path"] == "Photos"
+    Worker(db, settings).run_until_idle()
+    assert names(admin.get(f"/api/locations/{loc}/search", params={"q": "IMG_"})) == [
+        "IMG_1001.jpg", "IMG_1002.JPG", "IMG_2001.heic"]
 
 
 def test_worker_loop_queues_due_locations(admin, db, settings, loc, monkeypatch):

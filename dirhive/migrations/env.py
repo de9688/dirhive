@@ -6,6 +6,7 @@ from alembic import context
 
 from dirhive.config import Settings
 from dirhive.db import Database
+from dirhive.migrate import pending, rows_kept
 from dirhive.models import Base
 
 config = context.config
@@ -29,7 +30,7 @@ def run_online() -> None:
     with engine.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata,
                           render_as_batch=connection.dialect.name == "sqlite", compare_type=True)
-        with context.begin_transaction():
+        with rows_kept(connection, check=pending(context)), context.begin_transaction():
             context.run_migrations()
 
 

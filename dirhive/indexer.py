@@ -12,6 +12,20 @@ Work is committed folder by folder, so the API keeps serving reads, and a cancel
 leaves a consistent index: finished folders are up to date, and the totals of folders
 that were not finished keep their previous values.
 
+Files are uploaded, moved and deleted through DirHive while a run goes on, and each such
+request writes its own rows (dirhive.index_ops). A run and a request must not undo each
+other's work, nor fail on it:
+
+- the index's rows of a folder are read before the folder is: a row saved while the folder
+  is read is then not taken for one whose file is gone;
+- a row that is there already when the run comes to add it stays as the request wrote it;
+- before a run changes what the index has of a folder, it makes sure the folder's own row
+  is still there under the path it is being read by, and keeps it so until the commit: a
+  folder that was moved or removed meanwhile is left to the next run;
+- on PostgreSQL, whoever writes rows of a location takes the row of its top folder first
+  (``take``), so a run and a request wait for each other in turn and cannot end up each
+  waiting for a row the other holds.
+
 A run stops before it changes anything when the location's folder is another folder than the
 one that was indexed and has nothing of what was in it (``another_folder``): most often its
 disk is not mounted, and what is at the path is the empty folder it is mounted on. Taking
@@ -23,8 +37,9 @@ times, inode and link count are what the index recorded: nothing was added to it
 from it or renamed in it since, so its children are taken from the index and only its
 subfolders are looked at. Changes inside existing files (a file that grew in place) do not
 touch the folder's times, so quick runs miss them; a full run picks them up. A folder's own
-row is updated only after its contents have been listed, so a run that stops halfway never
-leaves a folder looking up to date when its contents were not checked.
+row is updated only after its contents have been listed, and the row of a folder that is
+new says so until then (``_NOT_LISTED``), so a run that stops halfway never leaves a folder
+looking up to date when its contents were not checked.
 """
 
 from __future__ import annotations
@@ -35,6 +50,7 @@ from dataclasses import asdict, dataclass, field
 from collections.abc import Callable
 
 from sqlalchemy import and_, delete, func, insert, or_, select, update
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session, sessionmaker
 
 from . import shares
@@ -50,6 +66,25 @@ _CHILD_COLUMNS = (
 )
 _PROBLEM_SAMPLES = 20
 _DELETE_CHUNK = 500
+
+# The change time in the row of a folder that a run has found and not listed yet. No folder
+# has it, so the row does not match the folder: a later run lists it, a quick one too.
+_NOT_LISTED = -1
+
+
+def take(s: Session, location_id: int) -> None:
+    """Call before the first change to a location's rows in a transaction. On PostgreSQL it
+    takes the row of the location's top folder until the commit, and waits for whoever has
+    it. Nearly every change ends at that row (the totals of the folders above), so without
+    this an index run and an upload each took rows on their way there and could end up
+    waiting for each other: the database then fails one of them. SQLite lets one connection
+    write at a time anyway.
+
+    A location that is indexed for the first time has no such row until the run's first
+    commit, and a request finds no folder to record anything under until then."""
+    if s.get_bind().dialect.name == "postgresql":
+        s.execute(select(Entry.id).where(Entry.location_id == location_id, Entry.path == "")
+                  .with_for_update(key_share=True))
 
 # Rows deleted in one statement. A folder of a million entries deleted in one takes most of
 # a minute, and for as long nothing else is written to an SQLite database: nobody signs in,
@@ -77,9 +112,10 @@ def remove_below(s: Session, location_id: int, path: str, commit=None) -> int:
         (commit or s.commit)()
 
 
-# SQLite: before reading a folder from disk, commit when the write lock has been held this
-# long, or when the folder looks big (a folder's own size grows with the names in it:
-# 64 KiB is about 2,000 names on ext4), so other writers never wait for a slow read.
+# Before reading a folder from disk, commit when others have been kept waiting this long
+# (SQLite: every writer; PostgreSQL: whoever changes this location's rows, see take), or
+# when the folder looks big (a folder's own size grows with the names in it: 64 KiB is
+# about 2,000 names on ext4), so nobody waits for a slow read.
 _HOLD_SECONDS = 0.25
 _BIG_FOLDER_BYTES = 64 * 1024
 _BIG_FOLDER_ENTRIES = 2000
@@ -198,6 +234,8 @@ class _Frame:
     keep_old: bool = False
     unchanged: bool = False  # the folder's own row matches what is on disk
     defer: dict | None = None  # changes to the folder's own row, written once it is listed
+    fresh: bool = False  # this run found the folder: its row is new
+    written: tuple[int, int, int] | None = None  # totals this run has written already (see _hold)
     own_size: int = 0  # the folder's size on disk (not its contents'), a hint of how many names it has
 
     def add(self, child: _Frame) -> None:
@@ -248,10 +286,12 @@ class Indexer:
             raise StorageError(self.start, "not a folder", code="not_a_directory", status=400)
         self.now = utcnow()
         self.session = self.sessions()
-        # SQLite lets one connection write at a time: holding the write lock while reading
-        # the disk (which can take minutes for a big folder on a slow disk) would make every
-        # other write wait, up to failing: sign-ins, file operations, the job's own lease.
-        self.commit_before_reading = self.session.get_bind().dialect.name == "sqlite"
+        self._sqlite = self.session.get_bind().dialect.name == "sqlite"
+        # A row that is there already stays as it is: a request saved it a moment ago.
+        new_rows = sqlite.insert if self._sqlite else postgresql.insert
+        self._insert = (new_rows(Entry).on_conflict_do_nothing(index_elements=["location_id", "path"])
+                        .returning(Entry.id, Entry.name))
+        self._taken = False  # this transaction has the location's top row (see take)
         self._uncommitted = 0
         self._last_commit = self._last_report = time.monotonic()
         try:
@@ -279,6 +319,7 @@ class Indexer:
                 # Only part of the tree was walked: pass the change on to the folders above it.
                 from .index_ops import adjust_ancestors
 
+                self._take()
                 adjust_ancestors(self.session, self.location_id, self.start,
                                  root.size - root.old[0], root.files - root.old[1],
                                  root.dirs - root.old[2])
@@ -297,7 +338,7 @@ class Indexer:
             self.check()
         except BaseException:
             # Stopping between folders: everything done so far is consistent, keep it.
-            self.session.commit()
+            self._commit()
             raise
 
     def _report(self, path: str) -> None:
@@ -316,7 +357,11 @@ class Indexer:
             self._commit()
 
     def _before_reading(self, frame: _Frame, *, entries: int = 0) -> None:
-        if not (self.commit_before_reading and self._uncommitted):
+        # What a run has written and not committed makes others wait: on SQLite every other
+        # write (sign-ins, file operations, the job's own lease), on PostgreSQL every change
+        # to this location's rows (see take). Reading a big folder on a slow disk can take
+        # minutes.
+        if not self._uncommitted:
             return
         if (time.monotonic() - self._last_commit >= _HOLD_SECONDS
                 or frame.own_size >= _BIG_FOLDER_BYTES
@@ -325,8 +370,51 @@ class Indexer:
 
     def _commit(self) -> None:
         self.session.commit()
+        self._taken = False
         self._uncommitted = 0
         self._last_commit = time.monotonic()
+
+    def _take(self) -> None:
+        if not (self._taken or self._sqlite):
+            take(self.session, self.location_id)
+            self._taken = True
+            self._uncommitted += 1  # others wait from now on: see _before_reading
+
+    def _commit_and_go_on(self) -> None:
+        self._commit()
+        self._take()
+
+    def _hold(self, frame: _Frame, totals: tuple[int, int, int] | None = None, *,
+              listed: bool = True) -> bool:
+        """Before the index's rows of a folder are changed: is the folder's own row still
+        there, under the path the folder was read by? False when a request has moved or
+        removed the folder since. Rows added now would hang on a row that is gone, which
+        fails the run, or come under a path nothing is at, where no later run finds them;
+        rows deleted now would be those of the folder where it is now.
+
+        It asks by writing the row, which is this transaction's from then on (SQLite: the
+        write lock; PostgreSQL: the location's top row, which a request takes before it
+        changes anything, see take). With ``listed``, what is found in the folder is
+        written in this same transaction, and so is what is known of the folder itself by
+        now, so that asking costs no statement of its own: its new times, and its totals
+        where they are final (``totals``: it has no folders in it)."""
+        self._take()
+        values = dict(frame.defer or {}) if listed else {}
+        if totals is not None:
+            values.update(size=totals[0], tree_files=totals[1], tree_dirs=totals[2])
+        result = self.session.execute(
+            update(Entry).where(Entry.id == frame.entry_id, Entry.path == frame.path)
+            .values(indexed_at=self.now, **values).execution_options(synchronize_session=False))
+        self._uncommitted += 1
+        if not result.rowcount:
+            return False
+        if listed:
+            self.stats.updated += bool(frame.defer and not frame.fresh)
+            frame.defer = None
+        if totals is not None and totals != frame.old:
+            self.stats.updated += 1
+            frame.written = totals
+        return True
 
     # -- one folder ---------------------------------------------------------------
 
@@ -375,6 +463,9 @@ class Indexer:
             "tree_dirs": 0,
             "indexed_at": self.now,
             **values,
+            # A run that stops before it gets to a new folder must not leave it looking
+            # listed: a quick run would take what is in it from the index, which has nothing.
+            **({"ctime_ns": _NOT_LISTED} if is_dir else {}),
         }
 
     def _sweep_temp(self, folder: str) -> None:
@@ -398,6 +489,12 @@ class Indexer:
                 return children
         s = self.session
         self._before_reading(frame)
+        # The index first, then the folder. What a request saves while the folder is read is
+        # then not among these rows and is left alone. Read after the folder, the row of a
+        # file that arrived a moment later was taken for one whose file is gone, and deleted.
+        stored = {r.name: r for r in s.execute(
+            select(*_CHILD_COLUMNS).where(Entry.parent_id == frame.entry_id)
+        )}
         try:
             listing = list(self.adapter.list_dir(frame.path))
         except StorageError as exc:
@@ -409,9 +506,13 @@ class Indexer:
         if not self.quick:
             self._sweep_temp(frame.path)
 
-        stored = {r.name: r for r in s.execute(
-            select(*_CHILD_COLUMNS).where(Entry.parent_id == frame.entry_id)
-        )}
+        # A row whose path is not the folder's and its name: left by a run during which the
+        # folder was renamed, before runs made sure of the folder first (_hold). Nothing is
+        # found by such a path, and no comparison below would ever put it right.
+        prefix = frame.path + "/" if frame.path else ""
+        strays = [row.id for name, row in stored.items() if row.path != prefix + name]
+        if strays:
+            stored = {name: row for name, row in stored.items() if row.path == prefix + name}
         seen: set[str] = set()
         inserts: list[dict] = []
         updates: list[dict] = []
@@ -420,6 +521,7 @@ class Indexer:
         doomed_ids: list[int] = []
         doomed_paths: list[str] = []  # of doomed_ids, for the share links of what is gone
         dirs: dict[str, tuple[EntryInfo, object]] = {}  # name -> (info, stored row or None)
+        files = others = size = 0
 
         for info in listing:
             name = info.name
@@ -446,15 +548,12 @@ class Indexer:
             elif _differs(row, values):
                 updates.append({"id": row.id, **values, "indexed_at": self.now})
             if kind == "dir":
-                self.stats.dirs += 1
-                frame.dirs += 1
                 dirs[name] = (info, row)
             elif kind == "file":
-                self.stats.files += 1
-                frame.files += 1
-                frame.size += info.size
+                files += 1
+                size += info.size
             else:
-                self.stats.others += 1
+                others += 1
 
         for name, row in stored.items():
             if name not in seen:
@@ -464,9 +563,24 @@ class Indexer:
                     doomed_ids.append(row.id)
                     doomed_paths.append(row.path)
 
-        # Deletes first, so a replaced entry's path is free for its new row.
-        for path in doomed_trees:
-            self._delete_tree(path, include_self=True)
+        if doomed_trees or inserts or updates or doomed_ids or strays:
+            if doomed_trees and self._hold(frame, listed=False):
+                # Deletes first, so a replaced entry's path is free for its new row. A big
+                # tree is deleted a part at a time, each committed. The folder may be moved
+                # between two of them, so it is made sure of once more after them; and a
+                # run may end there, so the folder's row does not say yet that it is listed.
+                for path in doomed_trees:
+                    self._delete_tree(path, include_self=True)
+            # From here on nothing is committed until what was found in the folder is written.
+            final = None if dirs else (size, files, 0)  # nothing under it is still to be counted
+            if not self._hold(frame, final):
+                self.stats.note(f"{frame.path or '/'}: moved or removed while it was being indexed; "
+                                "left for the next run")
+                # Where the folder is now, its row says what the request saw: that it is as
+                # it was indexed. What was found in it just now is not in the index, though.
+                self._update(frame.entry_id, {"ctime_ns": _NOT_LISTED}, count=False)
+                frame.keep_old = True
+                return []
         for i in range(0, len(doomed_ids), _DELETE_CHUNK):
             chunk = doomed_ids[i : i + _DELETE_CHUNK]
             shares.lose_files(s, self.location_id, doomed_paths[i : i + _DELETE_CHUNK], self.now)
@@ -474,24 +588,38 @@ class Indexer:
                 delete(Entry).where(Entry.id.in_(chunk)).execution_options(synchronize_session=False)
             )
             self.stats.deleted += result.rowcount
+        for i in range(0, len(strays), _DELETE_CHUNK):
+            # By id, and what hangs on a row goes with it: under their paths others may be.
+            result = s.execute(delete(Entry).where(Entry.id.in_(strays[i : i + _DELETE_CHUNK]))
+                               .execution_options(synchronize_session=False))
+            self.stats.deleted += result.rowcount
         new_ids: dict[str, int] = {}
         if inserts:
-            result = s.execute(insert(Entry).returning(Entry.id, Entry.name), inserts)
-            new_ids = {name: entry_id for entry_id, name in result}
-            self.stats.inserted += len(inserts)
+            new_ids = {name: entry_id for entry_id, name in s.execute(self._insert, inserts)}
+            self.stats.inserted += len(new_ids)
+            if len(new_ids) < len(inserts):
+                self._keep_theirs(frame, [row["name"] for row in inserts if row["name"] not in new_ids],
+                                  dirs, dir_rows)
         if updates:
             s.execute(update(Entry), updates)
             self.stats.updated += len(updates)
-        self._uncommitted += len(inserts) + len(updates) + len(doomed_ids)
-        if frame.defer:  # this folder has now been listed: record its own new times
+        self._uncommitted += len(inserts) + len(updates) + len(doomed_ids) + len(strays)
+        if frame.defer and not frame.fresh:  # this folder has now been listed: record its own new times
             self._update(frame.entry_id, frame.defer)
             frame.defer = None
 
+        self.stats.dirs += len(dirs)
+        self.stats.files += files
+        self.stats.others += others
+        frame.dirs += len(dirs)
+        frame.files += files
+        frame.size += size
         children: list[_Frame] = []
         for name, (info, row) in dirs.items():
             path = join(frame.path, name)
             if row is None:
-                child = _Frame(path, new_ids[name], (0, 0, 0), own_size=info.size)
+                child = _Frame(path, new_ids[name], (0, 0, 0), own_size=info.size, fresh=True,
+                               defer={"ctime_ns": _i64(info.ctime_ns)})
             else:
                 child = _Frame(path, row.id, (row.size, row.tree_files, row.tree_dirs), own_size=info.size)
                 self._compare(child, *dir_rows[name])
@@ -502,6 +630,26 @@ class Indexer:
         self._maybe_commit()
         return children
 
+    def _keep_theirs(self, frame: _Frame, names: list[str], dirs: dict, dir_rows: dict) -> None:
+        """``names`` were not in the index when it was read and are there now: a request
+        saved them meanwhile (an upload that ended, a folder that was made). The rows stay as
+        they are: the request knows the file as it left it. A folder among them is gone into
+        like any other the index has."""
+        theirs = {}
+        for i in range(0, len(names), _DELETE_CHUNK):
+            theirs.update((r.name, r) for r in self.session.execute(
+                select(*_CHILD_COLUMNS).where(Entry.parent_id == frame.entry_id,
+                                              Entry.name.in_(names[i : i + _DELETE_CHUNK]))))
+        for name in names:
+            if name not in dirs:
+                continue
+            row = theirs.get(name)
+            if row is None or row.kind != "dir":
+                del dirs[name]  # what has the path now is not this folder: nothing to go into it by
+            else:
+                dirs[name] = (dirs[name][0], row)
+                dir_rows[name] = (row, _values(dirs[name][0]))
+
     def _skip_if_mount(self, child: _Frame, info: EntryInfo, *, existed: bool) -> None:
         if not (self.one_filesystem and info.dev != self.root_dev):
             return
@@ -511,7 +659,7 @@ class Indexer:
         if existed:
             self._delete_tree(child.path, include_self=False)
         if child.defer:  # it will not be listed, so record its own row now
-            self._update(child.entry_id, child.defer)
+            self._update(child.entry_id, child.defer, count=not child.fresh)
             child.defer = None
         child.pending = []
 
@@ -561,22 +709,27 @@ class Indexer:
             frame.size, frame.files, frame.dirs = frame.old
             return
         totals = (frame.size, frame.files, frame.dirs)
-        if totals != frame.old:
-            self._update(frame.entry_id, {
-                "size": frame.size, "tree_files": frame.files, "tree_dirs": frame.dirs,
-            })
+        changed = totals != (frame.written or frame.old)
+        values = {"size": frame.size, "tree_files": frame.files, "tree_dirs": frame.dirs} if changed else {}
+        if frame.fresh and frame.defer:
+            # A new folder with nothing in it: it is listed from now on.
+            values.update(frame.defer)
+            frame.defer = None
+        if values:
+            self._update(frame.entry_id, values, count=changed)
             self._maybe_commit()
 
     # -- writes -----------------------------------------------------------------
 
-    def _update(self, entry_id: int, values: dict) -> None:
+    def _update(self, entry_id: int, values: dict, *, count: bool = True) -> None:
+        self._take()
         self.session.execute(
             update(Entry)
             .where(Entry.id == entry_id)
             .values(indexed_at=self.now, **values)
             .execution_options(synchronize_session=False)
         )
-        self.stats.updated += 1
+        self.stats.updated += count
         self._uncommitted += 1
 
     def _delete_tree(self, path: str, *, include_self: bool) -> None:
@@ -586,12 +739,13 @@ class Indexer:
                          or_(Entry.path == path, below) if include_self else below)
         # Count first: the parent_id cascade removes children before the DELETE reaches them,
         # so the statement's own row count is too low.
+        self._take()
         count = self.session.scalar(select(func.count()).select_from(Entry).where(condition))
         # What was shared here is gone: its links do not pass to what comes to be here later.
         shares.lose(self.session, self.location_id, path, self.now, itself=include_self)
         # A part at a time, each committed: one statement for a folder of a million entries
         # keeps everything else from writing for most of a minute.
-        remove_below(self.session, self.location_id, path, self._commit)
+        remove_below(self.session, self.location_id, path, self._commit_and_go_on)
         self.session.execute(
             delete(Entry).where(condition).execution_options(synchronize_session=False)
         )

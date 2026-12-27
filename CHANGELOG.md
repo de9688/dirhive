@@ -258,6 +258,67 @@ upgrades the database).
     day when the job was cancelled before it started. It is removed when the job is
     cancelled, and by the maintenance once no queued or running job names it.
 
+### Fixes: indexing
+
+- Asking for an index run was answered with whatever index job the location already had,
+  and that job often did not do what was asked:
+  - a run of the whole location, from the button or from `dirhive index <location>` (the
+    nightly timer the installation guide suggests), was answered with the refresh of one
+    folder that happened to be waiting, and never done;
+  - the refresh of one folder was answered with the refresh of another, or with a job
+    that had started and could be past the folder already;
+  - what a copy, an extraction or a restore from the trash had put into a new folder was
+    left to a quick scheduled run that happened to be waiting. A quick run takes a folder
+    whose own times are unchanged from the index, which had nothing of it: the contents
+    stayed out of the index until the next full run.
+  A job that is there is now taken for the request only when it does what is asked: it is
+  for that folder or one above it, it is not a quick run where a full one is wanted, and
+  it has not started (a running run of the whole location still answers the button, as
+  before). `dirhive index <location> --accept-empty` and a full run now also reach a run
+  of the location that is already waiting, as the API did.
+- Scheduled indexing counted any index job of the location as its last run, and waited
+  while one was queued. Every copy, extraction and **Refresh** makes such a job for one
+  folder, so a location in use was never due, and changes made by other programs outside
+  those folders never showed up. Only runs of the whole location count now.
+- A file operation and an index run of the same folder at the same moment undid each
+  other's work or failed:
+  - the run failed (`UNIQUE constraint failed`), with everything it had not got to, when
+    an upload ended or a folder was made in the folder it was reading, between its look
+    at the folder and at the index. The row the request saved now stays as it is;
+  - the other way round, the upload was answered with a server error after the file had
+    been saved;
+  - a file that arrived just after the folder was read lost its row: the run took it for
+    a file that was gone. The file was on disk and in no listing until the next run;
+  - a folder that was moved to the trash while it was being indexed failed the run
+    (`FOREIGN KEY constraint failed`);
+  - a folder that was renamed while it was being indexed got rows for what the run had
+    just found in it under its old path. Nothing opens such a row, and no later run put
+    them right. A run now makes sure of the folder's own row before it changes anything
+    under it; a folder that was moved or removed meanwhile is left to the next run, which
+    is said in the run's `problems`. Rows of that kind left by earlier runs are replaced
+    the next time their folder is listed;
+  - a run that was stopped (cancelled, or the worker restarted) just after it had found a
+    new folder left that folder looking up to date: quick runs passed over what was in it
+    until the next full run. A new folder's row now says that it has not been listed.
+- PostgreSQL: an index run and an upload, a delete or a rename in the same location
+  could end up each waiting for a row the other had. The database then fails one of them
+  (`deadlock detected`): the request, after the file was saved, or the whole run. Whoever
+  changes a location's rows now takes the row of its top folder first, so they wait for
+  each other in turn; an index run commits before it reads a folder from disk, as it did
+  on SQLite, so requests do not wait for a slow disk.
+- A duplicate search failed when all the files it had just read were removed before
+  their checksums were saved (`INSERT INTO content_hashes DEFAULT VALUES`), which a big
+  clean-up during a scan of some hours can do. On PostgreSQL, a file removed between the
+  check that it is still there and the saving of its checksum failed the scan as well.
+- SQLite: `dirhive migrate` ran with foreign keys on. SQLite changes most things about a
+  table by making it anew and dropping the old one, and the drop deleted the rows of
+  other tables that hang on its rows. Taking a database back with Alembic deleted every
+  grant and API token (to revision 0006), then the whole index and the trash list (to
+  0005); an upgrade that makes `users`, `locations` or `entries` anew would have done the
+  same. Migrations now run with the keys off, and end with an error that names the rows
+  if they leave rows that point at rows that are not there. The same goes for the tables
+  of plugins.
+
 ### Locations
 
 - Administrators can browse the server's folders when adding a location

@@ -9,13 +9,13 @@ import os
 from collections.abc import Collection
 from datetime import datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from . import events, index_ops
 from .indexer import Indexer, IndexStats
-from .jobs import QUEUED, JobCancelled, JobContext, JobInterrupted, active_job, enqueue, register
+from .jobs import ACTIVE, QUEUED, JobCancelled, JobContext, JobInterrupted, enqueue, register
 from .models import Entry, Job, Location
 from .paths import PathError, join, normalize
 from .storage import adapter_for
@@ -56,12 +56,17 @@ def queue_scheduled_indexes(sessions, settings, now: datetime | None = None) -> 
     new jobs' ids."""
     now = now or utcnow()
     queued = []
+    # The schedule goes by the runs of the whole location. The refresh of one folder is not
+    # one: every copy, extraction and "Refresh" queues such a job, and counted as the last
+    # run they kept a location that is in use from ever being due.
+    folder = Job.params["path"].as_string()
+    whole = or_(folder.is_(None), folder == "")
     with sessions() as s:
         for location in s.scalars(select(Location).where(Location.enabled.is_(True))):
             minutes = schedule_minutes(location)
-            if not minutes or active_job(s, index_key(location.id)) is not None:
+            if not minutes or any(not _folder(job) for job in _index_jobs(s, location.id)):
                 continue
-            last = s.scalars(select(Job).where(Job.kind == INDEX, Job.location_id == location.id)
+            last = s.scalars(select(Job).where(Job.kind == INDEX, Job.location_id == location.id, whole)
                              .order_by(Job.id.desc()).limit(1)).first()
             if last is not None and now - (last.finished_at or last.created_at) < timedelta(minutes=minutes):
                 continue
@@ -75,19 +80,63 @@ def queue_scheduled_indexes(sessions, settings, now: datetime | None = None) -> 
     return queued
 
 
-def queue_index(s: Session, location_id: int, path: str, user_id: int | None) -> Job:
-    """Make sure ``path`` (a folder in the index; "" for everything) gets indexed soon.
+def _folder(job: Job) -> str:
+    """The folder an index job is for; "" for the whole location."""
+    return (job.params or {}).get("path") or ""
 
-    A queued job that already covers it is reused; a running one is not, because it may
-    have passed that folder already.
+
+def _index_jobs(s: Session, location_id: int) -> list[Job]:
+    """The location's index jobs that are waiting or running, oldest first."""
+    return list(s.scalars(select(Job).where(Job.kind == INDEX, Job.location_id == location_id,
+                                            Job.state.in_(ACTIVE)).order_by(Job.id)))
+
+
+def request_index(s: Session, location_id: int, path: str = "", *, quick: bool = False,
+                  accept_empty: bool = False, user_id: int | None = None,
+                  started: bool = True) -> tuple[Job, bool]:
+    """Make sure ``path`` (a folder in the index; "" for the whole location) gets indexed
+    as asked. Returns the job that will do it, and whether that job was there already.
+
+    A job that is there is taken for it only when it does what is asked:
+
+    - it is for that folder or one above it. The refresh of another folder is not a run of
+      the whole location, nor the refresh of this one;
+    - it is not a quick run when a full one is asked for. A quick run takes a folder whose
+      own times are unchanged from the index, and the folder a copy or an extraction has
+      just made is such a folder: what is in it would be left out. A quick run that waits
+      for the same folder is made a full one;
+    - it has not started, unless the whole location is asked for: a running job may be past
+      the folder already. Without ``started``, not then either: for what was put there a
+      moment ago.
     """
-    for job in s.scalars(select(Job).where(Job.kind == INDEX, Job.location_id == location_id,
-                                           Job.state == QUEUED)):
-        queued = (job.params or {}).get("path") or ""
-        if queued == "" or path == queued or path.startswith(queued + "/"):
-            return job
-    return enqueue(s, INDEX, {"location_id": location_id, "path": path}, location_id=location_id,
-                   created_by=user_id, concurrency_key=index_key(location_id))
+    accept_empty = accept_empty and not path  # a question about the location's own folder
+    for job in _index_jobs(s, location_id):
+        params = job.params or {}
+        folder = _folder(job)
+        if folder and path != folder and not path.startswith(folder + "/"):
+            continue
+        waits = job.state == QUEUED
+        if not waits and (path or not started):
+            continue
+        if params.get("quick") and not quick:
+            if not waits or folder != path:
+                continue
+            params = {**params, "quick": False}
+        if waits and accept_empty and not folder:
+            params = {**params, "accept_empty": True}
+        if params != (job.params or {}):
+            job.params = params
+        return job, True
+    params = {"location_id": location_id, **({"path": path} if path else {}),
+              **({"quick": True} if quick else {}), **({"accept_empty": True} if accept_empty else {})}
+    return enqueue(s, INDEX, params, location_id=location_id, created_by=user_id,
+                   concurrency_key=index_key(location_id)), False
+
+
+def queue_index(s: Session, location_id: int, path: str, user_id: int | None) -> Job:
+    """Make sure ``path`` (a folder in the index; "" for everything) gets indexed soon,
+    with all that is in it: for what a job or a request has just put there."""
+    return request_index(s, location_id, path, user_id=user_id, started=False)[0]
 
 
 def _index_access(params: dict) -> list[tuple[int, str]]:

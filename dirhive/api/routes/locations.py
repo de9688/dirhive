@@ -20,14 +20,22 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import Session
 
-from ...jobs import ACTIVE, QUEUED, active_job, enqueue
+from ...jobs import ACTIVE, enqueue
 from ...models import ContentHash, DavLock, Entry, Grant, Job, Location, TrashItem, UploadSession
 from ...paths import PathError, join, normalize
 from ...preview import INLINE, PDF, thumb_dir
 from ...roots import RootError, allowed, check_root, inside, not_readable_message, readable, writable
 from ...storage import adapter_for
 from ...storage.base import StorageError
-from ...tasks import INDEX, SCHEDULE_MAX_MINUTES, SCHEDULE_MIN_MINUTES, TRANSFER, index_key, schedule_minutes
+from ...tasks import (
+    INDEX,
+    SCHEDULE_MAX_MINUTES,
+    SCHEDULE_MIN_MINUTES,
+    TRANSFER,
+    index_key,
+    request_index,
+    schedule_minutes,
+)
 from ...zipstream import ZipStream
 from ..deps import RANK_NAME, Principal, audit, db_session, load_location, principal, require_admin
 from ..errors import ApiError
@@ -383,28 +391,15 @@ def start_index(location_id: int, request: Request, response: Response,
         folder = s.scalar(select(Entry).where(Entry.location_id == location.id, Entry.path == path))
         if folder is None or folder.kind != "dir":
             raise ApiError(404, "not_found", "this folder is not in the index")
-    accept_empty = bool(body and body.accept_empty and not path)
-    existing = active_job(s, index_key(location.id))
-    if existing is not None:
-        params = existing.params or {}
-        if existing.state == QUEUED and params.get("quick") and not (body and body.quick):
-            params = {**params, "quick": False}  # asked for a full run: make it one
-        if existing.state == QUEUED and accept_empty and not params.get("path"):
-            params = {**params, "accept_empty": True}
-        if params != (existing.params or {}):
-            existing.params = params
-            s.commit()
+    job, existing = request_index(s, location.id, path, quick=bool(body and body.quick),
+                                  accept_empty=bool(body and body.accept_empty), user_id=p.user.id)
+    if existing:
         response.status_code = 200
-        return {"job": job_out(existing), "existing": True}
-    params = {"location_id": location.id, **({"path": path} if path else {}),
-              **({"quick": True} if body and body.quick else {}),
-              **({"accept_empty": True} if accept_empty else {})}
-    job = enqueue(s, INDEX, params, location_id=location.id,
-                  created_by=p.user.id, concurrency_key=index_key(location.id))
-    audit(request, s, "location.index", p.user, target_type="location", target_id=location.id,
-          details={"job_id": job.id, "path": path})
+    else:
+        audit(request, s, "location.index", p.user, target_type="location", target_id=location.id,
+              details={"job_id": job.id, "path": path})
     s.commit()
-    return {"job": job_out(job), "existing": False}
+    return {"job": job_out(job), "existing": existing}
 
 
 # -- browsing the index ----------------------------------------------------------------

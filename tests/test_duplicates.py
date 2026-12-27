@@ -200,3 +200,58 @@ def test_one_scan_at_a_time(client, db, settings):
     second = c.post(f"/api/locations/{loc}/duplicates/scan", json={}).json()
     assert first["id"] == second["id"]
     assert _groups(c, loc)["scan"]["id"] == first["id"]
+
+
+def test_files_removed_while_they_are_read_do_not_fail_the_scan(client, db, settings, monkeypatch):
+    """Reading takes hours, and files go to the trash meanwhile. When every file of a part
+    that is saved was gone, the part was saved as one row with nothing in it, which the
+    database refuses: the scan failed."""
+    from dirhive import duplicates
+
+    c, loc = client
+    real = duplicates._Hasher.run
+    calls = []
+
+    def run(self, todo, quick, stats, on_each):
+        out = real(self, todo, quick, stats, on_each)
+        calls.append(quick)
+        if len(calls) == 2:  # the files are read; before their hashes are saved, they go
+            r = c.post(f"/api/locations/{loc}/trash", json={"paths": list("abcdf")})
+            assert all(x["ok"] for x in r.json()["results"]), r.text
+        return out
+
+    monkeypatch.setattr(duplicates._Hasher, "run", run)
+    job = _scan(c, db, settings, loc)
+    assert job["state"] == "succeeded" and len(calls) == 2, job["error"]
+    assert _groups(c, loc)["groups"] == 0
+
+
+def test_a_file_is_not_removed_between_the_look_for_it_and_the_saving_of_its_hash(client, db, settings):
+    """PostgreSQL: a hash hangs on its file's row. The rows that are there were looked up
+    and the hashes of those saved, and a row that was removed in between failed the scan."""
+    from sqlalchemy import event, text
+
+    if db.dialect != "postgresql":
+        pytest.skip("SQLite lets nobody else write between the two")
+    c, loc = client
+    held = []
+
+    def remove_one(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO content_hashes") and not held:
+            held.append(None)
+            with db.engine.connect() as other:  # an index run that finds the file gone
+                other.execute(text("SET lock_timeout = 300"))
+                try:
+                    other.execute(text("DELETE FROM entries WHERE location_id = :loc AND path = 'a/one.bin'"),
+                                  {"loc": loc})
+                    other.commit()
+                    held[0] = False
+                except Exception:
+                    held[0] = True  # it waits until the hashes are saved
+
+    event.listen(db.engine, "before_cursor_execute", remove_one)
+    try:
+        job = _scan(c, db, settings, loc)
+    finally:
+        event.remove(db.engine, "before_cursor_execute", remove_one)
+    assert held == [True] and job["state"] == "succeeded", (held, job["error"])

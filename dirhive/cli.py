@@ -127,18 +127,17 @@ def cmd_add_location(db: Database, settings: Settings, args) -> int:
 
 
 def cmd_index(db: Database, settings: Settings, args) -> int:
-    from .jobs import Worker, active_job, enqueue
+    from .jobs import Worker
     from .models import Job, Location
-    from .tasks import INDEX, index_key
+    from .tasks import request_index
 
     with db.sessions() as s:
         location = s.scalar(select(Location).where(Location.name == args.location))
         if location is None:
             raise SystemExit(f"no location named {args.location}")
-        params = {"location_id": location.id, **({"quick": True} if args.quick else {}),
-                  **({"accept_empty": True} if args.accept_empty else {})}
-        job = active_job(s, index_key(location.id)) or enqueue(
-            s, INDEX, params, location_id=location.id, concurrency_key=index_key(location.id))
+        # A run of the whole location, as asked: the refresh of one folder that happens to
+        # be waiting is not one.
+        job, _existing = request_index(s, location.id, quick=args.quick, accept_empty=args.accept_empty)
         s.commit()
         job_id = job.id
     print(f"index job {job_id} queued")
