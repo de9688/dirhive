@@ -494,3 +494,86 @@ def test_7z_links_are_not_kept(client, db, settings, box, tmp_path):
     assert sorted(p.name for p in out.iterdir()) == ["file.txt"]
     assert {tuple(s)[1] for s in job["result"]["skipped"]} == {"symbolic link"}
     _no_staging_left(box)
+
+
+# -- one entry that is out of the ordinary does not stop the others ------------------------
+
+
+def _patch_headers(path, name: bytes, local: tuple[int, bytes], central: tuple[int, bytes]):
+    """Overwrite bytes of a zip entry's own header and of its line in the directory, each at
+    an offset from the header's start."""
+    data = bytearray(path.read_bytes())
+    for magic, (offset, value) in ((b"PK\x03\x04", local), (b"PK\x01\x02", central)):
+        at = data.find(magic)
+        while name not in data[at:at + 46 + len(name)]:
+            at = data.find(magic, at + 4)
+        data[at + offset:at + offset + len(value)] = value
+    path.write_bytes(bytes(data))
+
+
+def test_a_zip_entry_without_a_date_is_listed(client, db, settings, box):
+    """Zeros where the date should be ("no date kept", as many tools write it) made the
+    whole zip unreadable; so did 60 seconds, which the two-second steps of the field allow."""
+    c, loc = client
+    path = box / "in" / "dates.zip"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(zipfile.ZipInfo("none.txt", date_time=(1980, 1, 1, 0, 0, 0)), b"no date")
+        z.writestr(zipfile.ZipInfo("sixty.txt", date_time=(2024, 3, 4, 5, 6, 8)), b"sixty seconds")
+        z.writestr(zipfile.ZipInfo("fine.txt", date_time=(2024, 3, 4, 5, 6, 8)), b"fine")
+    _patch_headers(path, b"none.txt", (10, b"\0\0\0\0"), (12, b"\0\0\0\0"))
+    sixty = ((5 << 11) | (6 << 5) | 30).to_bytes(2, "little")  # 05:06:60
+    _patch_headers(path, b"sixty.txt", (10, sixty), (12, sixty))
+    r = c.get(f"/api/locations/{loc}/archive", params={"path": "in/dates.zip"})
+    assert r.status_code == 200, r.text
+    assert {e["path"]: e["mtime"] for e in r.json()["entries"]} == {
+        "none.txt": None, "sixty.txt": "2024-03-04T05:06:59", "fine.txt": "2024-03-04T05:06:08"}
+    job = _extract(c, db, settings, loc, "in/dates.zip")
+    assert job["state"] == "succeeded" and job["result"]["files"] == 3 and job["result"]["skipped_count"] == 0, job
+    assert (box / "in" / "dates" / "none.txt").read_bytes() == b"no date"
+    _no_staging_left(box)
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_one_unreadable_zip_entry_does_not_stop_the_others(client, db, settings, box, monkeypatch, workers):
+    """An entry packed in a way Python cannot read (Deflate64, which Windows uses for files
+    over 2 GB) or with damaged data failed the whole extraction; the others are good."""
+    import dataclasses
+
+    monkeypatch.setattr(archives, "PARALLEL_BYTES", 0 if workers > 1 else archives.PARALLEL_BYTES)
+    c, loc = client
+    path = box / "in" / "mixed.zip"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("good1.txt", b"hello" * 100)
+        z.writestr("deflate64.bin", b"world" * 100)
+        z.writestr("crc.bin", b"damaged" * 100, zipfile.ZIP_STORED)
+        z.writestr("sub/good2.txt", b"again" * 100)
+    _patch_headers(path, b"deflate64.bin", (8, b"\x09\x00"), (10, b"\x09\x00"))  # the method: 9, Deflate64
+    data = bytearray(path.read_bytes())
+    data[data.find(b"damageddamaged")] ^= 0xFF
+    path.write_bytes(bytes(data))
+    r = c.post(f"/api/locations/{loc}/extract", json={"path": "in/mixed.zip", "trash_source": True})
+    assert r.status_code == 202, r.text
+    Worker(db, dataclasses.replace(settings, text_workers=workers)).run_until_idle()
+    job = c.get(f"/api/jobs/{r.json()['id']}").json()
+    assert job["state"] == "succeeded", job
+    out = box / "in" / "mixed"
+    assert sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file()) == ["good1.txt", "sub/good2.txt"]
+    assert (out / "sub" / "good2.txt").read_bytes() == b"again" * 100
+    skipped = dict(map(tuple, job["result"]["skipped"]))
+    assert skipped["deflate64.bin"] == "packed in a way this server cannot read"
+    assert skipped["crc.bin"].startswith("damaged: Bad CRC-32") and job["result"]["skipped_count"] == 2
+    # Not all of it came out: the archive stays where it is.
+    assert job["result"]["source_kept"] and path.exists()
+    _no_staging_left(box)
+
+
+def test_a_damaged_tar_still_fails_as_a_whole(client, db, settings, box):
+    """A tar is read from its start: what follows a damaged place cannot be told from it."""
+    c, loc = client
+    data = bytearray((box / "in" / "code.tar.gz").read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    (box / "in" / "hurt.tar.gz").write_bytes(bytes(data))
+    job = _extract(c, db, settings, loc, "in/hurt.tar.gz")
+    assert job["state"] == "failed", job
+    assert not (box / "in" / "hurt").exists()
+    _no_staging_left(box)

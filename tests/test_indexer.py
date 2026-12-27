@@ -404,3 +404,83 @@ def test_an_index_run_drops_a_big_folder_that_is_gone_a_part_at_a_time(db, tree,
     r = rows(db, loc)
     assert set(r) == {p for p in before if p != "big" and not p.startswith("big/")}
     assert (r[""].size, r[""].tree_files, r[""].tree_dirs) == (659, 6, 5)
+
+
+def test_a_full_run_removes_the_temporary_files_that_were_left(db, tree, monkeypatch):
+    """What a killed job or upload leaves in a location has a name no listing shows, so
+    nobody could remove it: a full run, which goes through every folder, does."""
+    from datetime import timedelta
+
+    from dirhive import indexer
+    from dirhive.models import Job, UploadSession
+    from dirhive.paths import new_temp_name
+
+    from conftest import add_user
+
+    loc = add_location(db, tree)
+    left_file, left_folder, upload = new_temp_name(), new_temp_name(), new_temp_name()
+    (tree / "a" / left_file).write_bytes(b"x" * 1000)
+    (tree / "a" / "b" / left_folder / "deep").mkdir(parents=True)
+    (tree / "a" / "b" / left_folder / "deep" / "part.bin").write_bytes(b"y" * 500)
+    (tree / "d" / upload).write_bytes(b"half an upload")
+    inside = add_location(db, tree / "d", name="inside")  # another location, whose folder is in this one
+    with db.sessions() as s:
+        s.add(UploadSession(id="u" * 32, location_id=inside, user_id=add_user(db, "ann"), path="big.bin",
+                            temp_name=upload, size=10_000))
+        s.commit()
+    stats = run(db, loc, tree)
+    assert stats.temp_removed == 0 and (tree / "a" / left_file).exists()  # nothing is a day old
+    monkeypatch.setattr(indexer, "LEFTOVER_SECONDS", -60)  # now everything is
+    (tree / "a" / "new.txt").write_bytes(b"new")  # a quick run lists this folder again, and only lists it
+    assert run(db, loc, tree, quick=True).temp_removed == 0 and (tree / "a" / left_file).exists()
+    # What was made after the oldest job that is not over started may be that job's: one
+    # that a restart interrupted waits in the queue, and goes on with what it made.
+    with db.sessions() as s:
+        job = Job(kind="transfer", state="queued", started_at=utcnow() - timedelta(hours=1))
+        s.add(job)
+        s.commit()
+        job_id = job.id
+    assert run(db, loc, tree).temp_removed == 0 and (tree / "a" / "b" / left_folder).exists()
+    with db.sessions() as s:
+        s.execute(update(Job).where(Job.id == job_id).values(state="failed"))
+        s.commit()
+    stats = run(db, loc, tree)
+    assert stats.temp_removed == 2
+    assert not (tree / "a" / left_file).exists() and not (tree / "a" / "b" / left_folder).exists()
+    assert (tree / "d" / upload).read_bytes() == b"half an upload"  # an upload that can still be resumed
+    assert set(rows(db, loc)) == {"", "a", "a/b", "a/b/c", "a/b/c/three.bin", "a/b/two.bin", "a/new.txt", "a/one.bin",
+                                  "d", "d/four.TXT", "top.txt"}
+    # Once the upload is given up, its file goes too.
+    with db.sessions() as s:
+        s.delete(s.get(UploadSession, "u" * 32))
+        s.commit()
+    assert run(db, loc, tree).temp_removed == 1 and not (tree / "d" / upload).exists()
+
+
+def test_an_index_job_removes_what_was_left_before_it(db, settings, tree, monkeypatch):
+    """As the worker runs it: the index job is itself a job that has started, and what is
+    older than it by a day is still found left."""
+    from dirhive import indexer
+    from dirhive.jobs import Worker, enqueue
+    from dirhive.models import Job
+    from dirhive.paths import new_temp_name
+
+    loc = add_location(db, tree)
+    left = tree / "a" / new_temp_name()
+    left.write_bytes(b"x" * 1000)
+
+    def index_job():
+        with db.sessions() as s:
+            job_id = enqueue(s, "index", {"location_id": loc}, location_id=loc).id
+            s.commit()
+        Worker(db, settings).run_until_idle()
+        with db.sessions() as s:
+            job = s.get(Job, job_id)
+            assert job.state == "succeeded", job.error
+            return job.result["temp_removed"]
+
+    assert index_job() == 0 and left.exists()
+    monkeypatch.setattr(indexer, "LEFTOVER_SECONDS", -60)  # as if a day had passed ...
+    assert index_job() == 0 and left.exists()  # ... but not since the job began: it may be the job's own
+    monkeypatch.setattr(indexer, "_CLOCK_SLACK", -120)
+    assert index_job() == 1 and not left.exists()

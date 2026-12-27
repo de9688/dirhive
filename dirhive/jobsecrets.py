@@ -6,8 +6,9 @@ A job's parameters are stored, shown in the jobs list and copied when it is retr
 password is not put there. The API writes it to a file of its own in the data folder
 (which the API and the worker share), readable only by DirHive, and puts the file's random
 name in the parameters ("secret"). The worker reads it when the job runs and the file is
-removed when the job ends, whatever the outcome; files left behind (a crash) are removed
-by the daily maintenance after a day.
+removed when the job ends, whatever the outcome. Files left behind (a crash, a job that
+was cancelled before it ran) are removed by the maintenance: once no job that is queued
+or running names them, and after a day at the latest.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from pathlib import Path
 
 PARAM = "secret"
 MAX_AGE_SECONDS = 24 * 3600
+IDLE_SECONDS = 600  # a secret is written just before its job is: not yet named by one for a moment
 _NAME = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 
 
@@ -59,14 +61,18 @@ def drop(settings, name: str | None) -> None:
             pass
 
 
-def sweep(settings, max_age: float = MAX_AGE_SECONDS) -> int:
-    """Remove secrets older than ``max_age`` seconds; how many."""
+def sweep(settings, max_age: float = MAX_AGE_SECONDS, *, in_use: set[str] | None = None,
+          idle: float = IDLE_SECONDS) -> int:
+    """Remove secrets older than ``max_age`` seconds, and with ``in_use`` (the names that
+    jobs still to run have) those older than ``idle`` seconds that are not among them; how
+    many."""
     removed = 0
-    cutoff = time.time() - max_age
+    now = time.time()
     folder = _folder(settings)
     for entry in os.scandir(folder):
         try:
-            if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+            age = now - entry.stat(follow_symlinks=False).st_mtime
+            if age > max_age or (in_use is not None and entry.name not in in_use and age > idle):
                 os.unlink(entry.path)
                 removed += 1
         except FileNotFoundError:

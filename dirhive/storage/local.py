@@ -758,6 +758,31 @@ class LocalStorage(StorageAdapter):
             except OSError as exc:
                 raise _translate(exc, rel) from exc
 
+    def sweep_temp(self, path: str, before: float, keep: Iterable[str] = ()) -> list[str]:
+        keep = set(keep)
+        gone: list[str] = []
+        fd = self._open_dir(self._parts(path), listable=True)
+        try:
+            with os.scandir(fd) as it:
+                names = [de.name for de in it if is_temp_name(de.name) and de.name not in keep]
+            for name in names:
+                try:
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    # When the entry itself last changed, which no program can set back: no
+                    # earlier than when it was made, so later than ``before`` for what a
+                    # running job made, and for a file that is still written to.
+                    if max(st.st_ctime, st.st_mtime) >= before:
+                        continue
+                    _remove_entry(fd, name)
+                except OSError:
+                    continue
+                gone.append(name)
+        except OSError as exc:
+            raise _translate(exc, path) from exc
+        finally:
+            os.close(fd)
+        return gone
+
     def discard_temp(self, path: str, temp: str) -> None:
         _check_temp(temp)
         try:
@@ -1017,6 +1042,10 @@ def _clean_tree(root_fd: int, prefix: str, stats: StagingStats, *, top: bool = F
                     why = "symbolic link"
                 elif not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
                     why = "special file"
+                elif stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                    # Nothing DirHive extracts has two names. A second one may be outside the
+                    # staging folder: a file of somebody else that only looks extracted.
+                    why = "hard link"
                 if why:
                     _remove_entry(fd, name)
                     stats.remove(path, why)

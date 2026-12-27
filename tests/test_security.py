@@ -271,8 +271,9 @@ def test_a_retry_is_given_the_password_again(db, settings, site, monkeypatch):
         assert "secret" not in r.json()["params"] and "new_secret" not in r.json()["params"]
         with db.sessions() as s:
             params = s.get(Job, r.json()["id"]).params
-        assert w.post(f"/api/jobs/{r.json()['id']}/cancel").status_code == 200
-        return [jobsecrets.get(settings, params.get(name)) for name in ("secret", "new_secret")]
+        kept = [jobsecrets.get(settings, params.get(name)) for name in ("secret", "new_secret")]
+        assert w.post(f"/api/jobs/{r.json()['id']}/cancel").status_code == 200  # which removes them
+        return kept
 
     gone = "A" * 43  # the name of a secret that was removed with its job
     extract = failed("extract", path="x.zip", secret=gone)

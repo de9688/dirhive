@@ -183,7 +183,8 @@ def resolve(adapter: StorageAdapter, path: str, sevenzip: str | None) -> Archive
 
 # 7-Zip 22 and newer refuse links that point out of the folder they extract into, and make
 # links only after the files. p7zip, the old fork that is still "7z" on some distributions,
-# does neither, so it is not used.
+# does neither, so it is not used. That check has had holes (CVE-2025-55188, closed in 25.01),
+# so DirHive does not lean on it: 7-Zip is never asked to extract a link (see sevenzip_extract).
 SEVENZIP_MIN = (22, 0)
 _SZ_VERSION = re.compile(rb"7-Zip(?: \[\d+\]| \([a-z]\))? (\d+)\.(\d+)")
 _sz_warned: set[str] = set()
@@ -344,6 +345,7 @@ def _for_password(archive: ArchiveSet, settings) -> ArchiveSet:
 # What 7-Zip must find inside, for each format the file name says (the last "Type" before the
 # entries; split archives show "Split" first). A tar file named .7z is refused, for example.
 _TYPES = {"7z": {"7z"}, "rar": {"rar", "rar5"}, "zip": {"zip"}, "tar": {"tar"}}
+_NOT_UTF8 = re.compile("[\ud800-\udfff]")  # bytes read with "surrogateescape"
 
 
 def _slt_type(text: str) -> str:
@@ -352,13 +354,21 @@ def _slt_type(text: str) -> str:
     return types[-1] if types else ""
 
 
-def _parse_slt(text: str, wall_clock: bool = False, blocks: dict[str, int] | None = None) -> list[dict]:
+def shown(name: str) -> str:
+    """A name 7-Zip printed, as it is shown: the bytes that are not UTF-8 (kept as they
+    are when what 7-Zip prints is read, see _read_list) as replacement characters."""
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def _parse_slt(text: str, wall_clock: bool = False, blocks: dict[str, int] | None = None,
+               raw: dict[str, str] | None = None) -> list[dict]:
     """Entries from ``7z l -slt``: blocks of "Key = value" lines after the dashes.
     7-Zip prints times in this computer's zone; with ``wall_clock`` (zip, which keeps the
     maker's local time) they are kept as they are, otherwise made UTC. ``blocks`` is
     filled with the compressed block of each file: its "Block" in a 7z archive; in a RAR,
     a run of entries each "Solid = +" (read only after the one before) after one that is
-    not, all made one block."""
+    not, all made one block. ``raw`` is filled with the names that are not UTF-8, as 7-Zip
+    printed them, each under the path its entry is given (see shown)."""
     _, sep, body = text.partition("\n----------\n")
     if not sep:
         return []
@@ -366,12 +376,19 @@ def _parse_slt(text: str, wall_clock: bool = False, blocks: dict[str, int] | Non
     run = -1  # RAR: the current solid run
     for block in body.split("\n\n"):
         fields = {}
-        for line in block.splitlines():
+        # 7-Zip ends a line with a line feed and prints one inside a name as "_"; the other
+        # characters splitlines() breaks at (a carriage return, a form feed) are printed as
+        # they are, and are part of the name.
+        for line in block.split("\n"):
             key, eq, value = line.partition(" = ")
             if eq:
                 fields[key.strip()] = value
         if "Path" not in fields:
             continue
+        if _NOT_UTF8.search(fields["Path"]):
+            printed, fields["Path"] = fields["Path"], shown(fields["Path"])
+            if raw is not None:
+                raw.setdefault(fields["Path"], printed)
         attrs = fields.get("Attributes", "")
         posix = attrs.split(" ")[-1] if " " in attrs else ""
         if fields.get("Folder") == "+" or posix.startswith("d"):
@@ -411,6 +428,14 @@ class Listing:
     encrypted: bool  # the whole listing is hidden behind a password
     key: tuple = ()  # the volumes it was read from (inode, size, mtime)
     blocks: dict[str, int] = field(default_factory=dict)  # 7z, RAR: file path -> compressed block
+    engine: str = "7z"  # what read it: 7-Zip, or "python" (archive_child)
+    # 7-Zip: the names that are not UTF-8 (a zip written by Windows in China), as it printed
+    # them, by the entry's path. It finds an entry by the name it printed, byte for byte.
+    raw: dict[str, str] = field(default_factory=dict)
+
+    def told(self, path: str) -> str:
+        """The name to give 7-Zip for the entry ``path``."""
+        return self.raw.get(path, path)
 
     def weight(self) -> int:
         """About how many bytes of memory it takes. An entry is some 700 without its name,
@@ -464,7 +489,9 @@ def _list(opened: _Opened, settings, password: str | None = None) -> Listing:
     return listing
 
 
-def _read_list(opened: _Opened, settings, password: str | None = None) -> Listing:
+def _read_list(opened: _Opened, settings, password: str | None = None, *, damaged: bool = False) -> Listing:
+    """What the archive holds, read by its engine. With ``damaged`` (7-Zip only), an archive
+    7-Zip finds errors in is listed as far as it reads it; one with no entry is an error."""
     archive = opened.archive
     if archive.engine == "python":
         result = limits.run(_python_child("list", archive.format, str(opened.fds[0]), str(MAX_ENTRIES)),
@@ -479,12 +506,14 @@ def _read_list(opened: _Opened, settings, password: str | None = None) -> Listin
                 truncated = item["truncated"]
             else:
                 entries.append(item)
-        return Listing(archive.format, archive.volumes, entries, truncated, False)
+        return Listing(archive.format, archive.volumes, entries, truncated, False, engine="python")
     result = limits.run(_sevenzip(settings, "l", "-slt", "-sccUTF-8", "-bd", "--", archive.first),
                         pass_fds=opened.fds, timeout=180, max_output=128 * 1024 * 1024, cwd=opened.workdir,
                         stdin_data=_password_input(password))
-    text = result.output.decode("utf-8", errors="replace")
-    if result.returncode != 0:
+    text = result.output.decode("utf-8", errors="surrogateescape")
+    # Every entry of a listing has an "Encrypted" line: one that has entries is not hidden.
+    partly = damaged and result.returncode in (1, 2) and bool(_parse_slt(text))
+    if result.returncode != 0 and not partly:
         if password is not None and _WRONG.search(result.output + result.errors):
             raise _wrong_password(archive.path)
         if _ENCRYPTED.search(result.output + result.errors):
@@ -495,11 +524,12 @@ def _read_list(opened: _Opened, settings, password: str | None = None) -> Listin
         raise ArchiveError(archive.path, f"this is not a {archive.format} archive"
                            + (f" (it is {found})" if found else ""), "archive_unreadable")
     blocks: dict[str, int] = {}
+    raw: dict[str, str] = {}
     entries = _parse_slt(text, wall_clock=archive.format == "zip",
-                         blocks=blocks if archive.format in ("7z", "rar") else None)
+                         blocks=blocks if archive.format in ("7z", "rar") else None, raw=raw)
     truncated = len(entries) > MAX_ENTRIES
     return Listing(archive.format, archive.volumes, entries[:MAX_ENTRIES], truncated, False,
-                   blocks=blocks if not truncated else {})
+                   blocks=blocks if not truncated else {}, raw=raw)
 
 
 def folders_made(entries: list[dict], limit: int) -> int:
@@ -575,15 +605,23 @@ def check_password(settings, location_id: int, adapter: StorageAdapter, path: st
     listing = list_archive(settings, location_id, adapter, path, password)
     if listing.encrypted:
         raise _wrong_password(path)
-    sample = min((e for e in listing.entries if e["encrypted"] and e["kind"] == "file" and "\n" not in e["path"]),
-                 key=lambda e: e["size"], default=None)
-    if sample is None:
+    def smallest(entries: list[dict]) -> dict | None:
+        return min((e for e in entries if e["encrypted"] and e["kind"] == "file"),
+                   key=lambda e: e["size"], default=None)
+
+    if smallest(listing.entries) is None:
         return listing
     archive = _for_password(resolve(adapter, path, sevenzip_path(settings)), settings)
     with _slot(path), _Opened(adapter, archive, settings) as opened:
-        listfile = _write_list(opened.workdir, "test", [sample["path"]])
-        result = limits.run(_sevenzip(settings, "t", "-bd", "-spd", "-scsUTF-8", f"-i@{listfile}", "--",
-                                      archive.first), pass_fds=opened.fds, timeout=120, cwd=opened.workdir,
+        # The file is named as 7-Zip lists it: a zip is listed by Python, which reads names
+        # that are not UTF-8 in another way.
+        seen = listing if listing.engine == "7z" else _read_list(opened, settings, password)
+        sample = smallest(seen.entries)
+        switches, names, untold = name_args(opened.workdir, "test", [seen.told(sample["path"])] if sample else [])
+        if sample is None or untold:
+            return listing
+        result = limits.run(_sevenzip(settings, "t", "-bd", "-spd", *switches, "--", archive.first, *names),
+                            pass_fds=opened.fds, timeout=120, cwd=opened.workdir,
                             stdin_data=_password_input(password))
     if result.returncode != 0:
         if _WRONG.search(result.output + result.errors):
@@ -619,7 +657,8 @@ def read_entry(settings, location_id: int, adapter: StorageAdapter, path: str, e
             argv = _python_child("read", archive.format, str(opened.fds[0]), entry,
                                  str(max_bytes), "partial" if partial else "whole")
         else:
-            argv = _sevenzip(settings, "e", "-so", "-spd", "-bd", "-sccUTF-8", "--", archive.first, entry)
+            argv = _sevenzip(settings, "e", "-so", "-spd", "-bd", "-sccUTF-8", "--", archive.first,
+                             listing.told(entry) if listing.engine == "7z" else entry)
         if opened.key != listing.key:
             raise ArchiveError(path, "the archive changed while it was being read; try again", "changed", 409)
         result = limits.run(argv, pass_fds=opened.fds, timeout=120, max_output=max_bytes,
@@ -634,12 +673,235 @@ def read_entry(settings, location_id: int, adapter: StorageAdapter, path: str, e
 # -- extraction ---------------------------------------------------------------------------
 
 
+# 7-Zip extracts what it is told by name, and it is told the regular files alone: never a
+# link or a special file, which it would make (and it has followed links it made itself:
+# CVE-2025-55188, before 25.01), and never a folder, whose name brings everything below it,
+# links too. A file whose name a link has as well, or with a link below or above its name,
+# is left out. So no version of 7-Zip is asked to make a link; the folders are made by DirHive.
+#
+# Names go into a list file, one a line. 7-Zip changes some lines as it reads them: it cuts
+# the spaces around a line, takes a line in quotes without them, and ends a line at a
+# carriage return too. Such a name is given after the archive's name on the command line,
+# where it is taken as it is; so is a name that is not UTF-8, which 7-Zip finds only by the
+# bytes it printed. The list is UTF-16: 7-Zip before 24 refuses a UTF-8 list that has a
+# character outside the Basic Multilingual Plane (an emoji).
+
+_ODD_NAME = re.compile(r'[\x00-\x1f\x7f-\x9f\u2028\u2029\ufeff\ud800-\udfff]|\A[\s"]|[\s"]\Z')
+_ARG_BYTES = 96 * 1024  # of names given on the command line: every system takes 128 KB of arguments
+_UNTOLD = "its name cannot be given to 7-Zip"
+
+
 def _write_list(workdir: str, name: str, paths: list[str]) -> str:
-    """A list file for 7-Zip (one path a line), in the private folder it runs in."""
+    """A list file for 7-Zip (one path a line, UTF-16), in the private folder it runs in."""
     path = os.path.join(workdir, f".dirhive-{name}")
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-16-le", newline="") as f:
         f.write("\n".join(paths) + "\n")
     return path
+
+
+def name_args(workdir: str, label: str, take: list[str], leave: list[str] | tuple = ()
+              ) -> tuple[list[str], list[str], list[str]]:
+    """How 7-Zip is told the names to ``take`` and the names to ``leave``: the switches for
+    it, the names to put after the archive's name, and the names of ``take`` it cannot be
+    told. With no name to take left, 7-Zip must not be run: told none, it takes every entry."""
+    listed: list[str] = []
+    after: list[str] = []
+    untold: list[str] = []
+    room = _ARG_BYTES
+    for name in take:
+        if not _ODD_NAME.search(name) and name:
+            listed.append(name)
+            continue
+        size = len(name.encode("utf-8", "surrogateescape")) + 9  # with its end and the pointer to it
+        if name and "\0" not in name and size <= room:
+            after.append(name)
+            room -= size
+        else:
+            untold.append(name)
+    switches = [f"-i@{_write_list(workdir, label, listed)}"] if listed else []
+    plain = [name for name in leave if name and not _ODD_NAME.search(name)]
+    if plain:
+        switches.append(f"-x@{_write_list(workdir, label + '-leave', plain)}")
+    for name in leave:  # the few a list cannot hold
+        size = len(name.encode("utf-8", "surrogateescape")) + 12
+        if name and _ODD_NAME.search(name) and "\0" not in name and size <= room:
+            switches.append(f"-x!{name}")
+            room -= size
+    if listed or plain:
+        switches.insert(0, "-scsUTF-16LE")
+    return switches, after, untold
+
+
+def sevenzip_extract(settings, opened: _Opened, out_fd: int, take: list[str], leave: list[str], *, cap: int,
+                     timeout: int, on_output, check, password: str | None = None, threads: int | None = None,
+                     label: str = "take", on_errors=None) -> tuple[limits.Result, list[str]]:
+    """Have 7-Zip extract the entries named ``take`` (regular files, as it lists them) into
+    the folder ``out_fd``, and nothing else: its result, and the names it could not be told.
+    Every extraction by 7-Zip goes through here. ``leave`` (the archive's links and special
+    files) is told as well, for what a version may match that should not be."""
+    switches, names, untold = name_args(opened.workdir, label, take, leave)
+    if len(untold) == len(take):
+        return limits.Result(0, b"", b""), untold
+    result = limits.stream(
+        _sevenzip(settings, "x", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-y", "-sccUTF-8",
+                  *([f"-mmt={threads}"] if threads else []), *switches, f"-o/proc/self/fd/{out_fd}", "--",
+                  opened.archive.first, *names, cpu=timeout, files=cap),
+        on_output=on_output, check=check, pass_fds=(*opened.fds, out_fd), timeout=timeout, cwd=opened.workdir,
+        stdin_data=_password_input(password), on_errors=on_errors)
+    return result, untold
+
+
+def told_files(entries: list[dict], files: list[dict], raw: dict[str, str] | None = None
+               ) -> tuple[list[dict], list[str], list[list[str]]]:
+    """Of ``files`` (entries of a listing 7-Zip made), those 7-Zip is told to extract; the
+    names of the archive's links and special files; and [path, why] for each of those and
+    for each file of ``files`` that is not extracted. With ``raw`` (see Listing), the entries
+    and names for 7-Zip have the names as it printed them."""
+    raw = raw or {}
+    names: set[str] = set()  # of links and special files
+    above: set[str] = set()  # every name above one of them
+    kinds: dict[str, str] = {}
+    for e in entries:
+        if e["kind"] in ("link", "special"):
+            kinds.setdefault(e["path"], "symbolic link" if e["kind"] == "link" else "special file")
+            parts = [p for p in e["path"].split("/") if p not in ("", ".")]
+            names.add("/".join(parts))
+            above.update("/".join(parts[:i]) for i in range(1, len(parts)))
+    left_out = [[path, kinds[path]] for path in sorted(kinds)]
+    told: list[dict] = []
+    seen: set[str] = set()
+    for e in files:
+        path = e["path"]
+        if path in seen:
+            continue  # the archive has the name twice; 7-Zip takes both for the one name
+        seen.add(path)
+        parts = [p for p in path.split("/") if p not in ("", ".")]
+        if not parts or ".." in parts:
+            left_out.append([path, "unsafe path"])
+        elif "/".join(parts) in names or "/".join(parts) in above:
+            left_out.append([path, "the archive has a link of this name or below it"])
+        elif names and any("/".join(parts[:i]) in names for i in range(1, len(parts))):
+            left_out.append([path, "the archive has a link above it"])  # 7-Zip leaves it with the link
+        else:
+            told.append({**e, "path": raw[path]} if path in raw else e)
+    return told, sorted(raw.get(path, path) for path in kinds), left_out
+
+
+def _seen_by_sevenzip(opened: _Opened, settings, listing: Listing, files: list[dict], password: str | None
+                      ) -> tuple[Listing, list[dict], list[list[str]], dict[str, str]]:
+    """The archive as 7-Zip lists it; the entries of that listing for ``files`` (entries of
+    ``listing``); [path, why] for those it has none for; and, for the files 7-Zip names in
+    another way, the name they are listed with by the name 7-Zip is told. A zip is listed
+    by Python, which reads names that are not UTF-8 as Windows in China writes them;
+    7-Zip, which extracts the encrypted ones, reads such names its own way, is told them
+    as it reads them, and writes the files under them (see _take_names). The two list the
+    entries of a zip in the same order."""
+    if listing.engine == "7z":
+        return listing, files, [], {}
+    seen = _read_list(opened, settings, password)
+    ours, theirs = listing.entries, seen.entries
+    if len(ours) == len(theirs) and all(a["kind"] == b["kind"] and (a["kind"] != "file" or a["size"] == b["size"])
+                                        for a, b in zip(ours, theirs, strict=True)):
+        place = {id(e): n for n, e in enumerate(ours)}
+        if all(id(e) in place for e in files):
+            pairs = [(e, theirs[place[id(e)]]) for e in files]
+            listed_as: dict[str, str] = {}
+            for mine, their in pairs:
+                if seen.told(their["path"]) != mine["path"]:
+                    listed_as.setdefault(seen.told(their["path"]), mine["path"])
+            return seen, [their for _mine, their in pairs], [], listed_as
+    named = {e["path"]: e for e in theirs if e["kind"] == "file"}
+    return (seen, [named[e["path"]] for e in files if e["path"] in named],
+            [[e["path"], "7-Zip reads its name in another way"] for e in files if e["path"] not in named], {})
+
+
+def _take_names(out_fd: int, listed_as: dict[str, str]) -> None:
+    """Gives each file 7-Zip wrote under its own reading of a name (``listed_as``: that name
+    -> the name the archive is listed with) the listed name. Left under 7-Zip's, a name
+    that is not UTF-8 would be a file no listing shows. One that cannot be moved is removed."""
+    emptied: set[str] = set()
+    for theirs, ours in listed_as.items():
+        src = [p for p in theirs.split("/") if p not in ("", ".")]
+        dst = [p for p in ours.split("/") if p not in ("", ".")]
+        try:
+            src_fd = _open_below(out_fd, "/".join(src[:-1]))
+        except (OSError, ValueError):
+            continue  # it was not extracted
+        try:
+            if not stat.S_ISREG(os.stat(src[-1], dir_fd=src_fd, follow_symlinks=False).st_mode):
+                continue
+            moved = False
+            if dst and ".." not in dst:
+                with contextlib.suppress(OSError, ValueError):
+                    dst_fd = _open_below(out_fd, "/".join(dst[:-1]), make=True)
+                    try:
+                        # The folder is private and 7-Zip has ended: what is not there stays so.
+                        if not os.path.lexists(f"/proc/self/fd/{dst_fd}/{dst[-1]}"):
+                            os.rename(src[-1], dst[-1], src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+                            moved = True
+                    finally:
+                        os.close(dst_fd)
+            if not moved:
+                os.unlink(src[-1], dir_fd=src_fd)
+            emptied.update("/".join(src[:i]) for i in range(1, len(src)))
+        except (OSError, ValueError):
+            continue
+        finally:
+            os.close(src_fd)
+    for folder in sorted(emptied, key=len, reverse=True):  # the folders 7-Zip made for them, if empty now
+        parent, _, name = folder.rpartition("/")
+        with contextlib.suppress(OSError, ValueError):
+            fd = _open_below(out_fd, parent)
+            try:
+                os.rmdir(name, dir_fd=fd)
+            finally:
+                os.close(fd)
+
+
+def _make_folders(out_fd: int, folders: list[dict], raw: dict[str, str] | None = None) -> None:
+    """Makes the archive's folders that are not there (7-Zip, told only files, makes just
+    the folders they are in), then gives each the date the archive has for it. Never
+    through a link, and not for a name that leads out of the folder. With ``raw`` (see
+    Listing), under the names 7-Zip writes: the folders its files are in."""
+    safe: list[tuple[str, str | None]] = []
+    for e in folders:
+        parts = [p for p in (raw or {}).get(e["path"], e["path"]).split("/") if p not in ("", ".")]
+        if not parts or ".." in parts:
+            continue
+        try:
+            os.close(_open_below(out_fd, "/".join(parts), make=True))
+        except OSError:
+            continue  # a file has the name, or it is too long
+        safe.append(("/".join(parts), e.get("mtime")))
+    for path, mtime in safe:  # after all are made: making a folder changes the date of the one it is in
+        if not mtime:
+            continue
+        try:
+            fd = _open_below(out_fd, path)
+        except OSError:
+            continue
+        try:
+            when = datetime.fromisoformat(mtime).timestamp()
+            os.utime(fd, (when, when))
+        except (OSError, ValueError, OverflowError):
+            pass
+        finally:
+            os.close(fd)
+
+
+def _not_out(out_fd: int, names: list[str]) -> list[str]:
+    """The names of ``names`` that are no file below the folder ``out_fd``."""
+    missing = []
+    for name in names:
+        try:
+            st = os.stat("/".join(p for p in name.split("/") if p not in ("", ".")), dir_fd=out_fd,
+                         follow_symlinks=False)
+        except (OSError, ValueError):
+            missing.append(name)
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            missing.append(name)
+    return missing
 
 
 @contextlib.contextmanager
@@ -932,11 +1194,14 @@ PARALLEL_BYTES = 64 * 1024 * 1024
 
 def _run_extraction(ctx: JobContext, opened: _Opened, listing: Listing, out_fd: int, *, only: bool,
                     files: list[dict], junk: set[str], wanted: set[str] | None, biggest: int,
-                    password: str | None, report) -> tuple[limits.Result, dict, list[list[str]]]:
+                    password: str | None, report, whole: bool = False
+                    ) -> tuple[limits.Result, dict, list[list[str]]]:
     """Extract into the folder ``out_fd`` with the archive's engine: the program's result,
     the Python child's summary and the links and special files 7-Zip was told to skip.
     ``only``: just ``files`` (rules or ticked entries); ``wanted``: the paths the Python
-    child takes (None for all); ``junk`` is left out."""
+    child takes (None for all); ``junk`` is left out. With ``whole``, a zip entry the Python
+    child cannot read ends the extraction instead of being left out: for a caller that puts
+    what was extracted in the archive's place."""
     settings = ctx.settings
     archive = opened.archive
     fds = (*opened.fds, out_fd)
@@ -962,6 +1227,8 @@ def _run_extraction(ctx: JobContext, opened: _Opened, listing: Listing, out_fd: 
         with _path_list(settings, wanted) as list_fd:
             if list_fd is not None:
                 argv.append(str(list_fd))
+            if whole:
+                argv.append("whole")
             if total > PARALLEL_BYTES and len(files) > 1 and (
                     archive.format == "zip" or (archive.format == "tar" and not tar_compression(archive.first))):
                 from .textparallel import workers_for
@@ -986,43 +1253,44 @@ def _run_extraction(ctx: JobContext, opened: _Opened, listing: Listing, out_fd: 
             share = min(int(found[-1]), 100)
             report(total * share // 100, f"{share}%")
 
-    # Links and special files are not extracted at all (what is under a link's name goes
-    # with it); clean_staging would remove them afterwards anyway.
-    skip = sorted({e["path"] for e in listing.entries if e["kind"] in ("link", "special") and "\n" not in e["path"]})
-    kinds = {e["path"]: e["kind"] for e in listing.entries}
-    left_out = [[p, "symbolic link" if kinds[p] == "link" else "special file"] for p in skip]
-    leave = sorted(set(skip) | {p for p in junk if "\n" not in p})
-    exclude = [f"-x@{_write_list(opened.workdir, 'exclude', leave)}"] if leave else []
-    include = []
-    if only:
-        # Folders come with the files below them; listing them would bring all of it.
-        names = sorted(e["path"] for e in files if "\n" not in e["path"])
-        include = [f"-i@{_write_list(opened.workdir, 'include', names)}"]
-    shares = _sevenzip_shares(ctx, listing, files, only, total)
+    # 7-Zip is told the files to extract, each by its name as 7-Zip lists it, and nothing
+    # else (see sevenzip_extract): links and special files are never extracted.
+    seen, theirs, unknown, listed_as = _seen_by_sevenzip(opened, settings, listing, files, password)
+    told, links, left_out = told_files(seen.entries, theirs, seen.raw)
+    left_out += unknown
+    names = [e["path"] for e in told]
+    shares = _sevenzip_shares(ctx, seen, told, total)
     if shares:
-        result = _sevenzip_parallel(ctx, opened, shares, exclude, out_fd, fds, timeout, biggest, password, report)
-        return result, child_result, left_out
-    lists = ["-scsUTF-8", *exclude, *include] if exclude or include else []  # once only
-    result = limits.stream(
-        _sevenzip(settings, "x", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-y", *lists,
-                  f"-o/proc/self/fd/{out_fd}", "--", archive.first, cpu=timeout, files=biggest + 1024 * 1024),
-        on_output=on_progress, check=ctx.check, pass_fds=fds, timeout=timeout, cwd=opened.workdir,
-        stdin_data=_password_input(password))
+        result = _sevenzip_parallel(ctx, opened, shares, links, out_fd, timeout, biggest, password, report)
+    else:
+        result, untold = sevenzip_extract(settings, opened, out_fd, names, links, cap=biggest + 1024 * 1024,
+                                          timeout=timeout, on_output=on_progress, check=ctx.check, password=password)
+        left_out += [[shown(name), _UNTOLD] for name in untold]
+        names = [name for name in names if name not in set(untold)] if untold else names
+    if result.returncode in (0, 1, 2):
+        if listed_as:
+            _take_names(out_fd, {name: listed_as[name] for name in names if name in listed_as})
+            names = [listed_as.get(name, name) for name in names]
+        if not only:  # with rules or ticked entries, a folder comes only with a file below it
+            _make_folders(out_fd, [e for e in listing.entries
+                                   if e["kind"] == "dir" and not (junk and is_mac_junk(e["path"]))], listing.raw)
+        # A file 7-Zip was told and did not write has another name than the one it lists
+        # (a line feed in it is listed as "_"), or could not be made.
+        left_out += [[shown(name), "7-Zip did not extract it"] for name in _not_out(out_fd, names)]
     return result, child_result, left_out
 
 
-def _sevenzip_shares(ctx: JobContext, listing: Listing, files: list[dict], only: bool,
+def _sevenzip_shares(ctx: JobContext, listing: Listing, files: list[dict],
                      total: int) -> list[tuple[list[str], int]] | None:
     """For a 7z or RAR archive whose files are in several compressed blocks, with enough to
     extract: whole blocks shared out among processes, as (paths, bytes) each, the biggest
     first; None to extract it with one 7-Zip. 7-Zip decodes one block at a time (a big 7z
     block with several threads), so blocks packed one file each (a RAR that is not solid)
-    use one core. Folders
-    with no file to extract below them go with the first share, so empty ones stay."""
+    use one core."""
     if listing.format not in ("7z", "rar") or total <= PARALLEL_BYTES or len(files) < 2:
         return None
-    if any("\n" in e["path"] for e in files):
-        return None
+    if any(_ODD_NAME.search(e["path"]) for e in files):
+        return None  # names a list file cannot hold: one 7-Zip, given them on its command line
     groups: dict[int, list[dict]] = {}
     for e in files:
         groups.setdefault(listing.blocks.get(e["path"], -1), []).append(e)
@@ -1046,16 +1314,11 @@ def _sevenzip_shares(ctx: JobContext, listing: Listing, files: list[dict], only:
         paths[n] += [e["path"] for e in group]
         sizes[n] = size + sum(e["size"] for e in group)
         heapq.heappush(heap, (sizes[n], n))
-    if not only:
-        above = {"/".join(e["path"].split("/")[:i]) for e in files for i in range(1, e["path"].count("/") + 1)}
-        paths[0] += [e["path"] for e in listing.entries
-                     if e["kind"] == "dir" and e["path"] not in above and "\n" not in e["path"]]
     return sorted(((sorted(p), size) for p, size in zip(paths, sizes, strict=True) if p), key=lambda s: -s[1])
 
 
-def _sevenzip_parallel(ctx: JobContext, opened: _Opened, shares: list[tuple[list[str], int]], exclude: list[str],
-                       out_fd: int, fds: tuple[int, ...], timeout: int, biggest: int, password: str | None,
-                       report) -> limits.Result:
+def _sevenzip_parallel(ctx: JobContext, opened: _Opened, shares: list[tuple[list[str], int]], leave: list[str],
+                       out_fd: int, timeout: int, biggest: int, password: str | None, report) -> limits.Result:
     """Run one 7-Zip for each share at once, each told its files; one result for all:
     the worst exit code and the errors of each. A cancelled job or a program over its
     limits stops them all."""
@@ -1085,14 +1348,10 @@ def _sevenzip_parallel(ctx: JobContext, opened: _Opened, shares: list[tuple[list
                     sofar, whole = sum(done), sum(s for _, s in shares)
                 report(sofar, f"{sofar * 100 // max(whole, 1)}%")
 
-        listfile = _write_list(opened.workdir, f"include-{n}", names)
         try:
-            return limits.stream(
-                _sevenzip(settings_, "x", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-y", f"-mmt={threads}",
-                          "-scsUTF-8", *exclude, f"-i@{listfile}", f"-o/proc/self/fd/{out_fd}", "--",
-                          opened.archive.first, cpu=timeout, files=biggest + 1024 * 1024),
-                on_output=on_progress, check=check, pass_fds=fds, timeout=timeout, cwd=opened.workdir,
-                stdin_data=_password_input(password))
+            return sevenzip_extract(settings_, opened, out_fd, names, leave, cap=biggest + 1024 * 1024,
+                                    timeout=timeout, on_output=on_progress, check=check, password=password,
+                                    threads=threads, label=f"take-{n}")[0]
         except BaseException:
             stop.set()
             raise
@@ -1139,10 +1398,15 @@ def _single_archive(name: str) -> str | None:
     return archive_format(name)
 
 
-def _open_below(root_fd: int, folder: str) -> int:
+def _open_below(root_fd: int, folder: str, make: bool = False) -> int:
+    """The folder root/folder, opened; with ``make``, made where it is missing. Never
+    through a link."""
     fd = os.open(".", _DIR_FD, dir_fd=root_fd)
     for part in [p for p in folder.split("/") if p]:
         try:
+            if make:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o755, dir_fd=fd)
             child = os.open(part, _DIR_FD, dir_fd=fd)
         finally:
             os.close(fd)
@@ -1343,6 +1607,15 @@ def tar_compression(name: str) -> str:
 def _files_of(entries: list[dict]) -> list[str]:
     from .archive_rules import clean_path
     return sorted(clean_path(e["path"]) for e in entries if e["kind"] == "file")
+
+
+def content_of(entries: list[dict], links: bool = False) -> list[tuple[str, str, int]]:
+    """What an archive holds, to tell whether a rewritten one holds what it should: the
+    path and size of every file; with ``links``, the links and special files too. Names
+    alone do not tell: a file can come out empty under its right name."""
+    from .archive_rules import clean_path
+    return sorted((clean_path(e["path"]), e["kind"], e["size"] if e["kind"] == "file" else 0)
+                  for e in entries if e["kind"] == "file" or (links and e["kind"] != "dir"))
 
 
 def _list_new(settings, fmt: str, staging_fd: int, name: str, password: str | None = None) -> list[dict]:
@@ -1567,10 +1840,13 @@ def _clean(ctx: JobContext, params: dict) -> dict:
                     raise ArchiveError(path, "the archive could not be rewritten: "
                                        + result.errors.decode(errors="replace").strip()[-300:], "archive_unreadable")
             elif not convert:
-                listfile = _write_list(opened.workdir, "remove", sorted(drop))
+                switches, names, untold = name_args(opened.workdir, "remove", sorted(listing.told(p) for p in drop))
+                if untold:  # told no name at all, 7-Zip would remove every entry
+                    raise ArchiveError(path, "an entry to remove has a name 7-Zip cannot be given: "
+                                       + repr(shown(untold[0])), "unsafe_name")
                 result = limits.stream(
-                    _sevenzip(settings, "d", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-scsUTF-8", f"-i@{listfile}",
-                              "-u-", f"-uq0!/proc/self/fd/{staging_fd}/{new_name}", "--", archive.first,
+                    _sevenzip(settings, "d", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", *switches,
+                              "-u-", f"-uq0!/proc/self/fd/{staging_fd}/{new_name}", "--", archive.first, *names,
                               cpu=timeout, files=max_out),
                     on_output=seven_progress(0, 100), check=check, pass_fds=fds, timeout=timeout,
                     cwd=opened.workdir)
@@ -1582,19 +1858,17 @@ def _clean(ctx: JobContext, params: dict) -> dict:
                 os.mkdir("c", 0o700, dir_fd=staging_fd)
                 content_fd = os.open("c", _DIR_FD, dir_fd=staging_fd)
                 try:
-                    links = [e["path"] for e in kept if e["kind"] in ("link", "special") and "\n" not in e["path"]]
-                    listfile = _write_list(opened.workdir, "exclude", sorted(drop | set(links)))
+                    told, links, _left = told_files(listing.entries, [e for e in kept if e["kind"] == "file"],
+                                                    listing.raw)
                     biggest = max((e["size"] for e in kept if e["kind"] == "file"), default=0)
-                    result = limits.stream(
-                        _sevenzip(settings, "x", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-y", "-scsUTF-8",
-                                  f"-x@{listfile}", f"-o/proc/self/fd/{content_fd}", "--", archive.first,
-                                  cpu=timeout, files=biggest + 1024 * 1024),
-                        on_output=seven_progress(0, 50), check=check, pass_fds=(*fds, content_fd), timeout=timeout,
-                        cwd=opened.workdir)
+                    result, _untold = sevenzip_extract(
+                        settings, opened, content_fd, [e["path"] for e in told], links, cap=biggest + 1024 * 1024,
+                        timeout=timeout, on_output=seven_progress(0, 50), check=check)
                     if result.returncode not in (0, 1):
                         raise ArchiveError(path, "the archive could not be extracted: "
                                            + result.errors.decode(errors="replace").strip()[-300:],
                                            "archive_unreadable")
+                    _make_folders(content_fd, [e for e in kept if e["kind"] == "dir"], listing.raw)  # empty ones too
                     adapter.clean_staging(folder, staging)
                     kind = ["-tzip", "-mcu=on"] if fmt == "zip" else ["-t7z"]
                     result = limits.stream(
@@ -1614,8 +1888,8 @@ def _clean(ctx: JobContext, params: dict) -> dict:
         made = os.stat(new_name, dir_fd=staging_fd, follow_symlinks=False)
         if not stat.S_ISREG(made.st_mode):
             raise ArchiveError(path, "the new archive was not written", "verify_failed")
-        expect = _files_of([e for e in kept if not convert or e["kind"] == "file"])
-        if _files_of(_list_new(settings, fmt, staging_fd, new_name)) != expect:
+        # The same files with the same sizes; and the links, which only a conversion drops.
+        if content_of(_list_new(settings, fmt, staging_fd, new_name), not convert) != content_of(kept, not convert):
             raise ArchiveError(path, "the new archive did not hold what it should; nothing was changed",
                                "verify_failed")
         os.close(staging_fd)

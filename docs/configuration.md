@@ -17,7 +17,10 @@ Values that are true or false accept `true`/`false`, `1`/`0`, `yes`/`no` and `on
 Inside each location, the trash is kept in a hidden `.dirhive` folder at the top, and
 files being uploaded, copied or extracted are written under hidden temporary names
 (`.dirhive-…`) next to where they will go until they are complete. The interface and the
-API never show either.
+API never show either. A temporary file or folder that was left behind (the server was
+killed while it copied, extracted or took an upload) is removed by the location's next
+full index run once it is a day old, older than every job that has started and not
+ended, and not the file of an upload that can still be resumed.
 
 ## Signing in
 
