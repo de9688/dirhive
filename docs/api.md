@@ -853,7 +853,12 @@ the new folder. It answers `409` with `job_running` while the location has jobs,
 same folder again changes nothing.
 
 `POST /api/locations/{id}/index` starts an index run (`"quick": true` skips folders whose
-own times are unchanged; `"path"` refreshes one folder). A run fails with `another_folder`
+own times are unchanged; `"path"` refreshes one folder). It answers `200` with
+`"existing": true` and a job that is there already when that job does what is asked: a
+waiting job for the same folder or a folder above it, or, for the whole location, the
+run that is going on. A quick run is not taken where a full one is asked for; one that
+waits for the same folder is made a full one. Otherwise a new job is queued (`202`); the
+index jobs of one location run one after the other. A run fails with `another_folder`
 and leaves the index alone when the location's folder is not the folder that was indexed
 (another disk, or a new folder under the old name) and holds nothing of what was at its
 top: most often the disk is not mounted, and reading the empty folder it is mounted on as
@@ -864,6 +869,11 @@ A full run also removes the hidden temporary files and folders a killed copy, ex
 or upload left in the location (`temp_removed` in the result): those a day old and older
 than every job that has started and not ended, except the file of an upload that can
 still be resumed.
+
+Files can be uploaded, moved and deleted while a run goes on. A folder that is moved or
+removed at the moment it is being indexed is left as the index has it and listed in the
+result's `problems` (`...: moved or removed while it was being indexed; left for the next
+run`); the next run, a quick one too, lists it again.
 
 ## Jobs
 

@@ -323,9 +323,17 @@ def _scan(ctx: JobContext, location_id: int, path: str, min_size: int, sizes: li
                 for i in range(0, len(ids), 500):
                     part = ids[i:i + 500]
                     s.execute(delete(ContentHash).where(ContentHash.entry_id.in_(part)))
-                    # Entries removed by the indexer meanwhile would break the foreign key.
-                    alive = set(s.scalars(select(Entry.id).where(Entry.id.in_(part))))
-                    s.execute(ContentHash.__table__.insert(), [new[x] for x in part if x in alive])
+                    # A hash hangs on its file's row, and files are removed while a scan
+                    # reads others for hours. The rows that are still there are held until
+                    # the commit (PostgreSQL; on SQLite nobody else writes now): only looked
+                    # at, one could go between the look and the insert, which then fails the
+                    # scan. A row someone is changing at this moment is passed over, not
+                    # waited for: they may be waiting for a row this transaction has.
+                    alive = set(s.scalars(select(Entry.id).where(Entry.id.in_(part))
+                                          .with_for_update(read=True, key_share=True, skip_locked=True)))
+                    rows = [new[x] for x in part if x in alive]
+                    if rows:  # with no rows this is an insert of one row of defaults, and fails
+                        s.execute(ContentHash.__table__.insert(), rows)
                 s.commit()
     ctx.progress(done=total, total=total, message="done", force=True)
     with ctx.sessions() as s:
