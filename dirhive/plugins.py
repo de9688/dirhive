@@ -99,17 +99,21 @@ class PluginContext:
         self._p.routers.append((router, public))
 
     def add_job(self, kind: str, handler: Callable, *, resumable: bool = False,
-                can_retry: Callable | None = None) -> str:
+                can_retry: Callable | None = None, access: Callable | None = None) -> str:
         """Register a job kind "<name>.<kind>" for the core queue and workers.
 
-        A failed or cancelled job of this kind can be retried by administrators, and by its
-        starter or a manager of its location when ``can_retry(session, user, job)`` returns
-        true: check there that the user may still do what the job does.
+        ``access(params)`` says what a job with these parameters needs, as a list of
+        ``(location_id, "read" | "write" | "manage")``. A queued job whose starter no longer
+        has it when a worker takes the job is not run, and whoever has it can retry the job.
+        Without it, the starter must still see the location the job was queued for, and a
+        failed or cancelled job can be retried by administrators only, or by its starter or
+        a manager of its location when ``can_retry(session, user, job)`` returns true:
+        check there that the user may still do what the job does.
         """
         if not _PART.match(kind):
             raise PluginError(f"invalid job kind {kind!r}")
         full = f"{self.name}.{kind}"
-        jobs.register(full, resumable=resumable)(handler)
+        jobs.register(full, resumable=resumable, access=access)(handler)
         self._p.jobs.append(full)
         if can_retry is not None:
             self._p.retry_checks[full] = can_retry

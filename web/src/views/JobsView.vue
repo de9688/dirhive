@@ -1,11 +1,11 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { api } from '../api'
+import { api, ApiError } from '../api'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import { formatCount, formatDate, formatDuration, formatSize } from '../format'
-import { hasKey, t } from '../i18n'
+import { errorText, hasKey, t } from '../i18n'
 import { FINISHED, jobError, jobPace, jobProgress, movedFiles, noteProgress, structureProgress } from '../jobs'
 import { can, locationById, refreshLocations, session } from '../session'
 import { notifyError } from '../toast'
@@ -62,12 +62,45 @@ async function cancel(job: Job) {
   }
 }
 
+// A job that was given a password (an archive's) has it no more: it is removed when the
+// job ends. The server says which one a retry needs, and it is asked for here.
+const asking = ref<{ job: Job; password: boolean; newPassword: boolean } | null>(null)
+const retryPassword = ref('')
+const retryNewPassword = ref('')
+const retryError = ref('')
+const retrying = ref(false)
+
 async function retry(job: Job) {
   try {
     await api.post<Job>(`/jobs/${job.id}/retry`)
     await load()
   } catch (e) {
-    notifyError(e)
+    if (e instanceof ApiError && e.code === 'password_required') {
+      const wanted = (e.details ?? {}) as { password?: boolean; new_password?: boolean }
+      retryPassword.value = retryNewPassword.value = retryError.value = ''
+      asking.value = { job, password: !!wanted.password, newPassword: !!wanted.new_password }
+    } else {
+      notifyError(e)
+    }
+  }
+}
+
+async function retryWithPasswords() {
+  const wanted = asking.value
+  if (!wanted) return
+  retrying.value = true
+  retryError.value = ''
+  try {
+    await api.post<Job>(`/jobs/${wanted.job.id}/retry`, {
+      password: wanted.password ? retryPassword.value : undefined,
+      new_password: wanted.newPassword ? retryNewPassword.value : undefined,
+    })
+    asking.value = null
+    await load()
+  } catch (e) {
+    retryError.value = errorText(e)
+  } finally {
+    retrying.value = false
   }
 }
 
@@ -330,5 +363,23 @@ onBeforeUnmount(() => window.clearTimeout(timer))
         </tbody>
       </table>
     </div>
+  </Modal>
+  <Modal v-if="asking" :title="t('jobs.retryPasswordTitle', { id: asking.job.id })" @close="asking = null">
+    <form id="retry-form" @submit.prevent="retryWithPasswords">
+      <p class="muted" style="margin-top: 0">{{ t('jobs.retryPasswordHint') }}</p>
+      <div v-if="asking.password" class="field">
+        <label for="retry-password">{{ asking.job.kind === 'archive_create' ? t('convert.newPassword') : t('archive.password') }}</label>
+        <input id="retry-password" v-model="retryPassword" class="input" type="password" autocomplete="off" required />
+      </div>
+      <div v-if="asking.newPassword" class="field">
+        <label for="retry-new-password">{{ t('convert.newPassword') }}</label>
+        <input id="retry-new-password" v-model="retryNewPassword" class="input" type="password" autocomplete="new-password" required />
+      </div>
+      <div v-if="retryError" class="error-text" role="alert">{{ retryError }}</div>
+    </form>
+    <template #footer>
+      <button class="btn" type="button" @click="asking = null">{{ t('common.cancel') }}</button>
+      <button class="btn btn-primary" type="submit" form="retry-form" :disabled="retrying">{{ t('jobs.retry') }}</button>
+    </template>
   </Modal>
 </template>

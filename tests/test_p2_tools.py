@@ -281,8 +281,28 @@ def test_convert_drops_secrets_and_retry_asks_again(client, db, settings, box):
     assert job["state"] == "failed" and _code(job) == "wrong_password"
     assert "secret" not in job["params"] and "new_secret" not in job["params"]
     assert _secrets_left(settings) == []
+    # The password went when the job ended, so a retry is given it again: without one it
+    # is not queued (it could only fail), and with the right one it does the work.
     retried = c.post(f"/api/jobs/{job['id']}/retry")
-    assert retried.status_code in (200, 201, 202), retried.text
+    assert retried.status_code == 409 and retried.json()["error"]["code"] == "password_required"
+    assert retried.json()["error"]["details"] == {"password": True}  # the new archive keeps it
+    retried = c.post(f"/api/jobs/{job['id']}/retry", json={"password": SECRET})
+    assert retried.status_code == 202, retried.text
+    assert "secret" not in retried.json()["params"] and "new_secret" not in retried.json()["params"]
     Worker(db, settings).run_until_idle()
     again = c.get(f"/api/jobs/{retried.json()['id']}").json()
-    assert again["state"] == "failed" and _code(again) == "encrypted_archive"
+    assert again["state"] == "succeeded" and again["result"]["encrypted"], again
+    out = subprocess.run(["7z", "l", "-slt", "-p" + SECRET, str(box / again["result"]["path"])],
+                         capture_output=True, text=True)
+    assert "Encrypted = +" in out.stdout
+    assert _secrets_left(settings) == []
+    # One that was unlocked a while ago is retried without asking.
+    job = _run(c, db, settings, f"/api/locations/{loc}/extract", {"path": "aes.zip", "password": "wrong"})
+    assert job["state"] == "failed" and _code(job) == "wrong_password"
+    r = c.post(f"/api/locations/{loc}/archive/unlock", json={"path": "aes.zip", "password": ZIP_SECRET})
+    assert r.status_code == 200
+    retried = c.post(f"/api/jobs/{job['id']}/retry")
+    assert retried.status_code == 202, retried.text
+    Worker(db, settings).run_until_idle()
+    assert c.get(f"/api/jobs/{retried.json()['id']}").json()["state"] == "succeeded"
+    assert _secrets_left(settings) == []

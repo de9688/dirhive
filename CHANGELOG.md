@@ -140,6 +140,54 @@ upgrades the database).
   kept the location's next index run from starting. It is cancelled instead, and jobs
   already left that way are cancelled when a worker next looks.
 
+### Fixes: accounts and the API
+
+- Sign-in limits counted every IPv6 address by itself. Whoever has one has all the
+  addresses of its /64, so each guess came from an address never seen before: no limit for
+  an address was reached, and the only one left, for the user name from anywhere, locked
+  the user out instead of the guesser. Sign-ins, WebDAV sign-ins and share passwords now
+  count an IPv6 address by its /64 network (an IPv4 address as before). The audit log
+  still shows each address as it was; `dirhive migrate` adds the column the limits count
+  by (`audit_events.source`).
+- Where the password is asked for again (a new password, turning two-step sign-in on or
+  off, new recovery codes), wrong answers were not counted: a browser left open, or a
+  stolen session, could try passwords and codes without end. Wrong passwords there are now
+  limited like sign-ins (`DIRHIVE_LOGIN_MAX_FAILURES` in `DIRHIVE_LOGIN_WINDOW_MINUTES`,
+  per user) and wrong codes to five, then `429 too_many_attempts`. They are counted apart
+  from sign-ins, so they do not keep the user from signing in.
+- An API token could change the account's password, trying the current one as often as it
+  liked, and could list and sign out the user's browsers and revoke the other tokens and
+  WebDAV passwords: a token that leaked was the whole account. `POST /api/auth/password`
+  and `/api/auth/sessions` now answer a token `403`; `GET /api/auth/tokens` shows a token
+  only itself, and it can revoke only itself.
+- Requests that were answered `500`: a page address with a NUL in it or longer than a file
+  name can be (`/%00`; anyone could send these), a share link's cookie with a byte outside
+  ASCII, an id or `before_id` too large for the database and, on PostgreSQL, a user name
+  or other text with a NUL character in it (both now `422 invalid_request`), a
+  two-step code typed in full-width digits (now taken as the same code), and, when testing
+  a notification channel, a webhook address with letters outside ASCII (they are now sent
+  percent-encoded) or a `Retry-After` that is not a plain number.
+- Failed text and archive jobs showed a Retry button to everyone, and it answered "only an
+  administrator can retry this job". A job can now be retried by whoever may start one
+  like it. A retried job on an encrypted archive could only fail, since its password is
+  removed when a job ends: `POST /api/jobs/{id}/retry` now takes `password` (and
+  `new_password`), uses the one the archive was unlocked with when there is one, and
+  otherwise answers `409 password_required`; the Jobs page asks for it.
+- `dirhive index NAME --wait` ran every queued job in its own process, as whoever typed
+  the command: a user's copy or extraction was done as root, and its files were root's. It
+  now runs the index job it queued and nothing else, or waits for the worker that has it.
+- A queued job ran with the access its user had when it was queued. If an administrator
+  took the location away or turned the account off before a worker got to it, the copy,
+  extraction or deletion was done all the same. A job is now checked again when a worker
+  takes it, and fails with `not run: ...` when its starter no longer has the access it
+  needs. Index runs are exempt (they are the location's own), and a job already running is
+  not stopped. Plugins: `ctx.add_job(..., access=...)` says what a job needs.
+- WebDAV: one file with a name that is not UTF-8 kept its whole folder from being listed,
+  and a control character in a name made the listing XML no client can read. Such names
+  are left out, as they are in the index, and control characters are shown as `�` (the
+  address of the file is unchanged). A request body with a document type (`<!DOCTYPE`) is
+  refused whatever its encoding; in UTF-16 it used to get through.
+
 ### Locations
 
 - Administrators can browse the server's folders when adding a location

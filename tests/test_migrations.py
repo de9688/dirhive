@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 DirHive contributors
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import MetaData, inspect, select
 
 from dirhive.migrate import upgrade
-from dirhive.models import Base, Share
+from dirhive.models import AuditEvent, Base, Share
 
 
 def test_migrations_build_exactly_the_model_schema(db):
@@ -59,3 +59,29 @@ def test_links_of_what_is_gone_are_marked_so_when_the_schema_learns_of_it(db):
         (indexed, "gone"), (indexed, "kept/gone.txt"), (indexed, "was a folder")}
     lost = rows[indexed, "gone"]
     assert lost.tzinfo is not None and abs((datetime.now(UTC) - lost).total_seconds()) < 300
+
+
+def test_attempts_of_the_last_day_keep_counting_when_the_schema_learns_what_they_count_by(db):
+    """0013 gives audit events what limits count them by. The events limits still look at
+    get it (each address by itself, as until now), so that someone guessing does not start
+    from nothing when the server is upgraded; the rest of a log of any size is left alone."""
+    Base.metadata.drop_all(db.engine)
+    upgrade(db, "0012")
+    old = MetaData()
+    old.reflect(db.engine)
+    now = datetime.now(UTC)
+    if db.dialect == "sqlite":
+        now = now.replace(tzinfo=None)
+    with db.engine.begin() as conn:
+        for age, ip in ((timedelta(minutes=5), "198.51.100.7"), (timedelta(hours=20), "2001:db8:1:2::9"),
+                        (timedelta(days=3), "203.0.113.9")):
+            conn.execute(old.tables["audit_events"].insert().values(
+                created_at=now - age, username="carol", action="auth.login", outcome="failure", target_type="",
+                target_id="", ip=ip, request_id="", details={}))
+    upgrade(db)
+    with db.sessions() as s:
+        assert dict(s.execute(select(AuditEvent.ip, AuditEvent.source)).all()) == {
+            "198.51.100.7": "198.51.100.7", "2001:db8:1:2::9": "2001:db8:1:2::9", "203.0.113.9": ""}
+    with db.engine.connect() as conn:
+        names = {i["name"] for i in inspect(conn).get_indexes("audit_events")}
+    assert "ix_audit_action_source" in names and "ix_audit_action_ip" not in names

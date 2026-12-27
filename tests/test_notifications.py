@@ -659,6 +659,38 @@ def test_webhooks_get_json_or_slack_text_and_a_signature(db, env, conf, receiver
     assert len(receiver["got"]) == count + 1
 
 
+def test_what_the_other_side_answers_and_how_an_address_is_written_cannot_break_a_send(db, env, conf, receiver,
+                                                                                       telegram):
+    """A Retry-After that is no number ("²" passes for a digit) or has thousands of digits,
+    and an address with letters outside ASCII, were errors nothing caught: the test of a
+    channel answered 500 and its message stayed "being sent"."""
+    allowed = dataclasses.replace(conf, webhook_private_addresses=True)
+    hook = hook_channel(db, env["ann_id"], {"url": receiver["url"], "format": "json"})
+    for sent, wait in (("\xb2", None), ("9" * 5000, None), ("soon", None), ("-5", None), ("1.5", None),
+                       ("120", 120), ("007", 7)):
+        receiver["state"].update(status=503, headers={"Retry-After": sent})
+        with pytest.raises(notify.DeliveryError) as caught:
+            notify.deliver(allowed, hook, "test", {})
+        assert caught.value.retry_after == wait and not caught.value.permanent, sent[:20]
+    receiver["state"].update(status=200, headers={})
+    named = hook_channel(db, env["ann_id"], {"url": f"{receiver['url']}/通知/a%20b c?to=运维&x=1", "format": "json"})
+    notify.deliver(allowed, named, "test", {})
+    assert receiver["got"][-1]["path"] == "/%E9%80%9A%E7%9F%A5/a%20b%20c?to=%E8%BF%90%E7%BB%B4&x=1"
+    # Telegram's own word for how long to wait is taken the same way.
+    made = add_telegram(env["ann"])
+    for parameters in ({"retry_after": "a while"}, ["retry_after", 7], {"retry_after": "9" * 5000}):
+        nid = queue_test_message(db, made["id"])
+        telegram.answers = [(429, {"ok": False, "error_code": 429, "description": "Too Many Requests",
+                                   "parameters": parameters})]
+        before = utcnow()
+        notify.send_due(db.sessions, conf)
+        row = note(db, nid)
+        assert row.state == "pending" and row.error == "Telegram: Too Many Requests", parameters
+        assert 29 <= (row.next_attempt_at - before).total_seconds() <= 31
+        make_due(db)
+        assert notify.send_due(db.sessions, conf) == 1
+
+
 def test_names_from_visitors_cannot_write_the_message_or_call_everybody(db, env, conf, receiver, telegram):
     """What someone uploads through a link is named as they like: such a name stays one line
     of the message, and is text and nothing else wherever it is shown."""

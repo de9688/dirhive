@@ -3,14 +3,17 @@
 """Two-step sign-in, recovery codes, the policy that requires it, and signed-in browsers."""
 
 import dataclasses
+from collections import Counter
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 
 from dirhive import totp
 from dirhive.api import create_app
-from dirhive.models import AuthSession, User
+from dirhive.models import AuditEvent, AuthSession, User
+from dirhive.types import utcnow
 
 from conftest import PASSWORD, add_user
 
@@ -150,6 +153,80 @@ def test_turning_it_off_and_new_recovery_codes(db, app):
     with db.sessions() as s:
         user = s.scalar(select(User).where(User.username == "ann"))
         assert user.totp_secret is None and user.recovery_codes is None
+
+
+def test_being_asked_again_is_no_place_to_guess_the_password_or_a_code(db, app):
+    """Turning two-step sign-in off, new recovery codes and a new password ask for the
+    password again, the first two for a code as well. No wrong answer was counted: whoever
+    sat at a browser left open, or held its cookie, had as many tries at either as they
+    liked, which the sign-in page gives nobody."""
+    add_user(db, "ann")
+    c, _ = sign_in(app, "ann")
+    secret, recovery = turn_on(c)
+    right_now = {next_code(secret, offset) for offset in (-1, 0, 1, 2)}
+    wrong = next(code for code in ("000000", "999999", "123456", "654321", "111111") if code not in right_now)
+
+    def off(password=PASSWORD, code=wrong):
+        r = c.post("/api/auth/2fa/disable", json={"password": password, "code": code})
+        return r.status_code, r.json().get("error", {}).get("code")
+
+    # Codes: five wrong ones, as on the sign-in page; then even the right one waits, here
+    # and wherever else a code is asked for.
+    assert [off() for _ in range(5)] == [(400, "invalid_code")] * 5
+    assert [off() for _ in range(3)] == [(429, "too_many_attempts")] * 3
+    assert off(code=next_code(secret)) == (429, "too_many_attempts")
+    r = c.post("/api/auth/2fa/recovery-codes", json={"password": PASSWORD, "code": next_code(secret)})
+    assert r.status_code == 429
+    # Passwords: the limit for sign-ins (10 here), over everything that asks; five are used.
+    new = {"current_password": "not the password", "new_password": "a brand new password"}
+    assert [c.post("/api/auth/password", json=new).status_code for _ in range(5)] == [400] * 5
+    assert [c.post("/api/auth/password", json=new).status_code for _ in range(3)] == [429] * 3
+    assert c.post("/api/auth/password", json={**new, "current_password": PASSWORD}).status_code == 429
+    assert off(password="not the password") == (429, "too_many_attempts")
+    # Only someone signed in as ann can make these fail, so they do not keep her from signing
+    # in, and what was refused did not add a row to the log each time.
+    assert sign_in(app, "ann", code=next_code(secret))[1].status_code == 200
+    with db.sessions() as s:
+        asked = AuditEvent.action.in_(("auth.password", "auth.2fa_disable", "auth.2fa_recovery_codes"))
+        outcomes = Counter(s.scalars(select(AuditEvent.outcome).where(asked)))
+        assert outcomes["failure"] == 10 and outcomes["blocked"] <= 4 and set(outcomes) == {"failure", "blocked"}
+        # A while later the right answers are taken again.
+        s.execute(update(AuditEvent).values(created_at=utcnow() - timedelta(minutes=16)))
+        s.commit()
+    assert off(code=recovery[0]) == (200, None)  # (the newest code went on signing in)
+    with db.sessions() as s:
+        done = s.scalar(select(AuditEvent).where(AuditEvent.action == "auth.2fa_disable",
+                                                 AuditEvent.outcome == "success"))
+        assert done.username == "ann" and done.details == {} and done.target_type == ""
+
+    # Turning it on: a code that does not match the secret just shown is a clock that is off,
+    # not a guess, and is not counted; a wrong password is.
+    add_user(db, "bob")
+    b, _ = sign_in(app, "bob")
+    setup = b.post("/api/auth/2fa/setup").json()["secret"]
+    mismatch = next(code for code in ("000000", "999999", "123456") if code not in
+                    {totp.code_at(setup, totp.step_now() + offset) for offset in (-1, 0, 1)})
+    for _ in range(12):
+        r = b.post("/api/auth/2fa/enable", json={"secret": setup, "code": mismatch, "password": PASSWORD})
+        assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_code"
+    with db.sessions() as s:
+        assert s.scalar(select(func.count()).select_from(AuditEvent).where(AuditEvent.username == "bob",
+                                                                          AuditEvent.outcome == "failure")) == 0
+    enable = {"secret": setup, "code": totp.code_at(setup, totp.step_now()), "password": "not the password"}
+    assert [b.post("/api/auth/2fa/enable", json=enable).status_code for _ in range(12)] == [400] * 10 + [429] * 2
+
+
+def test_a_code_typed_at_full_width_is_the_same_code(db, app):
+    """A keyboard set to Chinese or Japanese types ０１２３４５ for 012345. Such a code, and
+    anything else that passes for digits without being 0 to 9, was an error of the server."""
+    add_user(db, "ann")
+    c, _ = sign_in(app, "ann")
+    secret, _ = turn_on(c)
+    wide = next_code(secret).translate({ord(d): ord("０") + i for i, d in enumerate("0123456789")})
+    assert wide != next_code(secret) and sign_in(app, "ann", code=wide)[1].status_code == 200
+    for odd in ("²²²²²²", "①②③④⑤⑥", "12345６7"):
+        r = sign_in(app, "ann", code=odd)[1]
+        assert r.status_code == 401 and r.json()["error"]["code"] == "invalid_code", odd
 
 
 def test_api_tokens_cannot_change_it(db, app):

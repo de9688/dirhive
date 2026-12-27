@@ -2,6 +2,7 @@
 # Copyright (C) 2026 DirHive contributors
 """Share links: downloading without an account, passwords, limits, collecting files."""
 
+import dataclasses
 import io
 import threading
 import time
@@ -147,6 +148,39 @@ def test_a_password_protects_a_share(db, env, monkeypatch):
     with db.sessions() as s:
         outcomes = s.scalars(select(AuditEvent.outcome).where(AuditEvent.action == "share.unlock")).all()
     assert Counter(outcomes) == {"failure": 5, "blocked": 1, "success": 1}
+
+
+def test_a_share_cookie_of_any_bytes_is_a_wrong_cookie(db, env):
+    """A cookie is whatever the other side sends. One with a byte outside ASCII in it was an
+    error of the server (500), for anyone who had a link with a password."""
+    made = share(env["ann"], env["loc"], "a", password="open sesame")
+    v = env["visitor"]()
+    for cookie in (b"dirhive_share=\xe9", b"dirhive_share=abc", "dirhive_share=\u00e9".encode()):
+        r = v.get(f"/api/s/{made['token']}/download", params={"path": "one.bin"}, headers={"Cookie": cookie})
+        assert r.status_code == 401, cookie
+
+
+def test_the_password_of_a_link_is_guessed_from_one_ipv6_network_as_from_one_address(db, settings, env, monkeypatch):
+    """Every address of a /64 belongs to whoever has one of them: counted one by one, the
+    limit for an address was never reached."""
+    from dirhive.api.routes import shares as routes
+
+    monkeypatch.setattr(routes, "UNLOCK_MAX_FAILURES", 3)
+    made = share(env["ann"], env["loc"], "a", password="open sesame")
+    behind_proxy = create_app(dataclasses.replace(settings, trust_proxy_headers=True), db)
+    with TestClient(behind_proxy) as v:
+        def unlock(password, ip):
+            return v.post(f"/api/s/{made['token']}/unlock", json={"password": password},
+                          headers={"X-Forwarded-For": ip}).status_code
+
+        assert [unlock(f"guess {i}", f"2001:db8:1:2::{i:x}") for i in range(1, 9)] == [401] * 3 + [429] * 5
+        assert unlock("open sesame", "2001:db8:1:2:aaaa::1") == 429
+        assert unlock("open sesame", "2001:db8:1:3::1") == 200  # another network is not held up
+    with db.sessions() as s:
+        rows = s.execute(select(AuditEvent.source, AuditEvent.outcome)
+                         .where(AuditEvent.action == "share.unlock")).all()
+    assert Counter(rows) == {("2001:db8:1:2::/64", "failure"): 3, ("2001:db8:1:2::/64", "blocked"): 1,
+                             ("2001:db8:1:3::/64", "success"): 1}
 
 
 def test_download_limits_and_expiry(db, env):

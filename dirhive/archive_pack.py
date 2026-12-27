@@ -34,7 +34,7 @@ from functools import lru_cache
 from . import limits
 from .archives import (ArchiveError, MAX_ENTRIES, _files_of, _list_new, _password_input, _sevenzip,
                        _write_list, job_password, sevenzip_path)
-from .jobs import JobContext, register
+from .jobs import JobContext, in_location, register
 from .paths import RESERVED_DIR, normalize, split
 from .storage.base import EntryInfo, StorageAdapter, StorageError
 from .textmerge import created, failing, open_location
@@ -341,7 +341,7 @@ def skipped_paths(skipped: list[tuple[str, str]]) -> set[str]:
     return {path for path, _ in skipped}
 
 
-@register(ARCHIVE_CREATE)
+@register(ARCHIVE_CREATE, access=in_location)
 @failing
 def pack(ctx: JobContext, params: dict) -> dict:
     from .tasks import free_name

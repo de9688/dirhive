@@ -7,19 +7,22 @@ from __future__ import annotations
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from ... import jobs as jobqueue
-from ... import plugins
-from ...archives import EXTRACT
-from ...duplicates import RESOLVE, SCAN
+from ... import jobsecrets, plugins
+from ...archive_convert import NEW_PARAM
+from ...archive_pack import ARCHIVE_CREATE
+from ...archives import MAX_PASSWORD
 from ...jobs import visible_to
 from ...models import Grant, Job, JobEvent
-from ...tasks import INDEX, TRANSFER
+from ...tasks import TRANSFER
 from ..deps import RANK, Principal, access_rank, audit, db_session, load_location, principal
 from ..errors import ApiError
 from ..out import job_out
+from .archives import _password, _remembered
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
@@ -39,30 +42,62 @@ def _load(s: Session, p: Principal, job_id: int, *, manage: bool = False) -> Job
     return job
 
 
+class RetryIn(BaseModel):
+    # For a job that was handed a password (an archive's): it is not kept, so it is given again.
+    password: str | None = Field(default=None, max_length=MAX_PASSWORD)
+    new_password: str | None = Field(default=None, max_length=MAX_PASSWORD)  # of the archive a conversion writes
+
+
 def _check_retry(s: Session, p: Principal, job: Job) -> None:
-    """A retry does the work again, so it needs the access starting it needs, now."""
+    """A retry does the work again, so it needs the access starting it needs, now. Every
+    kind of job DirHive has says what that is; a plugin's may say who can retry it."""
     if p.user.is_admin:
         return
-    params = job.params or {}
-
-    def need(location_id, level: str) -> None:
+    needs = jobqueue.access_needed(job.kind, job.params)
+    check = plugins.retry_check(job.kind)
+    if needs is None and check is None:
+        raise ApiError(403, "forbidden", "only an administrator can retry this job")
+    for location_id, level in needs or []:
         try:
-            load_location(s, p, int(location_id), level)
+            load_location(s, p, location_id, level)
         except ApiError as exc:
             raise ApiError(403, "forbidden", "you no longer have the access this job needs") from exc
+    if check is not None and not check(s, p.user, job):
+        raise ApiError(403, "forbidden", "only an administrator can retry this job")
 
-    if job.kind == INDEX:
-        need(params["location_id"], "write" if params.get("path") else "manage")
-    elif job.kind == TRANSFER:
-        source, target = int(params["source_location_id"]), int(params["target_location_id"])
-        need(source, "write" if params.get("op") == "move" or source == target else "read")
-        need(target, "write")
-    elif job.kind in (EXTRACT, SCAN, RESOLVE):
-        need(params["location_id"], "write")
-    else:
-        check = plugins.retry_check(job.kind)
-        if check is None or not check(s, p.user, job):
-            raise ApiError(403, "forbidden", "only an administrator can retry this job")
+
+def _passwords_again(request: Request, p: Principal, job: Job, body: RetryIn | None) -> dict[str, str]:
+    """What a retried job is handed in place of the passwords the first one had.
+
+    A password is removed when its job ends (jobsecrets): a retry without one opened an
+    encrypted archive with no password, or wrote the new one without, and failed. It is
+    taken from the request, or from what the caller unlocked the archive with a while ago;
+    with neither the answer says which is wanted.
+    """
+    params = job.params or {}
+    had, had_new = jobsecrets.PARAM in params, NEW_PARAM in params
+    if not had and not had_new:
+        return {}
+    password = _password(body.password if body else None)
+    path = params.get("path")
+    if had and password is None and isinstance(path, str) and job.location_id is not None:
+        password = _remembered(p, job.location_id, path)
+    new = _password(body.new_password if body else None)
+    kept = had and bool(params.get("same_password"))  # the conversion kept the archive's own
+    if had_new and new is None and kept:
+        new = password
+    missing = {**({"password": True} if had and password is None else {}),
+               **({"new_password": True} if had_new and new is None and not kept else {})}
+    if missing:
+        raise ApiError(409, "password_required",
+                       "this job was given a password, which is not kept: give it again", missing)
+    written = new if had_new else password if job.kind == ARCHIVE_CREATE else None
+    if written and params.get("format") == "zip" and not written.isascii():
+        raise ApiError(400, "bad_password", "a zip password can only use ASCII letters, digits and symbols; "
+                       "choose 7z for others")
+    settings = request.app.state.settings
+    return {**({jobsecrets.PARAM: jobsecrets.put(settings, password)} if had else {}),
+            **({NEW_PARAM: jobsecrets.put(settings, new)} if had_new else {})}
 
 
 @router.get("")
@@ -131,7 +166,7 @@ def cancel_job(job_id: int, request: Request, p: Principal = Depends(principal),
 
 
 @router.post("/{job_id}/retry", status_code=202)
-def retry_job(job_id: int, request: Request, p: Principal = Depends(principal),
+def retry_job(job_id: int, request: Request, body: RetryIn | None = None, p: Principal = Depends(principal),
               s: Session = Depends(db_session)):
     job = _load(s, p, job_id, manage=True)
     if job.state not in (jobqueue.FAILED, jobqueue.CANCELLED):
@@ -139,7 +174,7 @@ def retry_job(job_id: int, request: Request, p: Principal = Depends(principal),
     _check_retry(s, p, job)
     if job.concurrency_key and jobqueue.active_job(s, job.concurrency_key) is not None:
         raise ApiError(409, "job_running", "a job for the same target is already queued or running")
-    new = jobqueue.retry(s, job, p.user.id)
+    new = jobqueue.retry(s, job, p.user.id, _passwords_again(request, p, job, body))
     audit(request, s, "job.retry", p.user, target_type="job", target_id=job.id,
           details={"new_job_id": new.id})
     s.commit()

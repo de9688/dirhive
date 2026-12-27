@@ -90,7 +90,19 @@ def queue_index(s: Session, location_id: int, path: str, user_id: int | None) ->
                    created_by=user_id, concurrency_key=index_key(location_id))
 
 
-@register(INDEX)
+def _index_access(params: dict) -> list[tuple[int, str]]:
+    return [(int(params["location_id"]), "write" if params.get("path") else "manage")]
+
+
+def _transfer_access(params: dict) -> list[tuple[int, str]]:
+    source, target = int(params["source_location_id"]), int(params["target_location_id"])
+    return [(source, "write" if params.get("op") == "move" or source == target else "read"), (target, "write")]
+
+
+# Not held: an index run reads what is in the location into the index, which is the same
+# whoever asked for it, and the runs that follow a copy or an upload must not be left out
+# because their user has gone since.
+@register(INDEX, access=_index_access, held=False)
 def index_location(ctx: JobContext, params: dict) -> dict:
     location_id = int(params["location_id"])
     with ctx.sessions() as s:
@@ -217,7 +229,7 @@ def _index_write(ctx: JobContext, fn) -> None:
                     level="warning")
 
 
-@register(TRANSFER, resumable=True)
+@register(TRANSFER, resumable=True, access=_transfer_access)
 def transfer(ctx: JobContext, params: dict) -> dict:
     op = params["op"]
     if op not in ("copy", "move"):

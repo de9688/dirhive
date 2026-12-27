@@ -32,7 +32,7 @@ from .archives import (CONVERT_FORMATS, MAX_ENTRIES, _DIR_FD, _WRONG, ArchiveErr
                        _free_archive_name, _list_new, _needs_password, _Opened, _password_input, _run_extraction,
                        _sevenzip, _stem, _write_list, _wrong_password, check_opened, list_archive, put_back,
                        record_volumes_trashed, resolve, sevenzip_path, trash_volumes)
-from .jobs import JobContext, register
+from .jobs import JobContext, in_location, register
 from .paths import join, normalize
 from .storage.base import StorageError
 from .textmerge import created, failing, open_location
@@ -136,7 +136,7 @@ def _free_names(adapter, folder: str, stem: str, fmt: str, count: int) -> list[s
     raise StorageError(join(folder, stem), "no free name was found", code="already_exists", status=409)
 
 
-@register(ARCHIVE_CONVERT)
+@register(ARCHIVE_CONVERT, access=in_location)
 @failing
 def convert(ctx: JobContext, params: dict) -> dict:
     location, adapter = open_location(ctx, params)

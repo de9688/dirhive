@@ -23,9 +23,11 @@ So that you can judge what counts as a vulnerability:
   `.dirhive` folder (trash, temporary files) cannot be reached through the API, in any
   letter case. Locations cannot be inside one another. Reaching anything outside a
   location, or a location without access to it, is a vulnerability.
-- **Background jobs run with the access their user has now.** A retried job is checked
-  again like a new request, and a copy or move is shown only to users who can see both
-  locations.
+- **Background jobs run with the access their user has now.** A queued job is checked
+  again when a worker takes it and is not run if its starter has lost the access it needs
+  or their account was turned off (a job already running is not stopped, and index runs
+  are the location's own). A retried job is checked again like a new request, and a copy
+  or move is shown only to users who can see both locations.
 - **Access is checked per location**: read, write or manage, given by an administrator.
   Administrators are trusted with everything, including the server's folders they add as
   locations, and with the plugins they install.
@@ -45,9 +47,12 @@ So that you can judge what counts as a vulnerability:
   `Secure` cookie, with a CSRF token for every change. API tokens are stored as hashes
   too. A password set by an administrator ends the user's sessions and revokes their API
   tokens; changing your own password ends your other sessions, and your tokens stay until
-  you revoke them. Sign-in attempts are limited per user name and address, per address
-  and per user name, so that no single address can lock anyone out; every change is
-  written to the audit log.
+  you revoke them. An API token cannot change the password or two-step sign-in, see or
+  end sessions, or touch other tokens. Sign-in attempts are limited per user name and
+  address, per address and per user name, so that no single address can lock anyone out;
+  an IPv6 address counts as its /64 network. Where a signed-in user is asked for the
+  password or a code again, wrong answers are limited too. Every change is written to the
+  audit log.
 - **Two ways in without a session.** A share link gives the item shared and nothing else
   (for a link that collects files, not even a listing), and only while it is valid and
   its owner still has access; wrong share passwords are limited per link and address,

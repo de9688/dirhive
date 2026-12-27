@@ -112,6 +112,8 @@ def start_convert(location_id: int, body: ConvertIn, request: Request,
         params[jobsecrets.PARAM] = jobsecrets.put(settings, source)
     if new is not None:
         params[NEW_PARAM] = jobsecrets.put(settings, new)
+        if new == source:
+            params["same_password"] = True  # a retry asks for one password, not for two
     job = enqueue(s, ARCHIVE_CONVERT, params, location_id=location.id, created_by=p.user.id,
                   concurrency_key=archive_key(location.id, rel))
     audit(request, s, "file.archive_convert", p.user, target_type="path", target_id=f"{location.id}:{rel}",

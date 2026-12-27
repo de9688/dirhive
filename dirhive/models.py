@@ -384,12 +384,14 @@ class AuditEvent(Base):
     target_type: Mapped[str] = mapped_column(String(32), default="")
     target_id: Mapped[str] = mapped_column(String(255), default="")
     ip: Mapped[str] = mapped_column(String(64), default="")
+    # What limits count ``ip`` by (audit.source_of): itself, or the network of an IPv6 address.
+    source: Mapped[str] = mapped_column(String(64), default="")
     request_id: Mapped[str] = mapped_column(String(64), default="")
     details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
 
     __table_args__ = (
         Index("ix_audit_action_user", "action", "username", "created_at"),
-        Index("ix_audit_action_ip", "action", "ip", "created_at"),
+        Index("ix_audit_action_source", "action", "source", "created_at"),
     )
 
 

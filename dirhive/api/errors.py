@@ -14,6 +14,7 @@ import logging
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import DataError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..paths import PathError
@@ -77,6 +78,27 @@ def install(app: FastAPI) -> None:
         message = exc.detail if isinstance(exc.detail, str) else code.replace("_", " ")
         return error_response(request, exc.status_code, code, message,
                               headers=getattr(exc, "headers", None))
+
+    @app.exception_handler(OverflowError)
+    async def _too_large_a_number(request: Request, exc: OverflowError):
+        # An id of thirty digits passes as an integer, and SQLite then has no place for it.
+        log.info("a number in the request was too large (request %s): %s",
+                 getattr(request.state, "request_id", ""), exc)
+        return error_response(request, 422, "invalid_request", "a number in the request is too large")
+
+    @app.exception_handler(DataError)
+    async def _not_for_the_database(request: Request, exc: DataError):
+        # PostgreSQL says the same of such a number itself ("bigint out of range", 22003).
+        # With no SQLSTATE the driver would not send a value at all: text with a NUL
+        # character in it, which PostgreSQL cannot keep and nothing here has a use for.
+        state = getattr(exc.orig, "sqlstate", None)
+        if state not in ("22003", None):
+            raise exc  # anything else the database would not take is an error of ours
+        log.info("a value in the request was not one the database takes (request %s): %s",
+                 getattr(request.state, "request_id", ""), exc.orig)
+        return error_response(request, 422, "invalid_request",
+                              "a number in the request is too large" if state else
+                              "text in the request has a character that cannot be kept")
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(request: Request, exc: RequestValidationError):

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 DirHive contributors
+import dataclasses
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -253,6 +255,68 @@ def test_user_admin_and_lockout_protection(db, admin, client_for):
     assert frank.get("/api/audit").status_code == 403
     assert admin.patch(f"/api/users/{r.json()['id']}", json={"is_active": False}).status_code == 200
     assert frank.get("/api/auth/me").status_code == 401
+
+
+def test_an_api_token_is_not_the_account(db, client_for):
+    """A token is for a script. One that leaked could change the password (and try the
+    current one as often as it liked), see and sign out the user's browsers and revoke the
+    other tokens and WebDAV passwords: it was the whole account, and for good. What decides
+    who can sign in is done from a signed-in browser."""
+    add_user(db, "hana")
+    browser = client_for("hana")
+    made = browser.post("/api/auth/tokens", json={"name": "ci"}).json()
+    other = browser.post("/api/auth/tokens", json={"name": "backup"}).json()
+    dav = browser.post("/api/auth/tokens", json={"name": "laptop", "scope": "dav"}).json()
+    script = TestClient(browser.app, headers={"Authorization": f"Bearer {made['token']}"})
+    r = script.post("/api/auth/password", json={"current_password": PASSWORD, "new_password": "a brand new pw"})
+    assert r.status_code == 403 and r.json()["error"]["code"] == "forbidden"
+    session_id = browser.get("/api/auth/sessions").json()["items"][0]["id"]
+    assert script.get("/api/auth/sessions").status_code == 403
+    assert script.delete(f"/api/auth/sessions/{session_id}").status_code == 403
+    assert script.post("/api/auth/sessions/end-others").status_code == 403
+    assert browser.get("/api/auth/me").status_code == 200
+    # It knows of itself and of no other token...
+    assert [t["id"] for t in script.get("/api/auth/tokens").json()["items"]] == [made["id"]]
+    for theirs in (other, dav):
+        assert script.delete(f"/api/auth/tokens/{theirs['id']}").status_code == 404
+    assert len(browser.get("/api/auth/tokens").json()["items"]) == 3
+    # ... and can revoke itself, when the script is done with it.
+    assert script.delete(f"/api/auth/tokens/{made['id']}").status_code == 204
+    assert script.get("/api/auth/me").status_code == 401
+    client_for("hana")  # the password is what it was
+
+
+def test_odd_addresses_and_numbers_are_answered_not_errors_of_the_server(db, settings, admin, tmp_path):
+    """Each of these was answered 500, the pages to anyone: a page address with a NUL in
+    it or longer than a file name can be, and an id of thirty digits, which is an integer
+    but nothing either database has room for."""
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<html>the app</html>")
+    (web / "favicon.ico").write_bytes(b"icon")
+    with TestClient(create_app(dataclasses.replace(settings, web_dir=web), db)) as anon:
+        for page in ("/%00", "/a%00b", "/s/%00", "/" + "a" * 300, "/files/1/" + "/".join(["d" * 200] * 25)):
+            r = anon.get(page)
+            assert r.status_code == 200 and r.text == "<html>the app</html>", page
+        assert anon.get("/favicon.ico").content == b"icon"  # files beside the page are still served
+    big = 10 ** 30
+    for method, path in (("GET", f"/api/jobs/{big}"), ("POST", f"/api/jobs/{big}/retry"),
+                         ("DELETE", f"/api/auth/tokens/{big}"), ("DELETE", f"/api/auth/sessions/{big}"),
+                         ("GET", f"/api/jobs?before_id={big}"), ("GET", f"/api/jobs?location_id={big}"),
+                         ("GET", f"/api/locations/{big}"), ("GET", f"/api/users/{big}"),
+                         ("PUT", f"/api/users/1/grants/{big}")):
+        r = admin.request(method, path, json={"level": "read"} if method == "PUT" else None)
+        assert r.status_code == 422 and r.json()["error"]["code"] == "invalid_request", (method, path, r.text)
+    # Text with a NUL character in it is nothing PostgreSQL keeps: refused there, and no
+    # more than odd text for SQLite. Signing in with such a name is open to anyone.
+    nul = "a\x00b"
+    refused = 422 if db.dialect == "postgresql" else None
+    with TestClient(admin.app) as anon:
+        r = anon.post("/api/auth/login", json={"username": nul, "password": PASSWORD})
+        assert r.status_code == (refused or 401)
+    assert admin.post("/api/auth/tokens", json={"name": nul}).status_code == (refused or 201)
+    assert admin.get("/api/audit", params={"username": nul}).status_code == (refused or 200)
+    assert admin.get("/api/auth/me").status_code == 200
 
 
 def test_password_change_signs_out_other_sessions(db, client_for):

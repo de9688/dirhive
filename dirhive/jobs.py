@@ -28,7 +28,7 @@ from sqlalchemy import false, func, literal, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from .models import Job, JobEvent
+from .models import Job, JobEvent, Location, User
 from .types import UTCDateTime, utcnow
 
 log = logging.getLogger("dirhive.jobs")
@@ -48,22 +48,46 @@ class JobInterrupted(Exception):
     """Raised inside a handler when the worker stops or lost the lease; the job is queued again."""
 
 
+class JobRefused(Exception):
+    """The job's starter may not do any more what the job does; it fails without running."""
+
+
 Handler = Callable[["JobContext", dict], dict | None]
+Access = Callable[[dict], list[tuple[int, str]]]
 _HANDLERS: dict[str, Handler] = {}
 _RESUMABLE: set[str] = set()
+_ACCESS: dict[str, Access] = {}
+_NOT_HELD: set[str] = set()
+_LEVELS = {"read": 1, "write": 2, "manage": 3}
 
 
-def register(kind: str, *, resumable: bool = False) -> Callable[[Handler], Handler]:
+def in_location(params: dict) -> list[tuple[int, str]]:
+    """The access most jobs need: to write in the location they work in."""
+    return [(int(params["location_id"]), "write")]
+
+
+def register(kind: str, *, resumable: bool = False, access: Access | None = None,
+             held: bool = True) -> Callable[[Handler], Handler]:
     """Register a handler for a job kind. Plugins will use this too.
 
     A resumable handler saves checkpoints (``ctx.checkpoint``); a retry of its job starts
     from the last one instead of from scratch.
+
+    ``access`` tells from a job's parameters what starting it needs: a (location id, level)
+    for every location it works in. Whoever started the job must still have that when it
+    begins to run, and whoever retries it must have it then (see ``refusal``); a kind that
+    does not say is retried by administrators only. ``held=False``: the job runs whatever
+    has become of its starter.
     """
 
     def decorate(fn: Handler) -> Handler:
         _HANDLERS[kind] = fn
         if resumable:
             _RESUMABLE.add(kind)
+        if access is not None:
+            _ACCESS[kind] = access
+        if not held:
+            _NOT_HELD.add(kind)
         return fn
 
     return decorate
@@ -72,6 +96,50 @@ def register(kind: str, *, resumable: bool = False) -> Callable[[Handler], Handl
 def unregister(kind: str) -> None:
     _HANDLERS.pop(kind, None)
     _RESUMABLE.discard(kind)
+    _ACCESS.pop(kind, None)
+    _NOT_HELD.discard(kind)
+
+
+def access_needed(kind: str, params: dict | None) -> list[tuple[int, str]] | None:
+    """What a job of ``kind`` with these parameters needs: (location id, level) pairs, or
+    None when its kind does not say (a plugin's) or the parameters are not what it expects."""
+    registered_handlers()
+    tell = _ACCESS.get(kind)
+    if tell is None:
+        return None
+    try:
+        return tell(params or {})
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def refusal(session: Session, job: Job) -> str | None:
+    """Why ``job`` may not run now, or None.
+
+    A job runs with the access its starter has when it runs, not the access they had when
+    it was queued: between the two an administrator may have taken a location away from
+    them or turned their account off, and the copy or extraction they left waiting would
+    be done all the same. Jobs nobody started (a scheduled index run) are the server's own.
+    """
+    from .shares import owner_rank
+
+    if job.created_by is None or job.kind in _NOT_HELD:
+        return None
+    user = session.get(User, job.created_by)
+    if user is None or not user.is_active:
+        return "the account that started this job has been turned off"
+    if user.is_admin:
+        return None
+    needs = access_needed(job.kind, job.params)
+    if needs is None:  # a plugin's: at least the location it was started in must still be theirs to see
+        needs = [(job.location_id, "read")] if job.location_id is not None else []
+    for location_id, level in needs:
+        location = session.get(Location, location_id)
+        if location is None:
+            continue  # the job says so itself
+        if not location.enabled or owner_rank(session, user, location_id) < _LEVELS[level]:
+            return f"{user.username}, who started this job, no longer has {level} access to {location.name}"
+    return None
 
 
 def registered_handlers() -> dict[str, Handler]:
@@ -139,13 +207,15 @@ def request_cancel(session: Session, job: Job) -> Job:
     return job
 
 
-def retry(session: Session, job: Job, created_by: int | None) -> Job:
-    """Queue a fresh copy of a failed or cancelled job."""
+def retry(session: Session, job: Job, created_by: int | None, secrets: dict[str, str] | None = None) -> Job:
+    """Queue a fresh copy of a failed or cancelled job. ``secrets``: what it was handed under
+    "secret" and "new_secret" (see jobsecrets), kept anew, when it had them."""
     if job.state not in (FAILED, CANCELLED):
         raise ValueError("only failed or cancelled jobs can be retried")
     params = dict(job.params or {})
     params.pop("secret", None)  # removed when the job ended; it is asked for again
     params.pop("new_secret", None)
+    params.update(secrets or {})
     new = enqueue(session, job.kind, params, location_id=job.location_id,
                   created_by=created_by, concurrency_key=job.concurrency_key,
                   priority=job.priority, max_attempts=job.max_attempts)
@@ -194,8 +264,10 @@ class Queue:
         self.sessions = sessions
         self.lease = timedelta(seconds=lease_seconds)
 
-    def claim(self, worker_id: str, kinds: Iterable[str], skip: Iterable[int] = ()) -> Job | None:
-        """Start the most urgent queued job of one of ``kinds``, or return None.
+    def claim(self, worker_id: str, kinds: Iterable[str], skip: Iterable[int] = (),
+              only: int | None = None) -> Job | None:
+        """Start the most urgent queued job of one of ``kinds``, or return None. With
+        ``only``, that job and no other.
 
         Workers call this every second, so finding nothing costs one read: the UPDATE runs only
         when there is a job to take (on SQLite even an UPDATE that matches nothing takes the
@@ -224,6 +296,7 @@ class Queue:
                 cand.c.cancel_requested == false(),
                 or_(cand.c.concurrency_key.is_(None), ~key_busy),
                 *([cand.c.id.notin_(skip)] if skip else []),
+                *([cand.c.id == only] if only is not None else []),
             )
             .order_by(cand.c.priority.desc(), cand.c.id)
             .limit(1)
@@ -591,6 +664,41 @@ class Worker:
             heartbeat_stop.set()
             beat.join(timeout=10)
 
+    def run_one(self, job_id: int, timeout: float = float("inf")) -> str:
+        """Run this job here, unless a worker has it or takes it first: then wait for that
+        worker. Returns the state it ended in. For the command line, which is to do the one
+        job it queued: what else is waiting was queued by users for the worker, and done
+        here it would be done as whoever runs the command, often root."""
+        deadline = time.monotonic() + timeout
+        heartbeat_stop = threading.Event()
+        beat = threading.Thread(target=self._heartbeat_loop, args=(heartbeat_stop,),
+                                name="dirhive-heartbeat", daemon=True)
+        beat.start()
+        try:
+            while True:
+                self.queue.reap()
+                job = self.queue.claim(self.worker_id, list(self.limits), only=job_id)
+                if job is not None:
+                    ctx = JobContext(self, job)
+                    with self._lock:
+                        self._running[job.id] = (threading.current_thread(), ctx)
+                    try:
+                        self._execute(ctx)
+                    finally:
+                        with self._lock:
+                            self._running.pop(job.id, None)
+                with self.sessions() as s:
+                    state = s.scalar(select(Job.state).where(Job.id == job_id))
+                if state is None or state in FINISHED:
+                    return state or "unknown"
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"job {job_id} had not ended when the time ran out")
+                if job is None:
+                    time.sleep(self.poll_seconds)  # a worker has it, or what it waits for
+        finally:
+            heartbeat_stop.set()
+            beat.join(timeout=10)
+
     def join(self, timeout: float = 30.0) -> bool:
         """Wait for running jobs to end. Returns True when none are left."""
         deadline = time.monotonic() + timeout
@@ -672,7 +780,14 @@ class Worker:
         try:
             try:
                 ctx.check()
+                with self.sessions() as s:
+                    job = s.get(Job, ctx.job_id)
+                    refused = refusal(s, job) if job is not None else None
+                if refused:
+                    raise JobRefused(refused)
                 result = self.handlers[ctx.kind](ctx, ctx.params)
+            except JobRefused as exc:
+                q.finish(ctx.job_id, me, FAILED, error=f"not run: {exc}")
             except JobCancelled:
                 q.finish(ctx.job_id, me, CANCELLED)
             except JobInterrupted as exc:
