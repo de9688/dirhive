@@ -52,6 +52,39 @@ upgrades the database).
   and changes nothing (`accept_empty`, or `dirhive index --accept-empty`, for a folder
   that really is new and empty), and the trash list is kept.
 
+### Fixes: share links
+
+- A download limit could be passed with a `Range` header: only requests that began with
+  `bytes=0-` counted, so one that is not followed (`Range: x`, and the whole file is sent),
+  the last bytes (`bytes=-999999999`) or all but the first byte (`bytes=1-`) were free, as
+  often as anyone liked. What counts is what is sent: all of a file, or a part from its
+  first byte. A later part is free only for the address that began a download of that file
+  within the last day.
+- A link that collects files had no limit on their number (empty files took none of its
+  space), no limit at all unless one was set, and several uploads begun at the same moment
+  each found the room that only one of them had. New links take 1,000 files and 10 GB
+  unless told otherwise (`max_uploads`, `upload_limit_mb`; existing links keep what they
+  had), files are counted when they begin, and uploads of one link begin one at a time.
+- The same links told what is in their folder: the answer to an upload gave the name the
+  file would be kept under, `four (2).TXT` when there is a `four.TXT`, before a byte was
+  sent. The answers give the name as it was sent. Errors answered to someone who has only
+  a link no longer carry the path in the location either (`a/b/missing.bin` for a link
+  of `a/b`), which told where the shared folder is.
+- A link whose file or folder was deleted came back for whatever was put at the same path
+  later: a new folder of that name, or another one renamed to it, was shared by the old
+  link without anyone saying so. A link now is of what it was made for: when that goes to
+  the trash, is deleted, moves to another location or is found gone by an index run, the
+  link shares nothing from then on (`problem` `removed`, `lost_at`). Restoring it from the
+  trash brings the link back, a file put in the place of a shared file within a minute is
+  its new version, and the owner can make the link share what is at its path now
+  (`relink`, also a button where links are edited). Links whose item is not in the index
+  when the database is brought up to date are marked the same way.
+- The names of files uploaded through a link went into notifications as they were: in a
+  webhook of the Slack format, a name could call everybody (`<!channel>`) or be a link
+  with other words, and a name with line breaks wrote lines of the message. Names, notes,
+  paths and errors are one line each, and in the Slack format they are text and nothing
+  else.
+
 ### Fixes: requests and jobs that could hang or take the server down
 
 - A regular expression in a text job (`replace`, `filter` or `check`) that never finished

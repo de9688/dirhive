@@ -699,9 +699,10 @@ def _take_away(call: Call, location: Location, adapter, rel: str, info: EntryInf
             return False
         info = _stat(adapter, rel)
     trash_path = adapter.move_to_trash(rel)
-    size, files, _ = index_ops.record_removed(call.s, location.id, rel)
+    now = utcnow()  # also of the share links that lose it: restoring finds them by it
+    size, files, _ = index_ops.record_removed(call.s, location.id, rel, when=now)
     call.s.add(TrashItem(location_id=location.id, original_path=rel, trash_path=trash_path, kind=info.kind,
-                         size=size, files=files, deleted_by=user_id, deleted_at=utcnow()))
+                         size=size, files=files, deleted_by=user_id, deleted_at=now))
     call.s.commit()
     events.emit("file.removed", location_id=location.id, path=rel, user_id=user_id, trashed=True)
     return True

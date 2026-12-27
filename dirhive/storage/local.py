@@ -689,9 +689,10 @@ class LocalStorage(StorageAdapter):
 
     # -- resumable uploads ---------------------------------------------------------
 
-    def create_temp(self, path: str, *, overwrite: bool = False) -> str:
+    def create_temp(self, path: str, *, overwrite: bool = False, check: bool = True) -> str:
         with self._parent(path) as (pfd, name, rel):
-            _check_target(pfd, name, rel, overwrite)
+            if check:
+                _check_target(pfd, name, rel, overwrite)
             temp = new_temp_name()
             try:
                 os.close(os.open(temp, _CREATE, 0o644, dir_fd=pfd))

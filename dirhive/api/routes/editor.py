@@ -118,10 +118,13 @@ def save_text(location_id: int, body: EditSave, request: Request,
         if current is not None and body.keep_previous and current.size > 0:
             # The old version goes to the trash just before the new one takes its place.
             trash_path = adapter.move_to_trash(rel)
-            size, files, _ = index_ops.record_removed(s, location.id, rel)
+            # The file's share links are lost with it, until the new version is in its place
+            # (or, if that fails, the old one is restored: found by this time).
+            now = utcnow()
+            size, files, _ = index_ops.record_removed(s, location.id, rel, when=now)
             item = TrashItem(location_id=location.id, original_path=rel, trash_path=trash_path, kind="file",
                              size=size or current.size, files=files or 1, deleted_by=p.user.id,
-                             deleted_at=utcnow())
+                             deleted_at=now)
             s.add(item)
             s.commit()
             trash_id = item.id

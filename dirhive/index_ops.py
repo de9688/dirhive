@@ -11,14 +11,14 @@ catches up.
 from __future__ import annotations
 
 import os
+from datetime import datetime
 
 from sqlalchemy import Text, and_, delete, func, literal, or_, select, update
 from sqlalchemy.orm import Session
 
-from . import bookmarks
+from . import bookmarks, shares
 from .indexer import _i64, remove_below
 from .models import Entry
-from .shares import follow_move
 from .storage.base import EntryInfo
 from .types import utcnow
 
@@ -79,6 +79,13 @@ def _subtree(location_id: int, path: str, *, include_self: bool = True):
 
 def record_created(s: Session, location_id: int, info: EntryInfo) -> Entry | None:
     """A new file or folder appeared at ``info.path`` (or a file was replaced)."""
+    entry = _created(s, location_id, info)
+    if entry is not None and info.kind == "file":
+        shares.file_took_place(s, location_id, info.path, utcnow())
+    return entry
+
+
+def _created(s: Session, location_id: int, info: EntryInfo) -> Entry | None:
     existing = get_entry(s, location_id, info.path)
     if existing is not None and (existing.kind == "dir") != (info.kind == "dir"):
         record_removed(s, location_id, info.path)
@@ -108,10 +115,23 @@ def record_created(s: Session, location_id: int, info: EntryInfo) -> Entry | Non
     return entry
 
 
-def record_removed(s: Session, location_id: int, path: str) -> tuple[int, int, int]:
+def record_removed(s: Session, location_id: int, path: str, *, when: datetime | None = None,
+                   replaced: bool = False) -> tuple[int, int, int]:
     """``path`` (and everything under it) is gone. Returns what it had counted for. Under a
     folder of many entries the rows go a part at a time, each committed with whatever the
-    session had changed before."""
+    session had changed before.
+
+    Share links of it, and of what was in it, have nothing to share from now on
+    (dirhive.shares.lose). ``when`` is the time that is written down for this: for what
+    goes to the trash, give the trash item's ``deleted_at``, and restoring it brings the
+    links back. With ``replaced``, the file at ``path`` made way for its new version, which
+    is there already but comes into the index later (with an index run): its links stay."""
+    if not replaced:
+        shares.lose(s, location_id, path, when or utcnow())
+    return _removed(s, location_id, path)
+
+
+def _removed(s: Session, location_id: int, path: str) -> tuple[int, int, int]:
     entry = get_entry(s, location_id, path)
     if entry is None:
         return 0, 0, 0
@@ -127,14 +147,19 @@ def record_removed(s: Session, location_id: int, path: str) -> tuple[int, int, i
 def record_moved(s: Session, location_id: int, src: str, info: EntryInfo) -> Entry | None:
     """``src`` was renamed or moved to ``info.path``; its subtree keeps its rows and ids."""
     dst = info.path
-    follow_move(s, location_id, src, dst)  # it moved on disk, whatever the index knew
+    now = utcnow()
+    if src != dst:
+        # What the index still had at the destination is not what arrives there: its links
+        # are not handed on to it (before the links of what moves get this path).
+        shares.lose(s, location_id, dst, now)
+    shares.follow_move(s, location_id, src, dst)  # it moved on disk, whatever the index knew
     bookmarks.follow_move(s, location_id, src, dst)
     entry = get_entry(s, location_id, src)
     new_parent = get_entry(s, location_id, parent_of(dst))
     if entry is None or new_parent is None or new_parent.kind != "dir":
-        record_removed(s, location_id, src)
+        _removed(s, location_id, src)
         return record_created(s, location_id, info) if new_parent is not None else None
-    record_removed(s, location_id, dst)  # a stale row at the destination, if the index was behind
+    _removed(s, location_id, dst)  # a stale row at the destination, if the index was behind
     totals = totals_of(entry)
     adjust_ancestors(s, location_id, src, *(-t for t in totals))
     if entry.kind == "dir":
@@ -152,5 +177,7 @@ def record_moved(s: Session, location_id: int, src: str, info: EntryInfo) -> Ent
         .execution_options(synchronize_session=False)
     )
     adjust_ancestors(s, location_id, dst, *totals)
+    if info.kind == "file":  # a file moved over a shared file (a program saving it) is its new version
+        shares.file_took_place(s, location_id, dst, now)
     s.expire_all()
     return s.get(Entry, entry.id)

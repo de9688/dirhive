@@ -249,8 +249,9 @@ class StorageAdapter(ABC):
     # -- resumable uploads: a hidden temporary file next to the target -----------------
 
     @abstractmethod
-    def create_temp(self, path: str, *, overwrite: bool = False) -> str:
-        """Create an empty temporary file for ``path`` and return its name."""
+    def create_temp(self, path: str, *, overwrite: bool = False, check: bool = True) -> str:
+        """Create an empty temporary file for ``path`` and return its name. With ``check``
+        false, what is at ``path`` now is not looked at; commit_temp() looks when it is time."""
 
     @abstractmethod
     def temp_size(self, path: str, temp: str) -> int: ...

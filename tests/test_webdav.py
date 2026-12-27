@@ -343,6 +343,56 @@ def test_copy_and_move(db, env, tree, tmp_path):
         assert moved.details == {"to": "a2", "to_location_id": other, "via": "webdav"}
 
 
+def test_share_links_over_webdav_stay_with_a_saved_file_and_leave_a_replaced_folder(db, env, tree, tmp_path):
+    """Programs save a file in several ways: over it, by deleting it and writing it again,
+    or by writing another file and renaming that to its name. The file's share link is the
+    link of the new version each time. A folder that takes the name of a shared folder is
+    another folder, however it comes there."""
+    dav, admin, loc = env.dav, env.admin, env.loc
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+    other = admin.post("/api/locations", json={"name": "other", "root": str(other_root)}).json()["id"]
+    admin.post(f"/api/locations/{other}/index")
+    Worker(db, env.app.state.settings).run_until_idle()
+
+    def to(path, **headers):
+        return {"Destination": f"http://testserver/dav/{path}", **headers}
+
+    def made(path):
+        r = admin.post(f"/api/locations/{loc}/shares", json={"path": path})
+        assert r.status_code == 201, r.text
+        return r.json()
+
+    def problem(link):
+        return next(i["problem"] for i in admin.get("/api/shares").json()["items"] if i["id"] == link["id"])
+
+    visitor = TestClient(env.app)
+    file, folder, moved = made("top.txt"), made("d"), made("a/b")
+    get = f"/api/s/{file['token']}/download"
+
+    assert dav.put("/dav/media/top.txt", content=b"saved over it").status_code == 204
+    assert visitor.get(get).content == b"saved over it"
+    assert dav.delete("/dav/media/top.txt").status_code == 204
+    assert problem(file) == "removed" and visitor.get(get).status_code == 404
+    assert dav.put("/dav/media/top.txt", content=b"deleted and written again").status_code == 201
+    assert problem(file) is None and visitor.get(get).content == b"deleted and written again"
+    assert dav.put("/dav/media/top.txt.tmp", content=b"written beside it and renamed").status_code == 201
+    assert dav.request("MOVE", "/dav/media/top.txt.tmp", headers=to("media/top.txt")).status_code == 204
+    assert problem(file) is None and visitor.get(get).content == b"written beside it and renamed"
+
+    # A folder renamed to where the shared folder is: what was shared is in the trash.
+    assert dav.request("MKCOL", "/dav/media/private").status_code == 201
+    assert dav.put("/dav/media/private/payroll.txt", content=b"secret").status_code == 201
+    assert dav.request("MOVE", "/dav/media/private", headers=to("media/d")).status_code == 204
+    assert problem(folder) == "removed" and visitor.get(f"/api/s/{folder['token']}").status_code == 404
+    assert visitor.get(f"/api/s/{folder['token']}/download", params={"path": "payroll.txt"}).status_code == 404
+    # Moved to another location: lost here, and not found again by a folder of its name.
+    assert dav.request("MOVE", "/dav/media/a/b", headers=to("other/b")).status_code == 201
+    assert problem(moved) == "removed"
+    assert dav.request("MKCOL", "/dav/media/a/b").status_code == 201
+    assert problem(moved) == "removed" and visitor.get(f"/api/s/{moved['token']}").status_code == 404
+
+
 def test_move_between_disks_deletes_only_what_was_copied(db, env, tree, tmp_path, monkeypatch):
     dav, loc = env.dav, env.loc
     other_root = tmp_path / "other"

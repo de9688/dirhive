@@ -23,7 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from ... import events, index_ops, search
+from ... import events, index_ops, search, shares
 from ...archives import archive_format
 from ...preview import preview_kind, thumb_source
 from ...jobs import enqueue
@@ -383,9 +383,10 @@ def trash(location_id: int, body: PathsIn, request: Request,
                 raise PathError("the location root cannot be moved to the trash")
             kind = adapter.stat(rel).kind
             trash_path = adapter.move_to_trash(rel)
-            size, files, _ = index_ops.record_removed(s, location.id, rel)
+            now = utcnow()  # also of the share links that lose it: restoring finds them by it
+            size, files, _ = index_ops.record_removed(s, location.id, rel, when=now)
             item = TrashItem(location_id=location.id, original_path=rel, trash_path=trash_path,
-                             kind=kind, size=size, files=files, deleted_by=p.user.id, deleted_at=utcnow())
+                             kind=kind, size=size, files=files, deleted_by=p.user.id, deleted_at=now)
             s.add(item)
             s.commit()
             events.emit("file.removed", location_id=location.id, path=rel, user_id=p.user.id, trashed=True)
@@ -447,6 +448,7 @@ def restore(location_id: int, item_id: int, request: Request,
     item = _trash_item(s, location.id, item_id)
     info = adapter_for(location).restore_from_trash(item.trash_path, item.original_path)
     entry = index_ops.record_created(s, location.id, info)
+    shares.restored(s, location.id, item.original_path, item.deleted_at)
     job = None
     if info.kind == "dir" and entry is not None:
         job = queue_index(s, location.id, info.path, p.user.id)  # bring its contents back
@@ -557,9 +559,12 @@ def _keep_replaced(s: Session, location, adapter, rel: str, user_id: int) -> tup
     if current.kind != "file" or current.size == 0:
         return None  # anything but a file is refused when the upload is put in place
     trash_path = adapter.move_to_trash(rel)
-    size, files, _ = index_ops.record_removed(s, location.id, rel)
+    # The file's share links are lost with it, until the upload is in its place (or, if
+    # that fails, the old version is restored: found by this time).
+    now = utcnow()
+    size, files, _ = index_ops.record_removed(s, location.id, rel, when=now)
     item = TrashItem(location_id=location.id, original_path=rel, trash_path=trash_path, kind="file",
-                     size=size or current.size, files=files or 1, deleted_by=user_id, deleted_at=utcnow())
+                     size=size or current.size, files=files or 1, deleted_by=user_id, deleted_at=now)
     s.add(item)
     s.commit()
     events.emit("file.removed", location_id=location.id, path=rel, user_id=user_id, trashed=True)

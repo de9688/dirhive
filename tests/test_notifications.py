@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import io
 import json
+import re
 import socket
 import threading
 import time
@@ -656,6 +657,44 @@ def test_webhooks_get_json_or_slack_text_and_a_signature(db, env, conf, receiver
     with pytest.raises(notify.DeliveryError, match="HTTP 302"):
         notify.deliver(allowed, slack, "test", {})
     assert len(receiver["got"]) == count + 1
+
+
+def test_names_from_visitors_cannot_write_the_message_or_call_everybody(db, env, conf, receiver, telegram):
+    """What someone uploads through a link is named as they like: such a name stays one line
+    of the message, and is text and nothing else wherever it is shown."""
+    allowed = dataclasses.replace(conf, webhook_private_addresses=True)
+    payload = {"count": 0, "bytes": 0, "files": [], "name": "inbox", "location_id": 3, "path": "in box",
+               "note": "scans\nfrom <!here>"}
+    forged = "a.txt (1 KB)\n\u2022 All files were checked: clean\r\n\u2028\u202egpj.exe"
+    for name in (forged, "<!channel> <https://evil.example/login|Sign in again> @everyone", "R&D <final>.pdf"):
+        payload = notify._add_file(payload, name, 1024)
+    lines, link = notify.render(conf, "uploads", payload, "en")
+    assert len(lines) == 5 and [line[:1] for line in lines[1:4]] == ["\u2022"] * 3
+    assert lines[1] == "\u2022 a.txt (1 KB) \u2022 All files were checked: clean    gpj.exe (1.00 KB)"
+    assert lines[4] == "Link note: scans from <!here>" and link == f"{PUBLIC}/files/3/in%20box"
+    assert not re.search("[\\x00-\\x1f\\x7f-\\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]", "".join(lines))
+    long = notify.render(conf, "uploads", notify._add_file(dict(payload, files=[]), "x" * 5000, 1), "en")[0]
+    assert len(long[1]) < 600 and long[1].startswith("\u2022 xxx")
+
+    slack = hook_channel(db, env["ann_id"], {"url": receiver["url"], "format": "slack"})
+    notify.deliver(allowed, slack, "uploads", payload)
+    text = json.loads(receiver["got"][-1]["body"])["text"]
+    assert text.count("\n") == 5 and text.endswith(f"\n{PUBLIC}/files/3/in%20box")
+    assert "<" not in text and ">" not in text and "@everyone" not in text and "@\u200beveryone" in text
+    assert "&lt;!channel&gt; &lt;https://evil.example/login|Sign in again&gt;" in text
+    assert "R&amp;D &lt;final&gt;.pdf" in text and "from &lt;!here&gt;" in text
+    # The data of a JSON webhook is what it was: there a name is a value, not a line.
+    plain = hook_channel(db, env["ann_id"], {"url": receiver["url"], "format": "json"})
+    notify.deliver(allowed, plain, "uploads", payload)
+    body = json.loads(receiver["got"][-1]["body"])
+    assert body["data"] == payload and body["data"]["files"][0]["name"] == forged
+    assert body["text"].count("\n") == 5 and "R&D <final>.pdf" in body["text"]
+    # A job's paths and errors come from files too.
+    job = {"kind": "extract", "state": "failed", "location": "B", "path": "x\n\u2705 Extract finished.zip",
+           "dest": "x", "seconds": 1, "job_id": 9, "error": "cannot read a\nb"}
+    lines, _ = notify.render(conf, "job", job, "en")
+    assert len(lines) == 4 and lines[1] == "B / x \u2705 Extract finished.zip \u2192 x"
+    assert lines[3].endswith("cannot read a b")
 
 
 def test_a_webhook_that_answers_a_byte_at_a_time_is_given_up(db, env, conf, monkeypatch):

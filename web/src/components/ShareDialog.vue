@@ -33,8 +33,15 @@ const expiry = ref<Expiry>(props.share ? (props.share.expires_at ? 'date' : 'nev
 const date = ref(props.share?.expires_at ? props.share.expires_at.slice(0, 10) : '')
 const withPassword = ref(props.share?.has_password ?? false)
 const password = ref('')
+// What the server gives a link that collects files when it is made without limits: shown,
+// so that taking a limit away is something its maker does.
+const DEFAULT_LIMIT_MB = 10240
+const DEFAULT_MAX_UPLOADS = 1000
 const maxDownloads = ref<number | ''>(props.share?.max_downloads ?? '')
-const limitMb = ref<number | ''>(props.share?.upload_limit_bytes ? Math.round(props.share.upload_limit_bytes / 1048576) : '')
+const limitMb = ref<number | ''>(props.share
+  ? (props.share.upload_limit_bytes ? Math.round(props.share.upload_limit_bytes / 1048576) : '')
+  : DEFAULT_LIMIT_MB)
+const maxUploads = ref<number | ''>(props.share ? (props.share.max_uploads ?? '') : DEFAULT_MAX_UPLOADS)
 const note = ref(props.share?.note ?? '')
 const error = ref('')
 const busy = ref(false)
@@ -78,7 +85,10 @@ async function submit() {
   try {
     const limits = kind.value === 'download'
       ? { max_downloads: maxDownloads.value === '' ? null : Number(maxDownloads.value) }
-      : { upload_limit_mb: limitMb.value === '' ? null : Number(limitMb.value) }
+      : {
+          upload_limit_mb: limitMb.value === '' ? null : Number(limitMb.value),
+          max_uploads: maxUploads.value === '' ? null : Number(maxUploads.value),
+        }
     if (props.share) {
       const body: Record<string, unknown> = { expires_at: expiresAt(), note: note.value, ...limits }
       if (!withPassword.value && props.share.has_password) body.password = null
@@ -97,6 +107,22 @@ async function submit() {
     emit('changed')
     await loadExisting()
     await copy(made.value)
+  } catch (e) {
+    error.value = errorText(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+/** What the link shared went away: share what is at its path now instead. */
+async function relink() {
+  if (!props.share) return
+  busy.value = true
+  try {
+    await api.patch(`/shares/${props.share.id}`, { relink: true })
+    notify(t('share.relinked'), 'success')
+    emit('changed')
+    emit('close')
   } catch (e) {
     error.value = errorText(e)
   } finally {
@@ -155,6 +181,11 @@ onMounted(loadExisting)
         <span v-if="made.has_password" class="hint">{{ t('share.passwordSeparately') }}</span>
       </div>
 
+      <div v-if="share?.problem === 'removed'" class="notice warn stack" style="gap: 8px; margin-bottom: 0">
+        <span>{{ t('share.removedHint', { when: share.lost_at ? formatDate(share.lost_at) : '' }) }}</span>
+        <div><button class="btn btn-sm" type="button" :disabled="busy" @click="relink">{{ t('share.relink') }}</button></div>
+      </div>
+
       <form id="share-form" class="stack" @submit.prevent="submit">
         <div v-if="!editing && isDir" class="field">
           <span class="label">{{ t('share.what') }}</span>
@@ -183,6 +214,11 @@ onMounted(loadExisting)
             <label for="share-limit">{{ t('share.uploadLimit') }}</label>
             <input id="share-limit" v-model="limitMb" class="input" type="number" min="1" :placeholder="t('share.unlimited')" />
             <span class="hint">{{ t('share.uploadLimitHint') }}</span>
+          </div>
+          <div v-if="kind === 'upload'" class="field">
+            <label for="share-files">{{ t('share.maxUploads') }}</label>
+            <input id="share-files" v-model="maxUploads" class="input" type="number" min="1" max="1000000" :placeholder="t('share.unlimited')" />
+            <span class="hint">{{ t('share.maxUploadsHint') }}</span>
           </div>
         </div>
         <label class="check"><input v-model="withPassword" type="checkbox" />{{ t('share.needPassword') }}</label>
