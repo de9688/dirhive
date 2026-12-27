@@ -270,6 +270,13 @@ class StorageAdapter(ABC):
     @abstractmethod
     def discard_temp(self, path: str, temp: str) -> None: ...
 
+    def sweep_temp(self, path: str, before: float, keep: Iterable[str] = ()) -> list[str]:
+        """Removes from the folder ``path`` DirHive's own temporary files and folders (see
+        paths.is_temp_name) that nothing has changed since the time ``before`` and that are
+        not named in ``keep``: the names removed. They are what a job or an upload leaves
+        when its process is killed; no listing shows them, so nobody else could remove them."""
+        return []
+
     # Staging folders: a hidden folder (with a temporary name) inside ``folder``, filled by
     # a helper process through the returned fd, cleaned, then renamed into place.
 

@@ -9,6 +9,9 @@
 - Thumbnails not shown for ``DIRHIVE_THUMBNAIL_DAYS`` days, and those of deleted
   locations, are deleted.
 - Notifications sent or given up on more than two weeks ago are deleted.
+- Passwords kept for jobs (see jobsecrets) that no queued or running job names are removed,
+  and what killed jobs left in the data folder's ``tmp`` folder a day ago or longer. (What
+  they left inside a location is removed by its next full index run: see indexer.)
 - Audit events older than ``DIRHIVE_AUDIT_DAYS`` days are deleted (0, the default, keeps
   them all).
 """
@@ -17,15 +20,19 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
+import shutil
+import stat
 import time
 from datetime import timedelta
+from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from . import audit
-from .indexer import another_folder
-from .models import Location, TrashItem, UploadSession
+from .indexer import another_folder, leftovers_before
+from .models import Job, Location, TrashItem, UploadSession
 from .paths import PathError
 from .storage import adapter_for
 from .storage.base import StorageError
@@ -43,14 +50,48 @@ def run(sessions: sessionmaker[Session], settings) -> dict:
         "uploads_expired": expire_uploads(sessions, settings.upload_expire_hours),
         "thumbnails_purged": purge_thumbnails(sessions, settings),
         "notifications_purged": _purge_notifications(sessions),
-        "secrets_removed": _sweep_secrets(settings),
+        "secrets_removed": _sweep_secrets(sessions, settings),
+        "temp_removed": _sweep_work_folder(sessions, settings),
         "audit_purged": audit.purge(sessions, settings.audit_days),
     }
 
 
-def _sweep_secrets(settings) -> int:
+def _sweep_secrets(sessions: sessionmaker[Session], settings) -> int:
+    """A job's password is removed when the job ends; one whose job never ran (cancelled
+    while it waited) or ended without saying so is removed here."""
     from . import jobsecrets
-    return jobsecrets.sweep(settings)
+
+    in_use: set[str] = set()
+    with sessions() as s:
+        for params in s.scalars(select(Job.params).where(Job.state.in_(("queued", "running")))):
+            in_use.update(v for v in (params or {}).values() if isinstance(v, str))
+    return jobsecrets.sweep(settings, in_use=in_use)
+
+
+def _sweep_work_folder(sessions: sessionmaker[Session], settings) -> int:
+    """What jobs keep in the data folder's ``tmp`` while they run (list files for 7-Zip,
+    work files of the text tools) stays there when their process is killed. A job that
+    waits to go on after a restart keeps its own there: see leftovers_before."""
+    with sessions() as s:
+        before = leftovers_before(s)
+    removed = 0
+    try:
+        entries = list(os.scandir(Path(settings.data_dir) / "tmp"))
+    except FileNotFoundError:
+        return 0
+    for entry in entries:
+        try:
+            st = entry.stat(follow_symlinks=False)
+            if max(st.st_ctime, st.st_mtime) >= before:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(entry.path)
+            else:
+                os.unlink(entry.path)
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def _purge_notifications(sessions: sessionmaker[Session]) -> int:

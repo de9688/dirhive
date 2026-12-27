@@ -33,9 +33,9 @@ from functools import lru_cache
 
 from . import limits
 from .archives import (ArchiveError, MAX_ENTRIES, _files_of, _list_new, _password_input, _sevenzip,
-                       _write_list, job_password, sevenzip_path)
+                       job_password, name_args, sevenzip_path)
 from .jobs import JobContext, in_location, register
-from .paths import RESERVED_DIR, normalize, split
+from .paths import RESERVED_DIR, is_temp_name, normalize, split
 from .storage.base import EntryInfo, StorageAdapter, StorageError
 from .textmerge import created, failing, open_location
 
@@ -301,19 +301,31 @@ def _write_zip_parallel(ctx: JobContext, adapter: StorageAdapter, members, out_f
             h.close()
 
 
+def _unfinished(folder_fd: int, names: list[str]) -> list[str]:
+    """DirHive's own unfinished files and folders (an upload or a copy going on, or what a
+    killed one left) below ``names``, by their paths. 7-Zip goes through the folders itself,
+    so it would pack them, and the archive would not hold what it should. They cannot be
+    left out by a pattern: wildcards are off (-spd), since the names to pack are names."""
+    found: list[str] = []
+    for name in names:
+        for top, dirs, files, _fd in os.fwalk(name, dir_fd=folder_fd, follow_symlinks=False):
+            found += [f"{top}/{entry}" for entry in (*dirs, *files) if is_temp_name(entry)]
+            dirs[:] = [d for d in dirs if not is_temp_name(d)]
+    return found
+
+
 def _write_7z(ctx: JobContext, adapter: StorageAdapter, parent: str, names: list[str], left_out: list[str],
               staging_fd: int, out_name: str, level: int, total: int, workdir: str, fmt: str = "7z",
               password: str | None = None) -> None:
     settings = ctx.settings
     folder_fd = adapter.open_folder(parent)
     try:
-        listfile = _write_list(workdir, "pack", names)
         # Links and special files are left out as the zip leaves them out (a pipe could
         # also keep 7-Zip waiting); so are DirHive's own unfinished files.
-        exclude = ["-xr!.dirhive-*.part", *(["-x!" + RESERVED_DIR] if not parent else [])]
-        names_out = [n for n in left_out if "\n" not in n]
-        if names_out:
-            exclude.append(f"-x@{_write_list(workdir, 'leave', names_out)}")
+        switches, after, untold = name_args(workdir, "pack", names, [*left_out, *_unfinished(folder_fd, names)])
+        if untold:
+            raise ArchiveError(parent, f"7-Zip cannot be given the name {untold[0]!r}", "pack_failed")
+        exclude = ["-x!" + RESERVED_DIR] if not parent else []
         timeout = settings.archive_timeout_minutes * 60
 
         def on_output(chunk: bytes) -> None:
@@ -326,7 +338,7 @@ def _write_7z(ctx: JobContext, adapter: StorageAdapter, parent: str, names: list
             ["-tzip", "-mcu=on", *(["-p", "-mem=AES256"] if password else [])]
         result = limits.stream(
             _sevenzip(settings, "a", *kind, f"-mx={level}", "-bd", "-bso0", "-bsp1", "-bse2", "-snl", "-spd",
-                      "-scsUTF-8", f"-i@{listfile}", *exclude, "--", f"/proc/self/fd/{staging_fd}/{out_name}",
+                      *switches, *exclude, "--", f"/proc/self/fd/{staging_fd}/{out_name}", *after,
                       cpu=timeout, files=total * 2 + 64 * 1024 * 1024),
             on_output=on_output, check=ctx.check, pass_fds=(folder_fd, staging_fd), timeout=timeout,
             cwd=f"/proc/self/fd/{folder_fd}", stdin_data=_password_input(password))

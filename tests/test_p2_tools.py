@@ -228,7 +228,11 @@ def _damage(path, name: bytes):
 
 
 @needs_7z
-def test_rescue_leaves_out_damaged_files(client, db, settings, box, tmp_path):
+def test_rescue_leaves_out_damaged_files(client, db, settings, box, tmp_path, monkeypatch):
+    import dataclasses
+
+    from dirhive import archives
+
     c, loc = client
     payload = {"good.txt": b"good", "bad.bin": os.urandom(50_000), "docs/also.txt": b"fine too"}
     with zipfile.ZipFile(box / "hurt.zip", "w", zipfile.ZIP_STORED) as z:
@@ -240,6 +244,12 @@ def test_rescue_leaves_out_damaged_files(client, db, settings, box, tmp_path):
     job = _convert(c, db, settings, loc, path="hurt.zip", format="zip")
     assert job["state"] == "failed" and _code(job) == "archive_damaged"
     assert (box / "hurt.zip").exists()
+    # Extracting leaves an entry that cannot be read out and goes on; what takes the
+    # archive's place must not. Nor with several processes reading the zip.
+    with monkeypatch.context() as patch:
+        patch.setattr(archives, "PARALLEL_BYTES", 0)
+        job = _convert(c, db, dataclasses.replace(settings, text_workers=4), loc, path="hurt.zip", format="zip")
+    assert job["state"] == "failed" and _code(job) == "archive_damaged" and (box / "hurt.zip").exists()
     job = _convert(c, db, settings, loc, path="hurt.zip", format="zip", rescue=True)
     assert job["state"] == "succeeded", job
     r = job["result"]
@@ -306,3 +316,75 @@ def test_convert_drops_secrets_and_retry_asks_again(client, db, settings, box):
     Worker(db, settings).run_until_idle()
     assert c.get(f"/api/jobs/{retried.json()['id']}").json()["state"] == "succeeded"
     assert _secrets_left(settings) == []
+
+
+@needs_7z
+def test_rescue_removes_every_damaged_file(client, db, settings, box):
+    """What is kept of 7-Zip's error output ends at 64 KB: the files it reported as damaged
+    after that were packed into the new archive as if they were good."""
+    c, loc = client
+    with zipfile.ZipFile(box / "many.zip", "w", zipfile.ZIP_STORED) as z:
+        z.writestr("good-first.txt", b"good")
+        for n in range(700):
+            z.writestr(f"bad-{n:04d}-" + "x" * 100 + ".bin", b"DAMAGE-ME-%04d" % n + b"." * 50)
+        z.writestr("good-last.txt", b"fine too")
+    data = bytearray((box / "many.zip").read_bytes())
+    at = data.find(b"DAMAGE-ME-")
+    while at >= 0:
+        data[at + 20] ^= 0xFF  # in the file's data
+        at = data.find(b"DAMAGE-ME-", at + 1)
+    (box / "many.zip").write_bytes(bytes(data))
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    job = _convert(c, db, settings, loc, path="many.zip", format="zip", rescue=True)
+    assert job["state"] == "succeeded", job
+    assert job["result"]["damaged_count"] == 700 and job["result"]["files"] == 2
+    assert _names_zip(box / "many.zip") == ["good-first.txt", "good-last.txt"]
+    _no_staging_left(box)
+
+
+def test_damaged_file_names_are_kept_as_they_are():
+    errors = (b"ERRORS:\nUnexpected end of archive\n\nERROR: CRC Failed :  lead and trail \n"
+              b"ERROR: Data Error : a : b.bin\n")
+    assert damaged_files(errors) == [(" lead and trail ", "CRC Failed"), ("a : b.bin", "Data Error")]
+
+
+@needs_7z
+def test_rescue_of_an_archive_that_cannot_be_listed_makes_no_link(client, db, settings, box, tmp_path, monkeypatch):
+    """7-Zip was left to extract whatever it found in an archive that could not be listed,
+    links too. It lists what it still reads of it, and is told the files of that."""
+    import io
+    import tarfile
+
+    c, loc = client
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    with tarfile.open(box / "cut.tar", "w") as t:
+        link = tarfile.TarInfo("way-out")
+        link.type, link.linkname = tarfile.SYMTYPE, str(outside)
+        t.addfile(link)
+        for name, data in {"a.txt": b"aaa", "way-out/in.txt": b"through", "b.bin": os.urandom(40_000),
+                           "c.bin": os.urandom(40_000)}.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+    data = (box / "cut.tar").read_bytes()
+    (box / "cut.tar").write_bytes(data[:len(data) * 55 // 100])  # ends inside c.bin
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    assert c.get(f"/api/locations/{loc}/archive", params={"path": "cut.tar"}).status_code == 422
+    removed = test_archive_b._spy_on_cleaning(monkeypatch)
+    job = _convert(c, db, settings, loc, path="cut.tar", format="7z", rescue=True)
+    assert job["state"] == "succeeded", job
+    assert removed and not any(removed) and list(outside.iterdir()) == []
+    r = job["result"]
+    assert _names_7z(box / r["path"]) == ["a.txt", "b.bin"]  # nor what is below the link's name
+    assert [d[0] for d in r["damaged"]] == ["c.bin"]
+    # Only what the name says it is: a zip named .tar is not handed to 7-Zip to make sense of.
+    with zipfile.ZipFile(box / "really-a-zip.tar", "w") as z:
+        z.writestr("x.txt", b"x")
+    c.post(f"/api/locations/{loc}/index")
+    Worker(db, settings).run_until_idle()
+    job = _convert(c, db, settings, loc, path="really-a-zip.tar", format="7z", rescue=True)
+    assert job["state"] == "failed" and _code(job) == "archive_unreadable"
+    _no_staging_left(box)

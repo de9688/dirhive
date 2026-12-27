@@ -110,7 +110,9 @@ web interface and a REST API, for several users with access per folder.
   continue where they stopped when retried. A move deletes the originals only after
   everything was copied and flushed to disk.
 - **Trash upkeep**: trash older than `DIRHIVE_TRASH_DAYS` is deleted by the worker, and
-  abandoned resumable uploads are cleaned up (`dirhive maintenance` does it at once).
+  abandoned resumable uploads are cleaned up (`dirhive maintenance` does it at once). What
+  a killed job or upload left behind under a hidden temporary name is removed by the next
+  full index run, a day later.
 - **Locations**: local folders, each one added by an administrator, who can browse the
   server's folders to pick one, limit them to some folders (`DIRHIVE_ALLOWED_ROOTS`) and
   move a location to another folder later.

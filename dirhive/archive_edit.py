@@ -30,8 +30,9 @@ from . import limits
 from .archive_child import clean_path
 from .archive_pack import _members
 from .archives import (CONVERT_FORMATS, MAX_ENTRIES, _DIR_FD, _NEW_FILE, _SPLIT, ArchiveError, _Opened,
-                       _files_of, _list_new, _python_child, _sevenzip, _stem, _write_list, check_opened,
-                       list_archive, put_in_place, record_volumes_trashed, resolve, sevenzip_path, tar_compression)
+                       _list_new, _make_folders, _python_child, _sevenzip, _stem, check_opened, content_of,
+                       list_archive, put_in_place, record_volumes_trashed, resolve, sevenzip_extract, sevenzip_path,
+                       tar_compression, told_files)
 from .jobs import JobContext, in_location, register
 from .paths import join, normalize, split
 from .storage.base import StorageError
@@ -182,7 +183,12 @@ def edit(ctx: JobContext, params: dict) -> dict:
     if free is not None and needed > free:
         raise ArchiveError(folder, "there is not enough free space to write the new archive", "not_enough_space", 507)
     max_out = 2 * (old_size + kept_bytes + add_bytes) + 64 * 1024 * 1024
-    expect = sorted(set(files) | {name for _, name, kind, _ in added if kind == "file"})
+    # What the new archive must hold: the files with their sizes, and the links and special
+    # files a zip or tar keeps as they are (7-Zip, which packs the others again, drops them).
+    keeps_links = archive.engine == "python"
+    expect = content_of([{"path": new, "kind": e["kind"], "size": e["size"]} for new, e in files.items()]
+                        + [{"path": name, "kind": "file", "size": size} for _, name, kind, size in added
+                           if kind == "file"], keeps_links)
 
     old = ctx.resume.get("staging")
     if old:
@@ -201,7 +207,7 @@ def edit(ctx: JobContext, params: dict) -> dict:
         made = os.stat(new_name, dir_fd=staging_fd, follow_symlinks=False)
         if not stat.S_ISREG(made.st_mode):
             raise ArchiveError(path, "the new archive was not written", "verify_failed")
-        got = _files_of(_list_new(settings, fmt, staging_fd, new_name))
+        got = content_of(_list_new(settings, fmt, staging_fd, new_name), keeps_links)
         if got != expect:
             raise ArchiveError(path, "the new archive did not hold what it should; nothing was changed",
                                "verify_failed")
@@ -306,18 +312,17 @@ def _repack(ctx: JobContext, adapter, opened: _Opened, listing, plan: Plan, drop
     os.mkdir("c", 0o700, dir_fd=staging_fd)
     content_fd = os.open("c", _DIR_FD, dir_fd=staging_fd)
     try:
-        leave = sorted({e["path"] for e in listing.entries
-                        if (e["kind"] in ("link", "special") or e["path"] in drop) and "\n" not in e["path"]})
-        exclude = [f"-x@{_write_list(opened.workdir, 'exclude', leave)}"] if leave else []
+        # 7-Zip is told the files that stay, and nothing else (see sevenzip_extract).
+        stay = [e for e in listing.entries if e["kind"] == "file" and e["path"] not in drop]
+        told, links, _left = told_files(listing.entries, stay, listing.raw)
         biggest = max((e["size"] for e in listing.entries if e["kind"] == "file"), default=0)
-        result = limits.stream(
-            _sevenzip(settings, "x", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-y", "-scsUTF-8", *exclude,
-                      f"-o/proc/self/fd/{content_fd}", "--", archive.first, cpu=timeout, files=biggest + 1024 * 1024),
-            on_output=lambda chunk: None, check=ctx.check, pass_fds=(*opened.fds, staging_fd, content_fd),
-            timeout=timeout, cwd=opened.workdir)
+        result, _untold = sevenzip_extract(settings, opened, content_fd, [e["path"] for e in told], links,
+                                           cap=biggest + 1024 * 1024, timeout=timeout,
+                                           on_output=lambda chunk: None, check=ctx.check)
         if result.returncode not in (0, 1):
             raise ArchiveError(archive.path, "the archive could not be extracted: "
                                + result.errors.decode(errors="replace").strip()[-300:], "archive_unreadable")
+        _make_folders(content_fd, [e for e in listing.entries if e["kind"] == "dir"], listing.raw)  # empty ones too
         adapter.clean_staging(archive.folder, staging)
         for old, new in plan.renames:
             old_dir, old_name = split(old)

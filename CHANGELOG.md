@@ -188,6 +188,76 @@ upgrades the database).
   address of the file is unchanged). A request body with a document type (`<!DOCTYPE`) is
   refused whatever its encoding; in UTF-16 it used to get through.
 
+### Fixes: archives
+
+- 7-Zip was told which links to leave out by a list of their names, and a name with a
+  line break cannot be put in a list: such a link was made by 7-Zip and removed
+  afterwards. Whether that was safe hung on 7-Zip's own check of where a link leads,
+  which had a hole until 25.01 (CVE-2025-55188), while Debian 12 has 22.01 and Ubuntu
+  24.04 has 23.01. 7-Zip is now told the files to extract, each by name, and nothing
+  else, so no version of it is asked to make a link; folders are made by DirHive, with
+  the dates the archive has for them. This holds wherever 7-Zip extracts: extracting,
+  archives inside archives, converting, rescuing, and changing RAR and split archives. A
+  file whose name a link has too, or with a link above or below its name, is left out and
+  listed in `skipped`, and so is a file 7-Zip did not write. The minimum stays 7-Zip 22.
+- Rescuing an archive that cannot be listed any more let 7-Zip extract whatever it found.
+  7-Zip now lists what it can still read of it and is told the files of that list. The
+  archive must be what its name says: a zip named `.tar` is no longer handed to 7-Zip to
+  make sense of.
+- A hard link in a staging folder is removed when the folder is cleaned, as symbolic links
+  are: its other name may be a file outside the folder.
+- A carriage return in a name inside a 7z, RAR or split archive ended the name where
+  DirHive read 7-Zip's listing, and what followed was read as a line of the listing: a
+  link could be listed as a folder. Names are now read whole.
+- Names 7-Zip cannot read from a list file as they are (spaces at either end, quotes
+  around the name, a carriage return) were left out or made a job fail: ticked entries
+  that were not extracted, files missing from a new 7z archive. They are now given to
+  7-Zip on its command line. List files are written as UTF-16: 7-Zip 22 and 23 refuse a
+  UTF-8 list with an emoji in it, which failed every such job there.
+- Packing a folder as 7z, or as a zip with a password, failed (`verify_failed`) while an
+  upload, copy or extraction into it was going on, and for as long as a killed one's
+  leftovers stayed there: 7-Zip packed DirHive's hidden temporary files too. They are now
+  left out by name.
+- An encrypted zip whose names are not UTF-8 (written by Windows in China, for one):
+  extracting ticked entries or by rules extracted nothing, and `archive/unlock` took any
+  password. DirHive lists such a zip itself and reads the names as GBK; 7-Zip, which
+  decrypts it, reads them another way and was told DirHive's. It is now told the names
+  as it lists them itself. The files it extracts are given the names the zip is listed
+  with: they were written under the bytes the zip has, names no listing shows.
+- One entry in a zip with zeros where its date should be ("no date"), or with 60 seconds,
+  made the whole zip unreadable. Such an entry is listed without a date (60 seconds as 59).
+- One entry of a zip that is damaged, or packed in a way Python cannot read (Deflate64,
+  which Windows uses for files over 2 GB), failed the whole extraction. The others are now
+  extracted and that one is listed in `skipped`; the archive is then not moved to the
+  trash (`source_kept`). A damaged tar still fails as a whole: it is read from its start.
+  So does converting such a zip (`archive_damaged`), whose result takes the zip's place.
+- Changing a tar (adding, renaming, removing entries):
+  - one with a symbolic or hard link in it could not be changed at all: the check on the
+    new archive took the links for missing files;
+  - an entry whose name is long or not ASCII kept its old name, so the change failed; a
+    hard link now follows the file it stands for when that is renamed;
+  - a file with holes (written by `tar -S`) came out empty, with the original in the
+    trash, or the new archive could not be read. It is written whole.
+  The check on a rewritten archive (after adding, renaming or removing entries) now
+  compares the sizes of the files as well as their names.
+- Rescuing: what is kept of 7-Zip's error output ends at 64 KB, so of many damaged files
+  those reported after that were packed into the new archive as if they were good. Every
+  line is now read as it comes. A damaged file with spaces at an end of its name is
+  left out too.
+- Leftovers of jobs and uploads whose process was killed (a crash, a power cut, the
+  system out of memory) are removed:
+  - in a location, the hidden temporary files and folders (`.dirhive-….part`) of
+    copies, extractions and uploads, which no listing shows and nobody could delete: by
+    the next full index run, once they are a day old and older than every job that has
+    started and not ended, unless an upload that can still be resumed owns them
+    (`temp_removed` in the run's result). That also covers an upload whose folder was
+    renamed meanwhile;
+  - in the data folder, what jobs keep in `tmp` while they run: by the maintenance, by
+    the same rule;
+  - the file that keeps a job's password until the job has run stayed, in clear, for a
+    day when the job was cancelled before it started. It is removed when the job is
+    cancelled, and by the maintenance once no queued or running job names it.
+
 ### Locations
 
 - Administrators can browse the server's folders when adding a location

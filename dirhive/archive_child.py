@@ -4,7 +4,7 @@
 
     python -I -m dirhive.archive_child list    FORMAT FD MAX_ENTRIES
     python -I -m dirhive.archive_child read    FORMAT FD ENTRY MAX_BYTES [partial]
-    python -I -m dirhive.archive_child extract FORMAT FD DEST_FD MAX_FILE_BYTES [ONLY_FD] [workers=N]
+    python -I -m dirhive.archive_child extract FORMAT FD DEST_FD MAX_FILE_BYTES [ONLY_FD] [whole] [workers=N]
     python -I -m dirhive.archive_child rewrite FORMAT FD OUT_FD DROP_FD COMPRESSION MAX_OUT_BYTES
     python -I -m dirhive.archive_child edit    FORMAT FD OUT_FD PLAN_FD COMPRESSION MAX_OUT_BYTES [SRC_FD]
 
@@ -13,12 +13,15 @@ The archive is the open file FD. ``list`` prints one JSON object per entry, then
 regular files and folders below the folder DEST_FD (never links or special files, never
 outside it), printing {"files": n, "bytes": n} now and then and a final summary; with
 ONLY_FD (an open file holding a JSON list of entry paths, as ``list`` prints them) only
-those entries. With ``workers=N`` (zip, and tar that is not compressed) the folders and
-files are first made in the archive's order, empty, then N processes forked from this one
-fill the files at once, each with the archive opened again (a tar member is read from where
-its data starts). ``rewrite`` writes a copy of the archive to the open file OUT_FD without
-the entries listed in DROP_FD (zip: entries keep their compression method, names are
-stored as UTF-8; tar: COMPRESSION is "", gz, bz2 or xz), printing progress the same way.
+those entries. An entry of a zip that cannot be read (damaged, or packed in a way Python
+does not know) is left out and named in the summary; with ``whole`` it ends the extraction,
+for a caller that must have every file or none. With ``workers=N`` (zip, and tar that is not
+compressed) the folders and files are first made in the archive's order, empty, then N
+processes forked from this one fill the files at once, each with the archive opened again
+(a tar member is read from where its data starts). ``rewrite`` writes a copy of the
+archive to the open file OUT_FD without the entries listed in DROP_FD (zip: entries keep
+their compression method, names are stored as UTF-8; tar: COMPRESSION is "", gz, bz2 or
+xz), printing progress the same way.
 ``edit`` does the same with a plan (an open file holding JSON): {"drop": [entry paths],
 "rename": {entry path: new name}, "add": [[path below SRC_FD, name in the archive, "file" |
 "dir"], ...]}. Added files are opened below the folder SRC_FD without following links and
@@ -31,6 +34,7 @@ import contextlib
 import errno
 import heapq
 import json
+import lzma
 import os
 import selectors
 import stat
@@ -38,6 +42,7 @@ import sys
 import tarfile
 import time
 import zipfile
+import zlib
 from datetime import datetime, UTC
 
 from dirhive import limits
@@ -88,6 +93,18 @@ def _zip_kind(info: zipfile.ZipInfo) -> str:
     return "file"
 
 
+def _zip_time(date_time: tuple) -> str | None:
+    """When a zip entry was changed, as the zip says it, or None when it keeps no date.
+    The field is not always a date: many tools write zeros for "none", and the seconds,
+    kept halved in five bits, can come to 60 or 62."""
+    if date_time[0] < 1980:
+        return None
+    try:
+        return datetime(*date_time[:5], min(date_time[5], 59)).isoformat()
+    except ValueError:
+        return None
+
+
 def _members(fmt: str, fd: int):
     """(path, kind, size, mtime, encrypted, opener, where) for every member, in archive
     order; ``where`` is how a worker finds the member's data: its index (zip), or the offset
@@ -98,8 +115,8 @@ def _members(fmt: str, fd: int):
         for index, info in enumerate(archive.infolist()):
             # Zip keeps the local time of whoever made it, without a zone: shown as it is,
             # and set on extracted files as local time, as unzip does.
-            mtime = datetime(*info.date_time).isoformat() if info.date_time[0] >= 1980 else None
-            yield (zip_name(info), _zip_kind(info), info.file_size, mtime, bool(info.flag_bits & 0x1),
+            yield (zip_name(info), _zip_kind(info), info.file_size, _zip_time(info.date_time),
+                   bool(info.flag_bits & 0x1),
                    lambda info=info: archive.open(info), index)
     else:
         with tarfile.open(fileobj=source, mode="r:*") as archive:
@@ -172,6 +189,19 @@ def _read_list(fd: int) -> set[str]:
 # Errors that are about the place written to, not about one file of the archive. Going on
 # after one would leave files empty or cut short and call the extraction done.
 _STOPS = (errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EROFS)
+
+# What reading one entry of a zip raises when that entry is damaged or packed in a way
+# Python cannot read (Deflate64, which Windows uses for files over 2 GB): the entries of a
+# zip are packed each on its own, so the others are still good. Not so in a tar, which is
+# read from its start: there the same errors end the extraction.
+_ENTRY_ERRORS = (zipfile.BadZipFile, NotImplementedError, EOFError, zlib.error, lzma.LZMAError, RuntimeError)
+_whole = False  # "whole" was asked for: such an entry ends the extraction of a zip as well
+
+
+def _entry_problem(exc: Exception) -> str:
+    if isinstance(exc, NotImplementedError):
+        return "packed in a way this server cannot read"
+    return f"damaged: {str(exc)[:100] or type(exc).__name__}"
 
 
 def _drop(name: str, parent: int) -> None:
@@ -250,6 +280,12 @@ def cmd_extract(fmt: str, fd: int, dest: int, max_file: int, only: set[str] | No
             except OSError:
                 _drop(parts[-1], parent)  # never a file that is only part of what it should be
                 raise
+            except _ENTRY_ERRORS as exc:
+                _drop(parts[-1], parent)
+                if fmt != "zip" or _whole:
+                    raise
+                skip(order, path, _entry_problem(exc))
+                continue
             finally:
                 os.close(wfd)
             files += 1
@@ -409,18 +445,24 @@ def _fill_into(fmt: str, src: int, dest: int, share: list, w) -> None:
                         (lambda o=where, n=size: _Range(src, o, n))
                     try:
                         _write_member(opener, wfd, mtime, count)
-                    except OSError:
+                    except (OSError, *_ENTRY_ERRORS):
                         _drop(parts[-1], parent)
                         raise
                 finally:
                     os.close(wfd)
                 sent_files += 1
-            except OSError as exc:
-                if exc.errno in _STOPS:
+            except (OSError, *_ENTRY_ERRORS) as exc:
+                if isinstance(exc, OSError):
+                    if exc.errno in _STOPS:
+                        raise
+                    why = exc.strerror or str(exc)
+                elif fmt != "zip" or _whole:
                     raise
+                else:
+                    why = _entry_problem(exc)
                 failed_count += 1
                 if len(failed) < 50:
-                    failed.append((order, path, exc.strerror or str(exc)))
+                    failed.append((order, path, why))
             now = time.monotonic()
             if now - last > 0.3:
                 w.write(json.dumps({"files": sent_files, "bytes": sent_bytes}) + "\n")
@@ -534,10 +576,23 @@ def _rewrite_tar(fd: int, dest, drop: set[str], compression: str, rename: dict[s
             if member.name in drop:
                 dropped += 1
                 continue
+            data = archive.extractfile(member) if member.isreg() else None
             if rename and member.name in rename:
+                # A name that is long or not ASCII is also kept in a header of its own, which
+                # would be written again as it is and win over the new name.
                 member.name = rename[member.name]
-            if member.isreg():
-                new.addfile(member, archive.extractfile(member))
+                member.pax_headers.pop("path", None)
+            if rename and member.islnk() and member.linkname in rename:
+                member.linkname = rename[member.linkname]  # a hard link to a file that is renamed
+                member.pax_headers.pop("linkpath", None)
+            if member.issparse():
+                # What is copied is the file whole, holes and all, not its map of holes:
+                # written as sparse it would be read back empty, or not at all.
+                member.type = tarfile.REGTYPE
+                member.sparse = None
+                member.pax_headers = {k: v for k, v in member.pax_headers.items() if not k.startswith("GNU.sparse.")}
+            if data is not None:
+                new.addfile(member, data)
                 total += member.size
                 last = _progress(out, kept, total, last)
             else:
@@ -590,6 +645,9 @@ def main() -> int:
         workers = 1
         if rest and rest[-1].startswith("workers="):
             workers = max(1, min(64, int(rest.pop()[len("workers="):])))
+        if rest and rest[-1] == "whole":
+            global _whole
+            _whole = bool(rest.pop())
         only = _read_list(int(rest[0])) if rest else None
         limits.apply(1024, 6 * 3600, allow_files=True, max_file_bytes=max_file + 1024 * 1024)
         cmd_extract(fmt, fd, int(sys.argv[4]), max_file, only, workers)

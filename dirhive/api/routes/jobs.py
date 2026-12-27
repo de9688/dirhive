@@ -161,6 +161,9 @@ def cancel_job(job_id: int, request: Request, p: Principal = Depends(principal),
     audit(request, s, "job.cancel", p.user, target_type="job", target_id=job.id)
     s.commit()
     if job.state == jobqueue.CANCELLED:  # it had not started: no worker will report it
+        # ... or remove the password kept for it, which is in a file in clear.
+        for name in (jobsecrets.PARAM, NEW_PARAM):
+            jobsecrets.drop(request.app.state.settings, (job.params or {}).get(name))
         jobqueue.announce_finished(request.app.state.db.sessions, job.id, job.kind, job.state, job.location_id)
     return job_out(job)
 

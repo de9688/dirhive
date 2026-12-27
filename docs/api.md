@@ -382,6 +382,15 @@ an archive inside it that `nested` extracted): `source_kept` is then true. Entri
 not count. A disk that fills up while extracting fails the job with `not_enough_space`;
 nothing of what was written is kept.
 
+What is left out is in `skipped` ([path, why], the first 50) and counted in
+`skipped_count`: links and special files; a file whose name a link in the archive has
+too, or with a link above or below its name; an entry of a zip that is damaged or packed
+in a way the server cannot read (the others are extracted; a damaged tar fails as a
+whole); and, from 7z, RAR and split archives, a file 7-Zip did not write (its name has a
+line break, which 7-Zip lists as `_`). 7-Zip is told the files to extract by name and
+never extracts a link, whatever its version; the folders of such an archive are made by
+DirHive, with the dates the archive has for them.
+
 An archive may have 100,000 entries (`too_many_entries`) and make 100,000 folders, every
 level of every path counted once and the archives inside it (`nested`) included
 (`too_many_folders`; an archive inside that would pass the limit is skipped). An archive
@@ -473,7 +482,9 @@ to the job as described above, never stored. `volume_mb` (7z only) writes "name.
 A file 7-Zip reports as damaged (a wrong checksum, data cut off) fails the job with
 `archive_damaged`. With `"rescue": true` those files are left out and the rest is packed;
 it also works for archives that cannot be listed any more, such as a zip whose central
-directory is gone (7-Zip then reads the files one after the other). An archive with
+directory is gone (7-Zip then reads the files one after the other) or a tar that is cut
+short: 7-Zip lists what it still reads, and those files are extracted. The archive must
+be what its name says (a zip named `.tar` is `archive_unreadable`). An archive with
 nothing readable fails with `archive_unreadable`. The result has `path` (the first
 volume), `format`, `volumes` (0 for one file), `files`, `encrypted`, `rescued`, `damaged`
 ([name, what 7-Zip said], the first 50), `damaged_count`, `skipped`, `old_size`,
@@ -849,6 +860,10 @@ top: most often the disk is not mounted, and reading the empty folder it is moun
 "everything was deleted" would empty the index, checksums included. If the folder really
 is a new, empty one, send `"accept_empty": true` (or run `dirhive index <location>
 --accept-empty`). While a location is in that state, old items in its trash list are kept.
+A full run also removes the hidden temporary files and folders a killed copy, extraction
+or upload left in the location (`temp_removed` in the result): those a day old and older
+than every job that has started and not ended, except the file of an upload that can
+still be resumed.
 
 ## Jobs
 

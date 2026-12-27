@@ -35,9 +35,12 @@ So that you can judge what counts as a vulnerability:
   ffmpeg), archive listing and extraction (Python, 7-Zip) run with memory, CPU, time and
   file size limits, from a file the server opened itself, and without the server's
   environment (its database address, plugin settings). Pillow reads only ordinary picture
-  formats and ffmpeg only video containers; 7-Zip is used from version 22, which refuses
-  links that point out of its folder. Extraction writes into a hidden folder, leaves out
-  links, special files and unsafe names, drops setuid and setgid bits, and only then moves
+  formats and ffmpeg only video containers. 7-Zip is used from version 22 and is never
+  asked to extract a link: it is told the regular files, each by name, so what it makes
+  does not depend on its own check of where a link leads (which had a hole before 25.01,
+  CVE-2025-55188; a newer 7-Zip is still the better one to have). Extraction writes into
+  a hidden folder, leaves out links, special files and unsafe names, removes what is a
+  link all the same (hard links too), drops setuid and setgid bits, and only then moves
   the result into place, never replacing anything. Copies never keep setuid or setgid
   bits either.
 - **Browsers get files in a sandbox.** Files shown in the browser are served with a

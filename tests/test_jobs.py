@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 DirHive contributors
 import dataclasses
+import os
 import threading
 import time
 from contextlib import contextmanager
@@ -355,3 +356,28 @@ def test_index_wait_does_the_job_it_queued_and_leaves_the_rest_to_the_worker(db,
         assert ran == [] and job(db, waiting).state == "queued"
     finally:
         jobs.unregister("someone.elses")
+
+
+def test_maintenance_clears_what_killed_jobs_left_in_the_work_folder(db, settings, monkeypatch):
+    """List files for 7-Zip and the work files of the text tools are removed when their job
+    ends; a job whose process is killed leaves them in the data folder for good."""
+    from dirhive import indexer, maintenance
+
+    tmp = settings.data_dir / "tmp"
+    (tmp / "archive-dead").mkdir(parents=True)
+    os.symlink("/proc/self/fd/9", tmp / "archive-dead" / "x.7z")
+    (tmp / "archive-dead" / ".dirhive-take").write_text("a list")
+    (tmp / "each-12.json").write_text("{}")
+    assert maintenance.run(db.sessions, settings)["temp_removed"] == 0  # nothing is a day old
+    monkeypatch.setattr(indexer, "LEFTOVER_SECONDS", -60)  # now everything is
+    with db.sessions() as s:
+        job = Job(kind="archive_extract", state="running", started_at=utcnow() - timedelta(hours=2))
+        s.add(job)
+        s.commit()
+        job_id = job.id
+    # Made after the oldest job that is not over started: they may be what it works with.
+    assert maintenance.run(db.sessions, settings)["temp_removed"] == 0 and len(os.listdir(tmp)) == 2
+    with db.sessions() as s:
+        s.get(Job, job_id).state = "failed"
+        s.commit()
+    assert maintenance.run(db.sessions, settings)["temp_removed"] == 2 and os.listdir(tmp) == []

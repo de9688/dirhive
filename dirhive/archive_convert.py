@@ -29,9 +29,10 @@ import stat
 
 from . import jobsecrets, limits
 from .archives import (CONVERT_FORMATS, MAX_ENTRIES, _DIR_FD, _WRONG, ArchiveError, ArchiveSet, _for_password,
-                       _free_archive_name, _list_new, _needs_password, _Opened, _password_input, _run_extraction,
-                       _sevenzip, _stem, _write_list, _wrong_password, check_opened, list_archive, put_back,
-                       record_volumes_trashed, resolve, sevenzip_path, trash_volumes)
+                       _free_archive_name, _list_new, _make_folders, _needs_password, _Opened, _password_input,
+                       _read_list, _run_extraction, _sevenzip, _stem, _wrong_password, check_opened, list_archive,
+                       put_back, record_volumes_trashed, resolve, sevenzip_extract, sevenzip_path, shown,
+                       told_files, trash_volumes)
 from .jobs import JobContext, in_location, register
 from .paths import join, normalize
 from .storage.base import StorageError
@@ -69,11 +70,32 @@ def _source_password(ctx: JobContext, params: dict) -> str | None:
 def damaged_files(errors: bytes) -> list[tuple[str, str]]:
     """(name, what) for each file 7-Zip said it could not read whole."""
     out = []
-    for line in errors.decode("utf-8", errors="replace").splitlines():
-        m = _DAMAGED.match(line.strip())
+    # A name that is not UTF-8 is kept as its bytes: the file 7-Zip wrote has those.
+    for line in errors.decode("utf-8", errors="surrogateescape").split("\n"):
+        m = _DAMAGED.match(line)
         if m:
-            out.append((m.group("name").strip(), m.group("what").strip()))
+            out.append((m.group("name"), m.group("what").strip()))  # the name as it is: spaces are part of it
     return out
+
+
+class Damaged:
+    """The files 7-Zip reports as damaged, gathered from its error output while it runs:
+    what is kept of that output afterwards ends at a length, and a rescue must not pack a
+    damaged file because the line about it came too late."""
+
+    def __init__(self) -> None:
+        self.files: list[tuple[str, str]] = []
+        self._rest = b""
+
+    def feed(self, chunk: bytes) -> None:
+        *lines, self._rest = (self._rest + chunk).split(b"\n")
+        for line in lines:
+            self.files += damaged_files(line)
+
+    def all(self) -> list[tuple[str, str]]:
+        """Every file reported, once 7-Zip has ended."""
+        rest, self._rest = self._rest, b""
+        return self.files + damaged_files(rest)
 
 
 def _files_below(root_fd: int) -> list[str]:
@@ -176,7 +198,7 @@ def convert(ctx: JobContext, params: dict) -> dict:
             archive = _for_password(archive, settings)
         unpacked = sum(e["size"] for e in listing.entries if e["kind"] == "file")
         biggest = max((e["size"] for e in listing.entries if e["kind"] == "file"), default=0)
-    else:  # rescuing an archive that cannot even be listed: 7-Zip reads what it can
+    else:  # rescuing an archive that cannot be listed as usual: 7-Zip lists what it still reads
         archive = ArchiveSet(archive.folder, archive.format, "7z", list(archive.volumes))
         unpacked = biggest = 0
     free = adapter.free_space(folder)
@@ -195,6 +217,7 @@ def convert(ctx: JobContext, params: dict) -> dict:
     placed: list[str] = []
     damaged: list[list[str]] = []
     left_out: list[list[str]] = []
+    reported = Damaged()
     total = unpacked or old_size
 
     def check() -> None:
@@ -214,37 +237,46 @@ def convert(ctx: JobContext, params: dict) -> dict:
                 check_opened(opened, listing, volumes, path)
                 if listing is not None and not rescue:
                     files = [e for e in listing.entries if e["kind"] == "file"]
+                    # Every file or none: the new archive takes the place of this one.
                     result, _child, left_out = _run_extraction(
                         ctx, opened, listing, content_fd, only=False, files=files, junk=set(), wanted=None,
-                        biggest=biggest, password=password, report=report)
+                        biggest=biggest, password=password, report=report, whole=True)
                 else:
+                    # 7-Zip is told the files it lists itself, damaged as the archive may be
+                    # (see sevenzip_extract): it is never left to extract whatever it finds.
+                    seen = listing if listing is not None and listing.engine == "7z" else \
+                        _read_list(opened, settings, password, damaged=True)
+                    if seen.encrypted:
+                        raise _needs_password(path) if password is None else _wrong_password(path)
+                    told, links, left_out = told_files(seen.entries,
+                                                       [e for e in seen.entries if e["kind"] == "file"], seen.raw)
                     cap = (free - _RESERVE) if free is not None else 1 << 40
-                    links = sorted(e["path"] for e in (listing.entries if listing is not None else [])
-                                   if e["kind"] in ("link", "special") and "\n" not in e["path"])
-                    left_out = [[p, "link or special file"] for p in links]
-                    exclude = ["-scsUTF-8", f"-x@{_write_list(opened.workdir, 'exclude', links)}"] if links else []
-                    result = limits.stream(
-                        _sevenzip(settings, "x", "-bd", "-bso0", "-bsp1", "-bse2", "-spd", "-y", "-sccUTF-8",
-                                  *exclude, f"-o/proc/self/fd/{content_fd}", "--", archive.first, cpu=timeout,
-                                  files=max(biggest + 1024 * 1024, min(cap, 1 << 40))),
-                        on_output=lambda chunk: _progress(chunk, total, report), check=check,
-                        pass_fds=(*opened.fds, content_fd), timeout=timeout, cwd=opened.workdir,
-                        stdin_data=_password_input(password))
+                    biggest = max((e["size"] for e in told), default=0)
+                    result, untold = sevenzip_extract(
+                        settings, opened, content_fd, [e["path"] for e in told], links,
+                        cap=max(biggest + 1024 * 1024, min(cap, 1 << 40)), timeout=timeout,
+                        on_output=lambda chunk: _progress(chunk, total, report), check=check, password=password,
+                        on_errors=reported.feed)
+                    left_out += [[shown(name), "its name cannot be given to 7-Zip"] for name in untold]
+                    if result.returncode in (0, 1, 2):
+                        _make_folders(content_fd, [e for e in seen.entries if e["kind"] == "dir"], seen.raw)
             if password is not None and result.returncode != 0 and _WRONG.search(result.errors):
                 raise _wrong_password(path)
             if archive.engine == "python" and result.returncode != 0:
                 raise ArchiveError(path, "the archive could not be read whole (" + result.errors.decode(
                     errors="replace").strip()[-200:] + "); rescue what can be read instead", "archive_damaged")
-            bad = damaged_files(result.errors)
+            # In a rescue every line of 7-Zip's errors was read as it came; what the result
+            # keeps of them is cut at a length.
+            bad = reported.all() or damaged_files(result.errors)
             if result.returncode not in (0, 1, 2) or (result.returncode == 2 and not bad and not rescue):
                 raise ArchiveError(path, "the archive could not be read: "
                                    + result.errors.decode(errors="replace").strip()[-300:], "archive_unreadable")
             if bad and not rescue:
-                raise ArchiveError(path, f"{len(bad)} file(s) in the archive are damaged, such as {bad[0][0]}; "
-                                   "rescue what can be read instead", "archive_damaged")
+                raise ArchiveError(path, f"{len(bad)} file(s) in the archive are damaged, such as "
+                                   f"{shown(bad[0][0])}; rescue what can be read instead", "archive_damaged")
             for name, what in bad:
                 if _unlink_below(content_fd, name):
-                    damaged.append([name, what])
+                    damaged.append([shown(name), what])
             adapter.clean_staging(folder, staging)
             expect = _files_below(content_fd)
             if not expect:

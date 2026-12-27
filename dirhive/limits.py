@@ -138,9 +138,12 @@ def run(argv: list[str], *, pass_fds: tuple[int, ...] = (), timeout: float = 30,
 
 def stream(argv: list[str], *, on_output: Callable[[bytes], None], check: Callable[[], None] | None = None,
            pass_fds: tuple[int, ...] = (), timeout: float = 3600, max_errors: int = 64 * 1024,
-           cwd: str | None = None, stdin_data: bytes | None = None) -> Result:
+           cwd: str | None = None, stdin_data: bytes | None = None,
+           on_errors: Callable[[bytes], None] | None = None) -> Result:
     """Run ``argv``, handing what it prints to ``on_output`` as it comes. ``check`` is
-    called about once a second and may raise (a cancelled job) to stop the program."""
+    called about once a second and may raise (a cancelled job) to stop the program. Of its
+    error output the result keeps the first ``max_errors`` bytes; ``on_errors`` is handed all
+    of it as it comes (on another thread), for a caller that must not miss a line."""
     proc = _start(argv, pass_fds, cwd, stdin_data)
     errors = bytearray()
 
@@ -148,6 +151,8 @@ def stream(argv: list[str], *, on_output: Callable[[bytes], None], check: Callab
         while chunk := proc.stderr.read(4096):
             if len(errors) < max_errors:
                 errors.extend(chunk[: max_errors - len(errors)])
+            if on_errors is not None:
+                on_errors(chunk)
 
     reader = threading.Thread(target=read_errors, daemon=True)
     reader.start()

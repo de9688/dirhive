@@ -38,7 +38,7 @@ from sqlalchemy import and_, delete, func, insert, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from . import shares
-from .models import Entry
+from .models import Entry, Job, UploadSession
 from .paths import join, normalize
 from .storage.base import EntryInfo, StorageAdapter, StorageError
 from .types import utcnow
@@ -157,6 +157,7 @@ class IndexStats:
     skipped_mounts: int = 0
     unreadable_dirs: int = 0
     reused_dirs: int = 0  # quick runs: folders taken from the index without listing them
+    temp_removed: int = 0  # full runs: temporary files and folders that a killed job or upload left
     problems: list[str] = field(default_factory=list)
 
     @property
@@ -169,6 +170,20 @@ class IndexStats:
 
     def as_dict(self) -> dict:
         return asdict(self)
+
+
+LEFTOVER_SECONDS = 24 * 3600
+_CLOCK_SLACK = 3600  # a network disk stamps files by its own clock
+
+
+def leftovers_before(s: Session) -> float:
+    """The time before which a temporary file or folder of DirHive's was left by something
+    that is over: a day ago, and before the oldest job that has begun and not ended was
+    started. What a job makes, it makes after it starts, however long it then runs; one
+    that waits to go on after a restart still needs what it made."""
+    before = time.time() - LEFTOVER_SECONDS
+    oldest = s.scalar(select(func.min(Job.started_at)).where(Job.state.in_(("queued", "running"))))
+    return before if oldest is None else min(before, oldest.timestamp() - _CLOCK_SLACK)
 
 
 @dataclass
@@ -219,6 +234,7 @@ class Indexer:
         self.commit_seconds = commit_seconds
         self.commit_rows = commit_rows
         self.stats = IndexStats()
+        self.leftovers: tuple[float, set[str]] | None = None  # see _sweep_temp
 
     # -- driver -------------------------------------------------------------------
 
@@ -361,6 +377,20 @@ class Indexer:
             **values,
         }
 
+    def _sweep_temp(self, folder: str) -> None:
+        """A full run goes through every folder, so it is also what finds the temporary
+        files a killed job or upload left there: hidden from every listing, they would stay
+        for good."""
+        if self.leftovers is None:
+            # An upload that can still be resumed keeps its file. Those of every location:
+            # one location's folder may lie inside another's.
+            uploads = select(UploadSession.temp_name)
+            self.leftovers = leftovers_before(self.session), set(self.session.scalars(uploads))
+        try:
+            self.stats.temp_removed += len(self.adapter.sweep_temp(folder, *self.leftovers))
+        except StorageError:
+            pass  # the folder is listed all the same
+
     def _sync_children(self, frame: _Frame) -> list[_Frame]:
         if self.quick and frame.unchanged:
             children = self._reuse_children(frame)
@@ -376,6 +406,8 @@ class Indexer:
             self.stats.note(f"{frame.path or '/'}: {exc.message}")
             frame.keep_old = True
             return []
+        if not self.quick:
+            self._sweep_temp(frame.path)
 
         stored = {r.name: r for r in s.execute(
             select(*_CHILD_COLUMNS).where(Entry.parent_id == frame.entry_id)
