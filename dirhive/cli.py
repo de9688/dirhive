@@ -143,7 +143,7 @@ def cmd_index(db: Database, settings: Settings, args) -> int:
         job_id = job.id
     print(f"index job {job_id} queued")
     if args.wait:
-        Worker(db, settings).run_until_idle(timeout=float("inf"))
+        Worker(db, settings).run_one(job_id)  # this job only: the others are the worker's
         with db.sessions() as s:
             job = s.get(Job, job_id)
             print(f"job {job_id}: {job.state}")
@@ -200,7 +200,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--root", required=True)
     p = sub.add_parser("index", help="queue an index job for a location")
     p.add_argument("location", help="location name")
-    p.add_argument("--wait", action="store_true", help="run it in this process and wait")
+    p.add_argument("--wait", action="store_true",
+                   help="run it in this process and wait (or wait for the worker that has it); "
+                        "other queued jobs are left to the worker")
     p.add_argument("--quick", action="store_true",
                    help="do not list folders whose own times are unchanged (misses edits inside files)")
     p.add_argument("--accept-empty", action="store_true",

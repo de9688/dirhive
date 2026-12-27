@@ -26,7 +26,7 @@ from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from . import events, index_ops
-from .jobs import FINISHED, QUEUED, RUNNING, JobContext, register
+from .jobs import FINISHED, QUEUED, RUNNING, JobContext, in_location, register
 from .models import ContentHash, Entry, Job, Location, TrashItem
 from .indexer import _i64
 from .paths import normalize
@@ -209,7 +209,7 @@ class _Hasher:
             self.helpers = None
 
 
-@register(SCAN, resumable=True)
+@register(SCAN, resumable=True, access=in_location)
 def scan(ctx: JobContext, params: dict) -> dict:
     """Hash what is needed to find the duplicates in a location (or one folder of it).
     Retrying is cheap: hashes already taken are kept."""
@@ -406,7 +406,7 @@ def _same(a, b, check: Callable[[], None], count: Callable[[int], None]) -> bool
         check()
 
 
-@register(RESOLVE)
+@register(RESOLVE, access=in_location)
 def resolve(ctx: JobContext, params: dict) -> dict:
     """params: location_id, keep (path), others (paths), action: trash | link."""
     location_id = int(params["location_id"])

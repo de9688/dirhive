@@ -43,7 +43,7 @@ from sqlalchemy.orm import Session
 
 from . import events, index_ops, jobsecrets, limits
 from .archive_rules import Rules, is_mac_junk, pick
-from .jobs import JobContext, register
+from .jobs import JobContext, in_location, register
 from .models import Location, TrashItem
 from .paths import join, normalize, split
 from .storage import adapter_for
@@ -672,7 +672,7 @@ def _stem(name: str) -> str:
     return name
 
 
-@register(EXTRACT, resumable=True)
+@register(EXTRACT, resumable=True, access=in_location)
 def extract(ctx: JobContext, params: dict) -> dict:
     try:
         return _extract(ctx, params)
@@ -1453,7 +1453,7 @@ def _free_archive_name(adapter: StorageAdapter, folder: str, name: str) -> str:
     raise StorageError(join(folder, name), "no free name was found", code="already_exists", status=409)
 
 
-@register(CLEAN)
+@register(CLEAN, access=in_location)
 def clean(ctx: JobContext, params: dict) -> dict:
     try:
         return _clean(ctx, params)

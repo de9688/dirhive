@@ -55,7 +55,7 @@ from collections import Counter
 
 from . import textmerge as tm
 from . import textparallel
-from .jobs import JobContext, register
+from .jobs import JobContext, in_location, register
 from .paths import join, normalize, split
 from .storage.base import StorageError
 
@@ -90,7 +90,7 @@ def part_names(name: str, expected: int):
         yield f"{stem}-{n:0{width}d}{ext}"
 
 
-@register(TEXT_SPLIT)
+@register(TEXT_SPLIT, access=in_location)
 @tm.failing
 def split_file(ctx: JobContext, params: dict) -> dict:
     from .tasks import free_name
@@ -621,7 +621,7 @@ def _sides(adapter, params: dict, first: str, second: str, walk_skipped: list):
     return keep_files, look_files
 
 
-@register(TEXT_COMPARE)
+@register(TEXT_COMPARE, access=in_location)
 @tm.failing
 def compare(ctx: JobContext, params: dict) -> dict:
     from .tasks import free_name
@@ -705,7 +705,7 @@ def _payload_of(spec: dict, take: str):
     return rest
 
 
-@register(TEXT_JOIN)
+@register(TEXT_JOIN, access=in_location)
 @tm.failing
 def join_files(ctx: JobContext, params: dict) -> dict:
     from .tasks import free_name
@@ -856,7 +856,7 @@ class _Recoded:
             self._pending.write(text.encode(self._codec, "replace"))
 
 
-@register(TEXT_APPEND)
+@register(TEXT_APPEND, access=in_location)
 @tm.failing
 def append(ctx: JobContext, params: dict) -> dict:
     """The lines of the chosen files that the master file has not got, added at its end."""
@@ -1038,7 +1038,7 @@ class _CountTable:
             yield from read(slot)
 
 
-@register(TEXT_STATS)
+@register(TEXT_STATS, access=in_location)
 @tm.failing
 def count_lines(ctx: JobContext, params: dict) -> dict:
     from .tasks import free_name

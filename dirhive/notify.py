@@ -68,6 +68,9 @@ TIMEOUT = 15  # seconds for one wait on the other side
 WEBHOOK_SECONDS = 30  # for a whole webhook request, however its answer comes
 MAX_FILES_LISTED = 10
 USER_AGENT = f"DirHive/{__version__} (notifications)"
+# What the path and query of a webhook address keep as they are when the rest is escaped:
+# "%" too, so that what is escaped already is not escaped again.
+_URL_SAFE = "/?:@!$&'()*+,;=-._~%"
 
 TELEGRAM_TOKEN = re.compile(r"^\d{3,20}:[A-Za-z0-9_-]{30,80}$")
 TELEGRAM_CHAT = re.compile(r"^(-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{3,31})$")
@@ -526,8 +529,9 @@ def telegram_call(settings, token: str, method: str, params: dict[str, Any] | No
     code = answer.get("error_code") or status
     description = str(answer.get("description") or f"HTTP {code}")[:300]
     if code == 429:
-        retry = (answer.get("parameters") or {}).get("retry_after")
-        raise DeliveryError(f"Telegram: {description}", retry_after=int(retry or 30))
+        parameters = answer.get("parameters")
+        retry = _wait_seconds(parameters.get("retry_after") if isinstance(parameters, dict) else None)
+        raise DeliveryError(f"Telegram: {description}", retry_after=retry or 30)
     raise DeliveryError(f"Telegram: {description}", permanent=code in (400, 401, 403, 404))
 
 
@@ -587,6 +591,13 @@ def check_webhook_url(url: str, allow_private: bool) -> tuple[str, str] | None:
     except ValueError:
         return None
     return None if _check_ip(ip, allow_private) else private
+
+
+def _wait_seconds(value: Any) -> int | None:
+    """The seconds an answer asks to wait, if it says so in a way that can be used: what
+    comes from the other side is not always a number, or one of a length that can be read."""
+    text = str(value).strip() if value is not None else ""
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= 9 else None
 
 
 class _PinnedHTTP(http.client.HTTPConnection):
@@ -659,7 +670,9 @@ def post_webhook(settings, config: dict[str, Any], body: bytes) -> None:
     host = parts.hostname or ""
     port = parts.port or (443 if parts.scheme == "https" else 80)
     ip = _address_for(host, port, settings.webhook_private_addresses)
-    target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    # As a browser would send it: an address may be written with letters of any language,
+    # and a request line takes ASCII only. What is escaped already stays as it is.
+    target = quote((parts.path or "/") + (f"?{parts.query}" if parts.query else ""), safe=_URL_SAFE)
     headers = {"Content-Type": "application/json; charset=utf-8", "User-Agent": USER_AGENT}
     if config.get("secret"):
         digest = hmac.new(str(config["secret"]).encode(), body, hashlib.sha256).hexdigest()
@@ -676,6 +689,8 @@ def post_webhook(settings, config: dict[str, Any], body: bytes) -> None:
         if limit.passed:
             raise DeliveryError(f"{host} did not answer within {WEBHOOK_SECONDS:g} seconds") from None
         raise DeliveryError(f"cannot reach {host}: {exc}") from None
+    except ValueError as exc:  # a host name or header that cannot be put into a request
+        raise DeliveryError(f"cannot send to {host}: {exc}", permanent=True) from None
     finally:
         limit.end()
         connection.close()
@@ -683,8 +698,7 @@ def post_webhook(settings, config: dict[str, Any], body: bytes) -> None:
         return
     # Only the status: the body of whatever answered is not shown to the channel's owner.
     if status in (408, 425, 429) or status >= 500:
-        wait = int(retry_after) if retry_after and retry_after.isdigit() else None
-        raise DeliveryError(f"{host} answered HTTP {status}", retry_after=wait)
+        raise DeliveryError(f"{host} answered HTTP {status}", retry_after=_wait_seconds(retry_after))
     raise DeliveryError(f"{host} answered HTTP {status}", permanent=True)
 
 

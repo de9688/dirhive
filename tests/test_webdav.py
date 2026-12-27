@@ -4,6 +4,7 @@ import base64
 import dataclasses
 import os
 import re
+import xml.etree.ElementTree as ET
 from datetime import timedelta
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -168,6 +169,41 @@ def test_listing(db, env, tree):
     for missing in ("/dav/media/nope", "/dav/media/link", "/dav/media/.dirhive", "/dav/media/top.txt/x",
                     "/dav/other/"):
         assert propfind(env.dav, missing, "0").status_code == 404, missing
+
+
+def test_names_that_cannot_be_written_do_not_break_a_listing(db, env, tree):
+    """One file with a name that is not UTF-8 kept its whole folder from being listed (an
+    error of the server), and a control character in a name made the answer XML that no
+    client can read."""
+    os.close(os.open(os.fsencode(tree) + b"/caf\xe9.txt", os.O_CREAT | os.O_WRONLY, 0o644))
+    (tree / "bell\x07 and\x1b esc.txt").write_bytes(b"ring")
+    r = propfind(env.dav, "/dav/media/")
+    assert r.status_code == 207
+    ET.fromstring(r.content)  # it can be read
+    found = hrefs(r)
+    assert "/dav/media/bell%07%20and%1B%20esc.txt" in found and "/dav/media/top.txt" in found
+    assert not any("caf" in href for href in found)  # as in the index: not offered
+    assert "<D:displayname>bell\ufffd and\ufffd esc.txt</D:displayname>" in r.text
+    assert env.dav.get("/dav/media/bell%07%20and%1B%20esc.txt").content == b"ring"  # under its own name
+    page = env.dav.get("/dav/media/")  # what a browser is shown
+    assert page.status_code == 200 and "top.txt" in page.text and "caf" not in page.text
+
+
+def test_a_document_type_is_refused_in_any_encoding(env):
+    """A document type brings entities, which can be made to grow without end, so it is
+    refused. It was looked for as the letters "<!DOCTYPE" in the bytes read as UTF-8: a
+    document in UTF-16 without a mark at its start passes for UTF-8, has no such letters,
+    and the parser read it as UTF-16 all the same."""
+    declared = '<!DOCTYPE x [<!ENTITY a "b">]><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>'
+    plain = '<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>'
+    for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
+        r = propfind(env.dav, "/dav/media/", "0", declared.encode(encoding))
+        assert r.status_code == 400 and "document type" in r.text, encoding
+    assert propfind(env.dav, "/dav/media/", "0", plain.encode()).status_code == 207
+    # The words alone, where they declare nothing, are no reason to refuse a document.
+    said = '<D:propfind xmlns:D="DAV:"><!-- no <!DOCTYPE here --><D:allprop/></D:propfind>'
+    assert propfind(env.dav, "/dav/media/", "0", said.encode()).status_code == 207
+    assert propfind(env.dav, "/dav/media/", "0", b"<not xml").status_code == 400
 
 
 def test_get_and_head(env):

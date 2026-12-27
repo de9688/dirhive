@@ -105,16 +105,48 @@ def _second_step(s: Session, user: User, code: str) -> str | None:
     return "code" if taken else None
 
 
-def _check_password(request: Request, s: Session, user: User, password: str, action: str) -> None:
+# What asks someone who is signed in for their password again (and for a code).
+_ASKED_AGAIN = ("auth.password", "auth.2fa_enable", "auth.2fa_disable", "auth.2fa_recovery_codes")
+
+
+def _asked_again(request: Request, s: Session, user: User, action: str, password: str,
+                 wrong: str = "the password is wrong") -> AuditEvent:
+    """Check the password someone who is signed in gives to confirm ``action``. Returns the
+    attempt, written down as a failure: the caller makes it a success when all was right.
+
+    Whoever sits at a browser its user left open, or holds its cookie, would otherwise have
+    as many tries at the password as they liked, which the sign-in page gives nobody. Wrong
+    answers are counted for the user, over everything that asks and apart from sign-ins:
+    only someone signed in as the user can make them, and they keep nobody from signing in.
+    The attempt is written down before it is looked at, so that those made at once all count.
+    """
+    settings = request.app.state.settings
+    attempt = audit(request, s, action, user, outcome="failure", details={"reason": "password"})
+    s.commit()
+    since = utcnow() - timedelta(minutes=settings.login_window_minutes)
+    if s.scalar(_wrong_answers(user, since)) > settings.login_max_failures:
+        audit_log.blocked(s, attempt, since)
+        raise ApiError(429, "too_many_attempts", "too many wrong passwords or codes; try again later")
     if not verify_password(password, user.password_hash):
-        audit(request, s, action, user, outcome="failure", details={"reason": "password"})
-        s.commit()
-        raise ApiError(400, "invalid_credentials", "the password is wrong")
+        raise ApiError(400, "invalid_credentials", wrong)
+    return attempt
 
 
-def _session_only(p: Principal) -> None:
+def _wrong_answers(user: User, since):
+    return select(func.count()).select_from(AuditEvent).where(
+        AuditEvent.action.in_(_ASKED_AGAIN), AuditEvent.username == user.username, AuditEvent.user_id == user.id,
+        AuditEvent.outcome == "failure", AuditEvent.created_at >= since)
+
+
+def _confirmed(attempt: AuditEvent) -> None:
+    attempt.outcome, attempt.target_type, attempt.details = "success", "", {}
+
+
+def _session_only(p: Principal, what: str = "two-step sign-in can only be changed") -> None:
+    """What decides who can sign in as the user is not for an API token: one that leaked
+    from a script would otherwise be the whole account, and for good."""
     if p.via != "session":
-        raise ApiError(403, "forbidden", "two-step sign-in can only be changed from a signed-in browser")
+        raise ApiError(403, "forbidden", f"{what} from a signed-in browser")
 
 
 def _two_factor_out(settings, user: User) -> dict:
@@ -134,8 +166,10 @@ def login(body: LoginIn, request: Request, response: Response, s: Session = Depe
     # The attempt is written down first, as a failure, so that attempts made at the same
     # time all count; it becomes a success below. Limits: a user name from one address, an
     # address in all, and a user name from all addresses together (so that one address
-    # cannot lock anyone out, and many cannot guess one password forever).
+    # cannot lock anyone out, and many cannot guess one password forever). An address is
+    # what audit.source_of makes of it: the addresses of one IPv6 network count as one.
     attempt = audit(request, s, "auth.login", username=username, outcome="failure")
+    source = attempt.source
     s.commit()
     since = utcnow() - timedelta(minutes=settings.login_window_minutes)
     failed = select(func.count()).select_from(AuditEvent).where(
@@ -143,8 +177,8 @@ def login(body: LoginIn, request: Request, response: Response, s: Session = Depe
         AuditEvent.created_at >= since,
     )
     limit = settings.login_max_failures
-    if (s.scalar(failed.where(AuditEvent.username == username, AuditEvent.ip == ip)) > limit
-            or s.scalar(failed.where(AuditEvent.ip == ip)) > limit * 5
+    if (s.scalar(failed.where(AuditEvent.username == username, AuditEvent.source == source)) > limit
+            or s.scalar(failed.where(AuditEvent.source == source)) > limit * 5
             or s.scalar(failed.where(AuditEvent.username == username)) > limit * 10):
         audit_log.blocked(s, attempt, since)  # not counted, and not one row for each of them
         raise ApiError(429, "too_many_attempts", "too many failed sign-ins; try again later")
@@ -220,15 +254,13 @@ def me(request: Request, p: Principal = Depends(principal), s: Session = Depends
 @router.post("/password", status_code=204)
 def change_password(body: PasswordIn, request: Request, p: Principal = Depends(principal),
                     s: Session = Depends(db_session)):
-    if not verify_password(body.current_password, p.user.password_hash):
-        audit(request, s, "auth.password", p.user, outcome="failure")
-        s.commit()
-        raise ApiError(400, "invalid_credentials", "the current password is wrong")
+    _session_only(p, "the password can only be changed")
+    attempt = _asked_again(request, s, p.user, "auth.password", body.current_password,
+                           "the current password is wrong")
     p.user.password_hash = hash_password(body.new_password)
     p.user.password_changed_at = utcnow()
-    keep = p.session.id if p.session is not None else -1
-    s.execute(delete(AuthSession).where(AuthSession.user_id == p.user.id, AuthSession.id != keep))
-    audit(request, s, "auth.password", p.user)
+    s.execute(delete(AuthSession).where(AuthSession.user_id == p.user.id, AuthSession.id != p.session.id))
+    _confirmed(attempt)
     s.commit()
 
 
@@ -263,34 +295,45 @@ def two_factor_enable(body: TwoFactorEnableIn, request: Request, p: Principal = 
     user = p.user
     if user.totp_enabled_at is not None:
         raise ApiError(409, "already_enabled", "two-step sign-in is already on")
-    _check_password(request, s, user, body.password, "auth.2fa_enable")
+    attempt = _asked_again(request, s, user, "auth.2fa_enable", body.password)
     secret = body.secret.strip().replace(" ", "").upper()
-    if not totp.valid_secret(secret):
-        raise ApiError(400, "invalid_secret", "the secret is not valid; start again")
-    step = totp.matching_step(secret, body.code, after=None)
+    step = totp.matching_step(secret, body.code, after=None) if totp.valid_secret(secret) else None
     if step is None:
+        # The secret is the one this browser was just given: a code that does not match it
+        # is a clock that is off or a slip of the finger, not a guess at anything.
+        s.delete(attempt)
+        s.commit()
+        if not totp.valid_secret(secret):
+            raise ApiError(400, "invalid_secret", "the secret is not valid; start again")
         raise ApiError(400, "invalid_code", "the code does not match; check the time on your phone")
     codes = totp.new_recovery_codes()
     user.totp_secret, user.totp_enabled_at, user.totp_last_step = secret, utcnow(), step
     user.recovery_codes = [totp.recovery_hash(c) for c in codes]
     # Whoever else is signed in did so without the second step.
-    keep = p.session.id if p.session is not None else -1
-    s.execute(delete(AuthSession).where(AuthSession.user_id == user.id, AuthSession.id != keep))
-    audit(request, s, "auth.2fa_enable", user)
+    s.execute(delete(AuthSession).where(AuthSession.user_id == user.id, AuthSession.id != p.session.id))
+    _confirmed(attempt)
     s.commit()
     return {**_two_factor_out(request.app.state.settings, user), "recovery_codes": codes}
 
 
-def _confirm(request: Request, s: Session, p: Principal, body: SecondStepIn, action: str) -> None:
+def _confirm(request: Request, s: Session, p: Principal, body: SecondStepIn, action: str) -> AuditEvent:
+    """The password and a code, for turning two-step sign-in off or its recovery codes into
+    new ones. Wrong codes are counted like the sign-in page counts them: a code has six
+    digits, and whoever knows the password would otherwise try them all here."""
     _session_only(p)
     if p.user.totp_enabled_at is None:
         raise ApiError(409, "not_enabled", "two-step sign-in is off")
-    _check_password(request, s, p.user, body.password, action)
+    attempt = _asked_again(request, s, p.user, action, body.password)
+    attempt.target_type, attempt.details = "two_factor", {"reason": "code"}
+    s.commit()
+    since = utcnow() - timedelta(minutes=request.app.state.settings.login_window_minutes)
+    if s.scalar(_wrong_answers(p.user, since).where(AuditEvent.target_type == "two_factor")) > TWO_FACTOR_MAX_FAILURES:
+        audit_log.blocked(s, attempt, since)
+        raise ApiError(429, "too_many_attempts", "too many wrong codes; try again later")
     if _second_step(s, p.user, body.code) is None:
         s.rollback()
-        audit(request, s, action, p.user, outcome="failure", details={"reason": "code"})
-        s.commit()
         raise ApiError(400, "invalid_code", "the code is wrong, or it was used already")
+    return attempt
 
 
 @router.post("/2fa/disable")
@@ -299,10 +342,10 @@ def two_factor_disable(body: SecondStepIn, request: Request, p: Principal = Depe
     settings = request.app.state.settings
     if p.user.totp_enabled_at is not None and two_factor_required(settings, p.user):
         raise ApiError(409, "two_factor_required", "this server requires two-step sign-in for your account")
-    _confirm(request, s, p, body, "auth.2fa_disable")
+    attempt = _confirm(request, s, p, body, "auth.2fa_disable")
     user = p.user
     user.totp_secret = user.totp_enabled_at = user.totp_last_step = user.recovery_codes = None
-    audit(request, s, "auth.2fa_disable", user)
+    _confirmed(attempt)
     s.commit()
     return _two_factor_out(settings, user)
 
@@ -310,10 +353,10 @@ def two_factor_disable(body: SecondStepIn, request: Request, p: Principal = Depe
 @router.post("/2fa/recovery-codes")
 def new_recovery_codes(body: SecondStepIn, request: Request, p: Principal = Depends(principal),
                        s: Session = Depends(db_session)):
-    _confirm(request, s, p, body, "auth.2fa_recovery_codes")
+    attempt = _confirm(request, s, p, body, "auth.2fa_recovery_codes")
     codes = totp.new_recovery_codes()
     p.user.recovery_codes = [totp.recovery_hash(c) for c in codes]
-    audit(request, s, "auth.2fa_recovery_codes", p.user)
+    _confirmed(attempt)
     s.commit()
     return {**_two_factor_out(request.app.state.settings, p.user), "recovery_codes": codes}
 
@@ -337,6 +380,7 @@ def _session_out(row: AuthSession, current: AuthSession | None) -> dict:
 @router.get("/sessions")
 def list_sessions(p: Principal = Depends(principal), s: Session = Depends(db_session)):
     """The browsers signed in to this account, most recently used first."""
+    _session_only(p, "signed-in browsers can only be seen")
     rows = s.scalars(
         select(AuthSession)
         .where(AuthSession.user_id == p.user.id, AuthSession.expires_at > utcnow())
@@ -348,10 +392,11 @@ def list_sessions(p: Principal = Depends(principal), s: Session = Depends(db_ses
 @router.delete("/sessions/{session_id}", status_code=204)
 def end_session(session_id: int, request: Request, response: Response, p: Principal = Depends(principal),
                 s: Session = Depends(db_session)):
+    _session_only(p, "signed-in browsers can only be signed out")
     row = s.get(AuthSession, session_id)
     if row is None or row.user_id != p.user.id:
         raise ApiError(404, "not_found", "this browser is not signed in")
-    current = p.session is not None and row.id == p.session.id
+    current = row.id == p.session.id
     audit(request, s, "auth.session_end", p.user, target_type="session", target_id=row.id,
           details={"user_agent": row.user_agent, "ip": row.last_ip or row.ip})
     s.delete(row)
@@ -363,8 +408,9 @@ def end_session(session_id: int, request: Request, response: Response, p: Princi
 
 @router.post("/sessions/end-others")
 def end_other_sessions(request: Request, p: Principal = Depends(principal), s: Session = Depends(db_session)):
-    keep = p.session.id if p.session is not None else -1
-    ended = s.execute(delete(AuthSession).where(AuthSession.user_id == p.user.id, AuthSession.id != keep)).rowcount
+    _session_only(p, "signed-in browsers can only be signed out")
+    ended = s.execute(delete(AuthSession).where(AuthSession.user_id == p.user.id,
+                                                AuthSession.id != p.session.id)).rowcount
     audit(request, s, "auth.session_end", p.user, details={"others": ended})
     s.commit()
     return {"ended": ended}
@@ -372,11 +418,11 @@ def end_other_sessions(request: Request, p: Principal = Depends(principal), s: S
 
 @router.get("/tokens")
 def list_tokens(p: Principal = Depends(principal), s: Session = Depends(db_session)):
-    tokens = s.scalars(
-        select(ApiToken)
-        .where(ApiToken.user_id == p.user.id, ApiToken.revoked_at.is_(None))
-        .order_by(ApiToken.id)
-    ).all()
+    """The account's tokens and WebDAV passwords. Asked with a token: that token alone."""
+    query = select(ApiToken).where(ApiToken.user_id == p.user.id, ApiToken.revoked_at.is_(None))
+    if p.token is not None:
+        query = query.where(ApiToken.id == p.token.id)
+    tokens = s.scalars(query.order_by(ApiToken.id)).all()
     return {"items": [_token_out(t) for t in tokens]}
 
 
@@ -405,7 +451,8 @@ def create_token(body: TokenIn, request: Request, p: Principal = Depends(princip
 def revoke_token(token_id: int, request: Request, p: Principal = Depends(principal),
                  s: Session = Depends(db_session)):
     token = s.get(ApiToken, token_id)
-    if token is None or token.user_id != p.user.id or token.revoked_at is not None:
+    if (token is None or token.user_id != p.user.id or token.revoked_at is not None
+            or (p.token is not None and token.id != p.token.id)):  # a token knows of itself only
         raise ApiError(404, "not_found", "token not found")
     token.revoked_at = utcnow()
     audit(request, s, "token.revoke", p.user, target_type="token", target_id=token.id)

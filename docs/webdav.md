@@ -7,6 +7,9 @@ rclone. The address is `https://files.example.org/dav/`; the account page shows 
 The top level lists the locations you can open, by name, and each is a folder. What you
 may do is what you may do in the web interface: read access to read, write access to
 change. Locations that are turned off are not shown, nor are names that contain a slash.
+Files whose names are not UTF-8 are not listed (the web interface does not show them
+either), and a control character in a name is shown as `�`; the file is opened under the
+address the listing gives.
 
 ## WebDAV passwords
 

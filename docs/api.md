@@ -19,6 +19,9 @@ curl -H "Authorization: Bearer $TOKEN" $DIRHIVE/api/auth/me
 
 A token acts as the user who made it, with that user's access, until it expires or is
 revoked (`DELETE /api/auth/tokens/{id}`). Requests with a token need no CSRF header.
+What decides who can sign in is left to a signed-in browser: a token cannot change the
+password or two-step sign-in, see or end the browsers signed in (`403`), or make tokens;
+`GET /api/auth/tokens` shows it only itself, and it can revoke only itself.
 
 `POST /api/auth/tokens` takes `{"name": ..., "expires_days": ..., "scope": ...}`. The scope
 is `api` (the default: the REST API, and WebDAV), `dav` (WebDAV only) or `dav_read`
@@ -40,8 +43,11 @@ Answers are JSON. Errors have one shape, with a stable `code` to act on:
 
 `503` with code `busy` means the server is busy making thumbnails or reading archives: try
 again a little later. `429` (`too_many_attempts`) comes from sign-in after too many failed
-attempts. A request body that is not an upload may be 16 MiB (`413 too_large`); uploads
-are streamed and have their own limit (`DIRHIVE_MAX_UPLOAD_BYTES`).
+attempts, and from the requests that ask for the password again (a new password, two-step
+sign-in) after too many wrong passwords or codes. `422 invalid_request` is a request
+that does not have the shape it should, also an id too large to be one. A request body
+that is not an upload may be 16 MiB (`413 too_large`); uploads are streamed and have
+their own limit (`DIRHIVE_MAX_UPLOAD_BYTES`).
 
 Paths are always relative to the location's top folder, with `/` between parts and no
 leading slash (`""` is the top folder itself).
@@ -204,11 +210,14 @@ Turning it on: `POST /api/auth/2fa/setup` gives a new key (`secret`, `uri`, and 
 then `POST /api/auth/2fa/enable` with `secret`, a `code` from the app and the `password`
 turns it on and answers ten recovery codes, shown that once. `GET /api/auth/2fa` tells
 the state; `/disable` and `/recovery-codes` take a code and the password. API tokens
-cannot change these.
+cannot change these. Wrong passwords here and at `POST /api/auth/password` are counted
+together for the user, like failed sign-ins but apart from them, and wrong codes up to
+five; after that the answer is `429 too_many_attempts` until the time counted
+(`DIRHIVE_LOGIN_WINDOW_MINUTES`) has passed, also for the right password or code.
 
 The browsers signed in: `GET /api/auth/sessions`, `DELETE /api/auth/sessions/{id}`,
-`POST /api/auth/sessions/end-others`. Administrators: `POST /api/users/{id}/2fa/reset`
-and `POST /api/users/{id}/sign-out`.
+`POST /api/auth/sessions/end-others`, from a signed-in browser only. Administrators:
+`POST /api/users/{id}/2fa/reset` and `POST /api/users/{id}/sign-out`.
 
 ## Notifications
 
@@ -430,10 +439,14 @@ too_many_passwords` after 20 wrong ones in ten minutes. A password is kept in th
 memory only, for the session or token that gave it. A job is handed it in a file of its
 own in the data folder (`secrets/`, readable only by DirHive), whose name goes into the
 job's parameters (shown as `"password": true`) and which is removed when the job ends, so
-it is never in the database; a retried job asks for it again (`password_needed`). The
-extraction fails with `encrypted_archive` without the password and `wrong_password` with
-a wrong one. Encrypted archives cannot be changed (removing, adding, renaming:
-`encrypted_readonly`), but they can be packed again with another password or none.
+it is never in the database. Retrying such a job (`POST /api/jobs/{id}/retry`) therefore
+needs the password again: in the body (`{"password": ..., "new_password": ...}`, the
+second for a job that wrote an archive with another password), or the one given to
+`archive/unlock`; without either the answer is `409 password_required`, whose `details`
+say which is missing. The extraction fails with `encrypted_archive` without the password
+and `wrong_password` with a wrong one. Encrypted archives cannot be changed (removing,
+adding, renaming: `encrypted_readonly`), but they can be packed again with another
+password or none.
 
 ## Packing an archive again
 
@@ -845,3 +858,13 @@ duplicate searches) runs as jobs. Starting one answers `202` with `{"job": {...}
 `"existing": true` when the same work was already queued or running); follow it with
 `GET /api/jobs/{id}` (state `queued`, `running`, `succeeded`, `failed` or `cancelled`,
 plus `progress` and, at the end, `result`), stop it with `POST /api/jobs/{id}/cancel`.
+
+A failed or cancelled job is queued again with `POST /api/jobs/{id}/retry` (`202` with the
+new job), by anyone who could start one like it now: write access to the job's location
+for most, to both locations for a move, manage for an index run of a whole location. A
+job that had a password needs it again (see [Encrypted archives](#encrypted-archives)).
+
+A job runs with the access its starter has when a worker takes it. If the location was
+taken away from them or their account turned off while it waited, it ends `failed` with
+the error `not run: ...` and nothing is done. Index runs are done whoever asked for them,
+and a job that is already running is not stopped.

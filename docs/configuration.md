@@ -25,7 +25,7 @@ API never show either.
 |---|---|---|
 | `DIRHIVE_SESSION_HOURS` | `12` | How long a sign-in lasts |
 | `DIRHIVE_COOKIE_SECURE` | `true` | Send the session cookie over HTTPS only (browsers also keep it on http://localhost). Set `false` only to try DirHive over plain HTTP on a trusted network |
-| `DIRHIVE_LOGIN_MAX_FAILURES` | `10` | Failed sign-ins for one user name from one address before that is paused. One address may fail five times as often in all, and one user name ten times as often from all addresses together. Attempts made while paused do not count |
+| `DIRHIVE_LOGIN_MAX_FAILURES` | `10` | Failed sign-ins for one user name from one address before that is paused. One address may fail five times as often in all, and one user name ten times as often from all addresses together. Attempts made while paused do not count. An IPv6 address counts as its /64 network. Wrong passwords where a signed-in user is asked for the password again are limited by the same number, per user |
 | `DIRHIVE_LOGIN_WINDOW_MINUTES` | `15` | The window in which failed sign-ins are counted |
 | `DIRHIVE_ADMIN_PASSWORD` | none | Read by `dirhive create-admin` instead of asking for the password |
 | `DIRHIVE_TWO_FACTOR` | `optional` | Two-step sign-in: `optional` (each user decides), `admins` (required for administrators) or `all` (required for everyone). Until a required user turns it on, they can only reach their account page; API tokens and WebDAV passwords keep working |

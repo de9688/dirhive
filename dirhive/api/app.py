@@ -120,7 +120,11 @@ def _serve_web(app: FastAPI, web_dir: Path) -> None:
     def web_page(page: str):
         if page in ("api", "plugins", "dav") or page.startswith(("api/", "plugins/", "dav/")):
             raise errors.ApiError(404, "not_found", "no such API endpoint")
-        candidate = (root / page).resolve() if page else index
-        if page and candidate.is_file() and root in candidate.parents and "/" not in page:
-            return FileResponse(candidate)  # favicon and the like
+        if page and "/" not in page:
+            try:
+                candidate = (root / page).resolve()
+                if candidate.is_file() and root in candidate.parents:
+                    return FileResponse(candidate)  # favicon and the like
+            except (OSError, ValueError):
+                pass  # a name longer than a file's can be, or with a NUL in it: no such file
         return FileResponse(index, headers={"Cache-Control": "no-cache"})

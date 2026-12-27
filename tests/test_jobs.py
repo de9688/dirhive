@@ -315,3 +315,43 @@ def test_a_job_an_earlier_version_left_queued_and_to_be_cancelled_is_ended(db, s
     assert (j.state, j.finished_at is not None) == ("cancelled", True)
     assert events(db, jid)[-1] == "cancelled before it started"
     assert q.reap() == 0
+
+
+def test_index_wait_does_the_job_it_queued_and_leaves_the_rest_to_the_worker(db, settings, tree, monkeypatch,
+                                                                             capsys):
+    """`dirhive index NAME --wait` ran every job that was queued, in its own process: the
+    copy or extraction a user had left waiting was done as whoever typed the command, which
+    is often root, and its files were root's."""
+    from dirhive import jobs
+    from dirhive.cli import main
+    from dirhive.jobs import SUCCEEDED
+
+    from conftest import add_location
+
+    loc = add_location(db, tree, "media")
+    ran = []
+    jobs.register("someone.elses")(lambda ctx, params: ran.append(ctx.job_id))
+    monkeypatch.setenv("DIRHIVE_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("DIRHIVE_DATABASE_URL", db.url_string())
+    try:
+        waiting = queue(db, kind="someone.elses", priority=5)  # more urgent than the index run
+        assert main(["index", "media", "--wait"]) == 0
+        out = capsys.readouterr().out
+        assert ": succeeded" in out and "files: 5" in out
+        assert ran == [] and job(db, waiting).state == "queued"
+
+        # A worker that has the job, or takes it first, is waited for.
+        with db.sessions() as s:
+            index = enqueue(s, "index", {"location_id": loc}, location_id=loc, concurrency_key=f"index:{loc}").id
+            s.commit()
+        q = Queue(db.sessions, 30)
+        assert q.claim("the-worker", ["index"]).id == index
+        timer = threading.Timer(0.3, lambda: q.finish(index, "the-worker", SUCCEEDED, result={"files": 7}))
+        timer.start()
+        assert main(["index", "media", "--wait"]) == 0
+        timer.join()
+        out = capsys.readouterr().out
+        assert f"index job {index} queued" in out and f"job {index}: succeeded" in out and "files: 7" in out
+        assert ran == [] and job(db, waiting).state == "queued"
+    finally:
+        jobs.unregister("someone.elses")

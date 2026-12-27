@@ -62,8 +62,11 @@ def matching_step(secret: str, code: str, *, after: int | None, now: float | Non
     """The step ``code`` belongs to, if it is right for now (give or take one step) and
     later than ``after``, the step of the last accepted code."""
     code = code.strip().replace(" ", "")
-    if len(code) != DIGITS or not code.isdigit():
+    if len(code) != DIGITS or not code.isdecimal():
         return None
+    # Digits typed in another script or at full width (a keyboard set to Chinese or Japanese
+    # does that) are the same digits; compare_digest takes ASCII only.
+    code = "".join(str(int(c)) for c in code)
     current = step_now(now)
     found = None
     for step in (current - 1, current, current + 1):

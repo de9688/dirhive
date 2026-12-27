@@ -96,7 +96,7 @@ from dataclasses import dataclass, field
 from sqlalchemy.exc import IntegrityError
 
 from . import events, index_ops
-from .jobs import JobCancelled, JobContext, JobInterrupted, register
+from .jobs import JobCancelled, JobContext, JobInterrupted, in_location, register
 from .models import Location
 from .paths import join, normalize, split
 from .storage import adapter_for
@@ -1653,7 +1653,7 @@ def _counts(stats: Stats) -> dict:
             "invalid": stats.invalid, "structure": stats.structure}
 
 
-@register(TEXT_MERGE)
+@register(TEXT_MERGE, access=in_location)
 def merge(ctx: JobContext, params: dict) -> dict:
     if ctx.resume.get("merged"):
         return ctx.resume["merged"]  # written before the worker stopped; do not merge what is left again

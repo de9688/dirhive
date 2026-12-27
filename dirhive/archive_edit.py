@@ -32,7 +32,7 @@ from .archive_pack import _members
 from .archives import (CONVERT_FORMATS, MAX_ENTRIES, _DIR_FD, _NEW_FILE, _SPLIT, ArchiveError, _Opened,
                        _files_of, _list_new, _python_child, _sevenzip, _stem, _write_list, check_opened,
                        list_archive, put_in_place, record_volumes_trashed, resolve, sevenzip_path, tar_compression)
-from .jobs import JobContext, register
+from .jobs import JobContext, in_location, register
 from .paths import join, normalize, split
 from .storage.base import StorageError
 from .textmerge import created, failing, open_location
@@ -99,7 +99,7 @@ class Plan:
         return files, dirs
 
 
-@register(ARCHIVE_EDIT)
+@register(ARCHIVE_EDIT, access=in_location)
 @failing
 def edit(ctx: JobContext, params: dict) -> dict:
     location, adapter = open_location(ctx, params)

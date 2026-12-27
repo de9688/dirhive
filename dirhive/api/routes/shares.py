@@ -318,20 +318,20 @@ def _find(s: Session, token: str) -> tuple[Share, Location]:
     return share, location
 
 
-def _unlock_failures(s: Session, share: Share, ip: str) -> tuple[int, int]:
+def _unlock_failures(s: Session, share: Share, source: str) -> tuple[int, int]:
     since = utcnow() - UNLOCK_WINDOW
     failed = select(func.count()).select_from(AuditEvent).where(
         AuditEvent.action == "share.unlock", AuditEvent.outcome == "failure",
         AuditEvent.target_type == "share", AuditEvent.target_id == str(share.id),
         AuditEvent.created_at >= since)
-    return s.scalar(failed.where(AuditEvent.ip == ip)), s.scalar(failed)
+    return s.scalar(failed.where(AuditEvent.source == source)), s.scalar(failed)
 
 
 def _try_password(request: Request, s: Session, share: Share, password: str, *, log_success: bool = True) -> bool:
     # Written down first as a failure, so that attempts made at the same time all count.
     attempt = _visitor_audit(request, s, "share.unlock", share, outcome="failure")
     s.commit()
-    here, everywhere = _unlock_failures(s, share, client_ip(request))
+    here, everywhere = _unlock_failures(s, share, attempt.source)
     if here > UNLOCK_MAX_FAILURES or everywhere > UNLOCK_MAX_FAILURES * 5:
         audit_log.blocked(s, attempt, utcnow() - UNLOCK_WINDOW)
         raise ApiError(429, "too_many_attempts", "too many wrong passwords; try again later")
@@ -349,7 +349,8 @@ def _unlocked(request: Request, s: Session, share: Share) -> bool:
     if share.password_hash is None:
         return True
     cookie = request.cookies.get(SHARE_COOKIE, "")
-    if cookie and hmac.compare_digest(cookie, shares.unlock_value(share)):
+    # As bytes: a cookie can hold anything, and compare_digest takes text only when it is ASCII.
+    if cookie and hmac.compare_digest(cookie.encode(), shares.unlock_value(share).encode()):
         return True
     sent = request.headers.get(PASSWORD_HEADER)
     return bool(sent) and _try_password(request, s, share, sent, log_success=False)
@@ -451,7 +452,7 @@ def _began_here(request: Request, s: Session, share: Share, path: str) -> bool:
     """Whether this address began a download of ``path`` that was counted, a while ago at most."""
     began = s.scalars(select(AuditEvent.details).where(
         AuditEvent.action == "share.download", AuditEvent.target_type == "share",
-        AuditEvent.target_id == str(share.id), AuditEvent.ip == client_ip(request),
+        AuditEvent.target_id == str(share.id), AuditEvent.source == audit_log.source_of(client_ip(request)),
         AuditEvent.created_at >= utcnow() - RESUME_WINDOW).order_by(AuditEvent.id.desc()).limit(_RESUME_LOOK))
     return any(d and d.get("what") == "file" and d.get("path") == path for d in began)
 

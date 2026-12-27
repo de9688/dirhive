@@ -27,6 +27,7 @@ import os
 import re
 import uuid
 import xml.etree.ElementTree as ET  # nosec B405 - documents with a DTD are refused first (see _parse_xml)
+import xml.parsers.expat as expat  # nosec B406 - used to refuse them
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -40,6 +41,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from ... import events, index_ops
+from ...audit import source_of
 from ...models import ApiToken, AuditEvent, DavLock, Grant, Location, TrashItem, User
 from ...paths import PathError, normalize
 from ...security import token_digest
@@ -93,9 +95,30 @@ _STORAGE_STATUS = {
 }
 
 
+# What XML 1.0 has no way to write, not even as "&#1;": most control characters.
+_NOT_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
 def _esc(text: str) -> str:
-    """Text for XML content (attributes go through html.escape with quotes)."""
-    return html.escape(text, quote=False)
+    """Text for XML content (attributes go through html.escape with quotes). A file name
+    can hold what XML cannot, such as a control character: it is shown as U+FFFD, so that
+    one such name does not make a whole listing something no client can read. The address
+    of the file is written another way (percent-escaped) and stays exact."""
+    return html.escape(_NOT_XML.sub("\ufffd", text), quote=False)
+
+
+def _listed(entry: EntryInfo) -> bool:
+    """Whether a folder's entry is offered: files and folders (links are not followed), and
+    those only under names that are UTF-8. A name that is not cannot be written in an
+    address or in XML and is refused in every path; the index leaves such files out too.
+    One of them must not keep the folder it is in from being listed."""
+    if entry.kind not in ("file", "dir"):
+        return False
+    try:
+        entry.name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 class DavError(Exception):
@@ -243,14 +266,14 @@ def _authenticate(request: Request, s: Session) -> Caller:
         raise _unauthorized()
     # The same kind of limits as the sign-in page, counted apart from it. A blocked attempt
     # is not written down: clients repeat every request, and the log would fill up.
-    ip = client_ip(request)
+    source = source_of(client_ip(request))  # the addresses of one IPv6 network count as one
     since = utcnow() - timedelta(minutes=settings.login_window_minutes)
     failed = select(func.count()).select_from(AuditEvent).where(
         AuditEvent.action == "dav.login", AuditEvent.outcome == "failure", AuditEvent.created_at >= since,
     )
     limit = settings.login_max_failures
-    if (s.scalar(failed.where(AuditEvent.username == username, AuditEvent.ip == ip)) >= limit
-            or s.scalar(failed.where(AuditEvent.ip == ip)) >= limit * 5
+    if (s.scalar(failed.where(AuditEvent.username == username, AuditEvent.source == source)) >= limit
+            or s.scalar(failed.where(AuditEvent.source == source)) >= limit * 5
             or s.scalar(failed.where(AuditEvent.username == username)) >= limit * 10):
         raise DavError(429, "too many wrong passwords; try again later",
                        headers={"Retry-After": str(settings.login_window_minutes * 60)})
@@ -444,15 +467,33 @@ def _parse_xml(body: bytes) -> ET.Element | None:
     if not body.strip():
         return None
     try:
-        text = body.decode("utf-8")
+        body.decode("utf-8")
     except UnicodeDecodeError:
         raise DavError(400, "XML request bodies must be UTF-8") from None
-    if "<!DOCTYPE" in text or "<!ENTITY" in text:
-        raise DavError(400, "XML with a document type declaration is not accepted")
+    # No document type: with one come entities, which can be made to grow without end. The
+    # parser is asked, since it is the one that knows a declaration when it meets it: the
+    # letters "<!DOCTYPE" are not in a document it reads as UTF-16, which bytes that pass
+    # for UTF-8 can be. It stops at the declaration, before anything in it is looked at.
+    look = expat.ParserCreate()
+    look.StartDoctypeDeclHandler = _no_doctype
+    try:
+        look.Parse(body, True)
+    except _HasDoctype:
+        raise DavError(400, "XML with a document type declaration is not accepted") from None
+    except expat.ExpatError:
+        raise DavError(400, "the request body is not valid XML") from None
     try:
         return ET.fromstring(body)  # nosec B314 - without a DTD there are no entities to expand
     except ET.ParseError:
         raise DavError(400, "the request body is not valid XML") from None
+
+
+class _HasDoctype(Exception):
+    pass
+
+
+def _no_doctype(*_declaration) -> None:
+    raise _HasDoctype
 
 
 def _name_of(tag: str) -> tuple[str, str]:
@@ -624,7 +665,7 @@ def _propfind(call: Call) -> Response:
         yield _response(first, mode, names)
         try:
             for entry in adapter.list_dir(target.rel):
-                if entry.kind in ("file", "dir"):  # links are not followed, so not offered
+                if _listed(entry):
                     yield _response(resource(entry), mode, names)
         except StorageError as exc:
             log.warning("WebDAV listing of %s:%s stopped: %s", location.id, target.rel, exc)
@@ -653,7 +694,7 @@ def _get(call: Call) -> Response:
         up = _href(target.location.name, index_ops.parent_of(target.rel), True) if target.rel else _href(None)
         rows = [("../", up)]
         for entry in adapter.list_dir(target.rel):
-            if entry.kind in ("file", "dir"):
+            if _listed(entry):
                 folder = entry.kind == "dir"
                 rows.append((entry.name + ("/" if folder else ""), _href(target.location.name, entry.path, folder)))
                 if len(rows) > LISTING_PAGE_MAX:

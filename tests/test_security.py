@@ -2,6 +2,7 @@
 # Copyright (C) 2026 DirHive contributors
 """Attacks found in the security review before the first release: each must fail."""
 
+import base64
 import dataclasses
 import io
 import json
@@ -19,7 +20,7 @@ from fastapi import APIRouter
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
-from dirhive import limits, plugins, preview
+from dirhive import jobsecrets, limits, plugins, preview
 from dirhive.api import create_app
 from dirhive.archives import _parse_slt, _sevenzip_problem, sevenzip_path
 from dirhive.config import Settings
@@ -111,6 +112,7 @@ class _JobPlugin:
 
     def setup(self, ctx):
         ctx.add_job("work", lambda ctx, params: {}, can_retry=self.can_retry)
+        ctx.add_job("change", lambda ctx, params: {}, access=lambda params: [(params["where"], "write")])
 
 
 @pytest.mark.parametrize("can_retry, status", [(None, 403), (lambda s, user, job: True, 202)])
@@ -130,6 +132,173 @@ def test_plugin_jobs_are_retried_by_admins_unless_the_plugin_says_who_may(db, se
             assert site.admin.post(f"/api/jobs/{job_id}/retry").status_code == 202
     finally:
         plugins.reset()
+
+
+def test_a_job_runs_with_the_access_its_starter_has_when_it_runs(db, settings, site):
+    """Access was looked at when a job was queued and not again when it ran: a copy left
+    waiting was made although an administrator had since taken the location away from
+    whoever started it, or turned their account off."""
+    from dirhive.tasks import queue_index
+
+    xavier = add_user(db, "xavier")
+    site.grant(xavier, site.la, "read")
+    site.grant(xavier, site.lb, "write")
+
+    def copy():
+        r = site.login("xavier").post(f"/api/locations/{site.la}/copy", json={
+            "paths": ["secret.txt"], "target_location_id": site.lb, "target": ""})
+        assert r.status_code == 202, r.text
+        return r.json()["job"]["id"]
+
+    def run(job_id):
+        Worker(db, settings).run_until_idle()
+        with db.sessions() as s:
+            row = s.get(Job, job_id)
+            return row.state, row.error
+
+    job = copy()
+    site.grant(xavier, site.la, None)  # the source is taken away
+    assert run(job) == ("failed", "not run: xavier, who started this job, no longer has read access to a")
+    site.grant(xavier, site.la, "read")
+    job = copy()
+    site.grant(xavier, site.lb, "read")  # the target may only be read now
+    assert run(job) == ("failed", "not run: xavier, who started this job, no longer has write access to b")
+    site.grant(xavier, site.lb, "write")
+    job = copy()
+    assert site.admin.patch(f"/api/locations/{site.la}", json={"enabled": False}).status_code == 200
+    assert run(job)[0] == "failed"  # a location that is turned off is nobody's but an administrator's
+    assert site.admin.patch(f"/api/locations/{site.la}", json={"enabled": True}).status_code == 200
+    job = copy()
+    assert site.admin.patch(f"/api/users/{xavier}", json={"is_active": False}).status_code == 200
+    assert run(job) == ("failed", "not run: the account that started this job has been turned off")
+    assert not (site.b / "secret.txt").exists()
+
+    # An index run is the location's own work and is done whoever asked for it: the one
+    # that follows an upload must not be left out because its user has gone since.
+    with db.sessions() as s:
+        index = queue_index(s, site.lb, "", xavier).id
+        s.commit()
+    assert run(index)[0] == "succeeded"
+    # With the access it was started with, a job runs; so do an administrator's.
+    assert site.admin.patch(f"/api/users/{xavier}", json={"is_active": True}).status_code == 200
+    assert run(copy())[0] == "succeeded" and (site.b / "secret.txt").read_text() == "secret"
+    r = site.admin.post(f"/api/locations/{site.la}/copy", json={
+        "paths": ["secret.txt"], "target_location_id": site.lb, "target": "", "on_conflict": "rename"})
+    assert run(r.json()["job"]["id"])[0] == "succeeded"
+
+    # A plugin's job that does not say what it needs: its starter must at least still see
+    # the location it was started in. One that says so is held to that, and is retried by
+    # whoever has it.
+    plugins.reset()
+    plugins.load(settings, db, found=[_JobPlugin()])
+    try:
+        def work(kind="jobby.work", **params):
+            with db.sessions() as s:
+                made = Job(kind=kind, state="queued", params=params, location_id=site.la, created_by=xavier)
+                s.add(made)
+                s.commit()
+                return made.id
+
+        site.grant(xavier, site.la, None)
+        assert run(work())[0] == "failed"
+        site.grant(xavier, site.la, "read")
+        assert run(work())[0] == "succeeded"
+        change = work("jobby.change", where=site.la)
+        assert run(change) == ("failed", "not run: xavier, who started this job, no longer has write access to a")
+        x = site.login("xavier")
+        assert x.post(f"/api/jobs/{change}/retry").status_code == 403
+        site.grant(xavier, site.la, "write")
+        again = x.post(f"/api/jobs/{change}/retry")
+        assert again.status_code == 202 and run(again.json()["id"])[0] == "succeeded"
+    finally:
+        plugins.reset()
+
+
+KINDS = ("text_merge", "text_split", "text_compare", "text_stats", "text_join", "text_append", "archive_create",
+         "archive_clean", "archive_edit", "archive_convert", "extract", "duplicates", "dedupe")
+
+
+def test_a_job_is_retried_by_whoever_may_start_one_like_it(db, settings, site):
+    """Of the jobs users start, only copies, extractions and the duplicate tools could be
+    retried by them. For the text and archive tools the button was there all the same, and
+    the answer was that only an administrator can."""
+    walt = add_user(db, "walt")
+    site.grant(walt, site.la, "write")
+    w = site.login("walt")
+    with db.sessions() as s:
+        jobs = {}
+        for kind in KINDS:
+            job = Job(kind=kind, state=FAILED, params={"location_id": site.la, "path": "a.txt"},
+                      location_id=site.la, created_by=walt)
+            s.add(job)
+            s.flush()
+            jobs[kind] = job.id
+        s.commit()
+    for kind, job_id in jobs.items():
+        r = w.post(f"/api/jobs/{job_id}/retry")
+        assert r.status_code == 202 and r.json()["kind"] == kind, (kind, r.text)
+        assert w.post(f"/api/jobs/{r.json()['id']}/cancel").status_code == 200
+    # It needs what starting one needs: with read access alone there is nothing to retry.
+    site.grant(walt, site.la, "read")
+    for kind, job_id in jobs.items():
+        r = w.post(f"/api/jobs/{job_id}/retry")
+        assert r.status_code == 403 and r.json()["error"]["code"] == "forbidden", kind
+        assert site.admin.post(f"/api/jobs/{job_id}/retry").status_code == 202
+
+
+def test_a_retry_is_given_the_password_again(db, settings, site, monkeypatch):
+    """A job's password is removed when the job ends. A retry was queued without one and
+    could only fail: it opened the encrypted archive with no password, or wrote the new
+    archive without the one it was to have."""
+    from dirhive.api.routes import jobs as routes
+
+    walt = add_user(db, "walt")
+    site.grant(walt, site.la, "write")
+    w = site.login("walt")
+
+    def failed(kind, **params):
+        with db.sessions() as s:
+            job = Job(kind=kind, state=FAILED, params={"location_id": site.la, **params}, location_id=site.la,
+                      created_by=walt)
+            s.add(job)
+            s.commit()
+            return job.id
+
+    def retry(job_id, **body):
+        r = w.post(f"/api/jobs/{job_id}/retry", json=body or None)
+        if r.status_code != 202:
+            return r.status_code, r.json()["error"]["code"], r.json()["error"].get("details")
+        assert "secret" not in r.json()["params"] and "new_secret" not in r.json()["params"]
+        with db.sessions() as s:
+            params = s.get(Job, r.json()["id"]).params
+        assert w.post(f"/api/jobs/{r.json()['id']}/cancel").status_code == 200
+        return [jobsecrets.get(settings, params.get(name)) for name in ("secret", "new_secret")]
+
+    gone = "A" * 43  # the name of a secret that was removed with its job
+    extract = failed("extract", path="x.zip", secret=gone)
+    assert retry(extract) == (409, "password_required", {"password": True})
+    assert retry(extract, password="pässword 1") == ["pässword 1", None]
+    assert retry(extract, password="line\nbreak") == (400, "bad_password", None)
+    # A conversion that gave the new archive another password needs both again; one that
+    # kept the archive's own needs it once.
+    convert = failed("archive_convert", path="x.7z", format="zip", secret=gone, new_secret=gone)
+    assert retry(convert) == (409, "password_required", {"password": True, "new_password": True})
+    assert retry(convert, password="old") == (409, "password_required", {"new_password": True})
+    assert retry(convert, password="old", new_password="nöt for zip")[:2] == (400, "bad_password")
+    assert retry(convert, password="old", new_password="new") == ["old", "new"]
+    kept = failed("archive_convert", path="x.7z", format="7z", secret=gone, new_secret=gone, same_password=True)
+    assert retry(kept) == (409, "password_required", {"password": True})
+    assert retry(kept, password="the same") == ["the same", "the same"]
+    assert retry(kept, password="the old", new_password="another") == ["the old", "another"]
+    packed = failed("archive_create", paths=["secret.txt"], dest="", name="x", format="zip", secret=gone)
+    assert retry(packed) == (409, "password_required", {"password": True})
+    assert retry(packed, password="nöt for zip")[:2] == (400, "bad_password")
+    assert retry(packed, password="for the new zip") == ["for the new zip", None]
+    # The password the archive was unlocked with a while ago is used without asking.
+    monkeypatch.setattr(routes, "_remembered", lambda p, location_id, rel: "from before" if rel == "x.zip" else None)
+    assert retry(extract) == ["from before", None]
+    # A job that had none is retried as before.
+    assert retry(failed("extract", path="plain.zip")) == [None, None]
 
 
 # -- files --------------------------------------------------------------------------------
@@ -225,6 +394,47 @@ def test_sign_in_limits_cannot_be_dodged_or_used_to_lock_others_out(db, settings
     # for each of them, and whoever kept trying made the database as large as they liked.
     assert Counter(outcome for _, outcome in rows) == {"failure": 18, "blocked": 2, "success": 1}
     assert sorted(ip for ip, outcome in rows if outcome == "blocked") == ["10.0.0.1", "10.0.0.3"]
+
+
+def test_the_addresses_of_one_ipv6_network_count_as_one(db, settings):
+    """Whoever has one IPv6 address has every address of its /64. Counted one by one, each
+    guess came from an address never seen before: no limit for an address was reached, and
+    the one that was left, for the user name from anywhere, locked the user out instead."""
+    from dirhive import audit
+
+    assert (audit.source_of("2001:db8:1:2::5") == audit.source_of("2001:DB8:1:2:ffff:ffff:ffff:ffff")
+            == "2001:db8:1:2::/64")
+    assert audit.source_of("2001:db8:1:3::5") == "2001:db8:1:3::/64"
+    assert audit.source_of("::ffff:198.51.100.7") == audit.source_of("198.51.100.7") == "198.51.100.7"
+    assert audit.source_of("fe80::1%eth0") == "fe80::/64"
+    assert audit.source_of("unknown") == "unknown" and audit.source_of("") == ""
+    app = create_app(dataclasses.replace(settings, trust_proxy_headers=True), db)
+    add_user(db, "carol")
+    with TestClient(app) as c:
+        def attempt(ip, password="wrong password", username="carol"):
+            return c.post("/api/auth/login", json={"username": username, "password": password},
+                          headers={"X-Forwarded-For": ip}).status_code
+
+        assert [attempt(f"2001:db8:1:2::{i:x}") for i in range(1, 41)] == [401] * 3 + [429] * 37
+        # Carol can still sign in, from her own address and from another network.
+        assert attempt("198.51.100.7", PASSWORD) == 200
+        assert attempt("2001:db8:1:3::1", PASSWORD) == 200
+        # Many names from one network are stopped as from one address (five times the limit).
+        assert [attempt(f"2001:db8:9:9::{i:x}", username=f"u{i}") for i in range(1, 17)] == [401] * 15 + [429]
+
+        # WebDAV counts its sign-ins the same way.
+        def dav(ip):
+            basic = "Basic " + base64.b64encode(b"carol:dh_wrong").decode()
+            return c.request("PROPFIND", "/dav/", headers={"Authorization": basic, "X-Forwarded-For": ip}).status_code
+
+        assert [dav(f"2001:db8:5:5::{i:x}") for i in range(1, 8)] == [401] * 3 + [429] * 4
+    with db.sessions() as s:
+        rows = s.execute(select(AuditEvent.ip, AuditEvent.source, AuditEvent.outcome)
+                         .where(AuditEvent.action == "auth.login")).all()
+    assert Counter(outcome for _, _, outcome in rows) == {"failure": 18, "blocked": 2, "success": 2}
+    # The log keeps each address as it was, and of what was refused one row for the network.
+    assert sorted(ip for ip, source, _ in rows if source == "2001:db8:1:2::/64") == [
+        f"2001:db8:1:2::{i}" for i in (1, 2, 3, 4)]
 
 
 def test_old_audit_events_go_when_a_time_to_keep_them_is_set(db, settings, monkeypatch):
