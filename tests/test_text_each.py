@@ -7,6 +7,7 @@ import dataclasses
 import json
 import os
 import random
+import stat
 from datetime import timedelta
 
 import pytest
@@ -113,6 +114,33 @@ def test_many_at_a_time_as_one_after_the_other(client, db, settings, box, extra)
     assert result["outputs"] == sorted(result["outputs"]) and result["skipped"] == sorted(result["skipped"])
     if extra.get("each_mode") != "new":
         assert files.keys() == before.keys() and result["trashed"] == result["files"]
+
+
+@pytest.mark.parametrize("mode", ["replace", "new"])
+@pytest.mark.parametrize("workers", [1, 4])
+def test_a_tidied_file_has_the_permissions_of_its_original(client, db, settings, box, mode, workers):
+    """d/f00.txt can be read by its owner only. The file written in its place, or beside it,
+    was one everybody on the server could read."""
+    c, loc = client
+    os.chmod(box / "d" / "f04.txt", 0o4640)  # set-user-ID is not passed on, as when a file is copied
+
+    def modes() -> dict[str, int]:
+        return {str(p.relative_to(box)): stat.S_IMODE(p.stat().st_mode) for p in box.rglob("*.txt")
+                if ".dirhive" not in p.parts}
+
+    before, text = modes(), (box / "d" / "f00.txt").read_bytes()
+    assert before["d/f00.txt"] == 0o600
+    job = _start(c, loc, each_mode=mode)
+    Worker(db, dataclasses.replace(settings, text_workers=workers)).run_until_idle()
+    assert _job(c, job)["state"] == "succeeded"
+    after = modes()
+    if mode == "replace":
+        assert (box / "d" / "f00.txt").read_bytes() != text  # written anew
+        assert after == {name: bits & 0o777 for name, bits in before.items()}
+    else:
+        tidy = {name: name.replace(".txt", " (tidy).txt") for name in before}
+        assert after["d/f00 (tidy).txt"] == 0o600 and after["d/f04 (tidy).txt"] == 0o640
+        assert after == before | {tidy[name]: bits & 0o777 for name, bits in before.items() if tidy[name] in after}
 
 
 def test_the_index_and_the_trash_know_every_file(client, db, settings, box):

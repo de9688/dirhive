@@ -319,6 +319,56 @@ upgrades the database).
   if they leave rows that point at rows that are not there. The same goes for the tables
   of plugins.
 
+### Fixes: text tools
+
+- With a separator other than `:`, any first column before a column that begins with `//`
+  was taken for the scheme of a web address and the two were made one, with a `:` that was
+  not in the file: `logo,//cdn.example.com/logo.png` gave `logo://cdn.example.com/logo.png`
+  as its first column. Only http, https, ftp, ftps, sftp, ws, wss and android get their
+  colon back now.
+- A file tidied in its place (`each`, `"each_mode": "replace"`) that only its owner could
+  read came out readable by everyone on the server, and so did the tidied copy written
+  next to it (`"each_mode": "new"`). Both now have the permissions of the original, as a
+  saved file and a copy do.
+- Regular expressions in `filter` were put into one expression. A word that began with
+  flags of its own (`(?i)admin`) and two words that named a group alike failed the job
+  with an error of the regular expression library, and `\1` in a word meant a group of the
+  word before it, so its lines were not found and nothing said so. Each word is now looked
+  for as it was written.
+- Requests that were accepted and then failed in the job with an internal error:
+  - splitting a UTF-16 file with half a character in it (an odd number of bytes, half a
+    surrogate pair): it is now read with a replacement character there, as a merge reads it;
+  - splitting by a column whose value is longer than a file name may be (a name was cut to
+    100 characters, which can be 300 bytes or more): the name is cut to 255 bytes;
+  - tidying each file, splitting, or sorting by length a file whose own name is so long
+    that "name (tidy).txt", "name-001.txt", "name (split)" or "name-8.txt" is too long:
+    less of the name is used;
+  - a `name_suffix` with a NUL: refused with `400 bad_steps`;
+  - a `name`, `length_rest` or `save` that no file can have (longer than 255 bytes, which
+    86 Chinese characters are; with a NUL; the name of a file DirHive is still writing):
+    refused with `400 invalid_path` by `text/merge`, `text/split`, `text/compare`,
+    `text/join` and `text/stats`.
+- `text/split` with `"by": "parts"` made fewer parts than asked for: 199 for 200 of a file
+  of 10,000 lines, and half of them for a UTF-16 file. Every part is a little longer than
+  its share, as it ends with a whole line, and each was measured from where it began, so
+  the file ran out before the last parts; a UTF-16 file was measured in the UTF-8 bytes
+  written. Part k of n now ends with the line that reaches k/n of the file, so the parts
+  are as many as asked for and no part makes the next ones shorter. Small files are cut at
+  other lines than before (ten lines of the same length into three: 4, 3, 3 lines, not
+  4, 4, 2).
+- A file of text of one byte a character with a zero byte at every even or every odd
+  place (records of 50 bytes that each end in a zero and a line end) was taken for UTF-16
+  without a byte order mark and written out as Chinese characters. It is now skipped as
+  not being text, like the same file with its zeros at the other places.
+- A line of a UTF-8 file with bytes that are wrong in UTF-8 and in GB18030 was read as
+  GB18030 when that left fewer characters unread, also when it did so by reading a wrong
+  byte and the ASCII character after it as one character: `abc\xff\xfedef` lost its `d`.
+  The characters lost this way are counted now. A line that is GB18030 is read as before.
+- Merging with helper processes listed the files without a line of the structure
+  (`skipped`, `no_line_fit`) in the order the processes got done with them: another order
+  each time, and with more than 50 such files, other files. They are listed in the order
+  of the files, as without helpers.
+
 ### Locations
 
 - Administrators can browse the server's folders when adding a location

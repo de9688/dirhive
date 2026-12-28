@@ -266,6 +266,34 @@ def test_line_text():
     assert line_text(b"caf\xe9: 1", "utf-8") == "caf\ufffd: 1"
 
 
+def test_a_wrong_byte_does_not_take_the_letter_after_it():
+    """"\\xfed" is a character in GB18030. Read so, a line of a UTF-8 file with two wrong
+    bytes had one character less unread than in UTF-8, and lost its "d" for it."""
+    assert line_text(b"abc\xff\xfedef:pw", "utf-8") == "abc\ufffd\ufffddef:pw"
+    assert line_text(b"abc\xff\xfe123:pw", "utf-8") == "abc\ufffd\ufffd123:pw"
+    # What is GB18030 stays that: there such two bytes are characters, damaged or not.
+    assert line_text("買東過:pw".encode("gb18030"), "utf-8") == "買東過:pw"
+    assert line_text("張三:密码".encode("gb18030") + b"\xff", "utf-8") == "張三:密码\ufffd"
+    assert line_text("東京:镕".encode("gb18030") + b"\xff", "utf-8") == "東京:镕\ufffd"
+
+
+def test_zero_bytes_on_one_side_are_not_always_utf16():
+    """Records of 50 bytes that end in a zero byte and a line end have their zeros where
+    UTF-16 has those of its ASCII characters: they were read as that, 25 Chinese characters
+    a record that nobody wrote."""
+    records = b"".join((b"user%04d:pw%04d" % (i, i)).ljust(48, b"x") + b"\0\n" for i in range(200))
+    assert detect_encoding(records) is None  # not text, as with the zero after the line end
+    assert detect_encoding(records.replace(b"\0\n", b"\n\0")) is None
+    accented = b"".join(f"ren\u00e9{i:04d}:motdepass\u00e9".encode().ljust(48, b"x") + b"\0\n" for i in range(200))
+    assert detect_encoding(accented) is None
+    # What is UTF-16 is still found, whatever it is written in and however short.
+    for text in ("alice:pw\nbob:pw2\n", "你好\n", "用户12----密码34\n" * 40, "user乱:pass乱\n" * 40,
+                 "привет мир\n" * 20, "Αθήνα κωδικός\n" * 30, "これはにほんごのぶんしょうです\n" * 10,
+                 "안녕하세요\n" * 30, "สวัสดีครับ\n" * 30, "• one\n• two\n" * 20):
+        for encoding in ("utf-16-le", "utf-16-be"):
+            assert detect_encoding(text.encode(encoding)) == encoding, (text[:12], encoding)
+
+
 def test_lines_of_other_alphabets_in_a_gb18030_file():
     for text in [*OTHERS[:10], "пароль:любовь", "олег:qwerty", "анна", "от", "από", "θεός", "كلمة السر", "סיסמה",
                  "Łódź", "příliš žluťoučký kůň", "où est-il à Paris", "Ærø", "güneş"]:

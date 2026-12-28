@@ -89,6 +89,7 @@ import random
 import re
 import shutil
 import signal
+import stat
 import struct
 import uuid
 from dataclasses import dataclass, field
@@ -108,7 +109,10 @@ log = logging.getLogger("dirhive.textmerge")
 # scheme's "://" and a ":port" are not taken as separators — credential dumps are usually
 # "url:user:password", and about half the URLs carry a scheme or a port.
 _URL_PREFIX = re.compile(r"[a-z][a-z0-9+.\-]*://[^\s:/?#]+(?::\d+)?", re.I)
-_URI_SCHEME_NAME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
+# The schemes whose ":" a list may have lost to its separator ("https<TAB>//a.com"), where
+# every ":" of "url:user:password" was made into another one. Only these: any word before a
+# column that begins with "//" is not a scheme ("logo,//cdn.example.com/logo.png").
+_SPLIT_SCHEMES = frozenset(("http", "https", "ftp", "ftps", "sftp", "ws", "wss", "android"))
 
 
 def split_fields(line: str, separator: str) -> list[str]:
@@ -116,7 +120,8 @@ def split_fields(line: str, separator: str) -> list[str]:
     own colons: "https://a.com:8443/p:user:pw" becomes ["https://a.com:8443/p", "user", "pw"].
     With a space, a URL followed by ``user:password`` is kept as three columns too when the
     colon is in the first credential word and appears only once.
-    A separator just before ``//`` after a URI scheme is its missing colon ("https<TAB>//a.com").
+    A separator just before ``//`` after the scheme of a web address is its missing colon
+    ("https<TAB>//a.com"); after any other first column it is a separator like the rest.
     The address runs to the first ":" after it (its path is kept, a path with a ":" is rare)."""
     if separator == " " and "://" in line and _URL_PREFIX.match(line):
         url_part, found, credentials = line.partition(" ")
@@ -135,7 +140,7 @@ def split_fields(line: str, separator: str) -> list[str]:
                 return [url, username, password]
     if separator != ":":
         head, found, tail = line.partition(separator)
-        if found and _URI_SCHEME_NAME.fullmatch(head) and tail.startswith("//"):
+        if found and tail.startswith("//") and head.lower() in _SPLIT_SCHEMES:
             line = f"{head}:{tail}"
         return line.split(separator)
     if "://" not in line:
@@ -313,6 +318,30 @@ def _stray_zeros(sample: bytes) -> bool:
     return bytes(16) not in sample
 
 
+_PLAIN = bytes(sorted({*range(32, 127), *b"\t\n\f\r"}))  # the bytes of ASCII text
+
+
+def _zeros_in_text(sample: bytes, others: int) -> bool:
+    """Whether ``sample``, whose zero bytes are all on one side as in UTF-16, is text of one
+    byte a character with zero bytes in it all the same (records that each end in one, say).
+    ``others``: how many of its would-be characters have no zero byte, the ones that are not
+    ASCII. Of text in UTF-16 these have bytes that text of one byte a character has not:
+    control characters for most alphabets (0x04 before every Cyrillic letter), and in Chinese
+    or Japanese half the second bytes are above 0x7F and make no UTF-8. When there are
+    enough of them to tell, half of all and thirty-two at least (a few bullets or kana may
+    be made of two ASCII bytes each), and the bytes without the zeros are ASCII or UTF-8
+    all the same, they are that."""
+    if others < 32 or others * 2 < len(sample) // 2:
+        return False
+    rest = sample.replace(b"\0", b"")
+    if rest.translate(None, _PLAIN):
+        try:
+            codecs.utf_8_decode(rest, "strict", False)  # the sample may end inside a character
+        except UnicodeDecodeError:
+            return False
+    return rest.translate(None, _CONTROLS) == rest
+
+
 def _utf16_unmarked(sample: bytes) -> str | None:
     """"utf-16-le" or "utf-16-be" when ``sample`` is that without a byte order mark: ASCII
     characters, line ends at least, have a zero byte on one side only, and it reads as text."""
@@ -320,6 +349,8 @@ def _utf16_unmarked(sample: bytes) -> str | None:
     even, odd = sample[:2 * size:2], sample[1:2 * size:2]
     for high, low, encoding in ((odd, even, "utf-16-le"), (even, odd, "utf-16-be")):
         if high.count(0) * 50 >= size > 0 and low.count(0) * 100 <= size:
+            if _zeros_in_text(sample[:2 * size], size - high.count(0)):
+                continue
             text = sample[:2 * size].decode(encoding, "replace")
             strange = sum(not c.isprintable() and c not in "\t\r\n\u3000\xa0\ufeff" for c in text) + text.count(_BAD)
             if strange * 100 <= len(text):
@@ -416,6 +447,11 @@ def line_text(raw: bytes, encoding: str) -> str:
         return text
     other = raw.decode("gb18030", "replace")
     worse = other.count(_BAD)
+    if worse:
+        # Not GB18030 either. Read so, a wrong byte may have become one character with the
+        # ASCII character after it ("\xfed"), which is then not read either, though no
+        # replacement character says so. (In a line that is GB18030 these are characters.)
+        worse += len(raw.decode("ascii", "ignore")) - len(other.encode("ascii", "ignore"))
     if worse == bad:
         return text if encoding == "utf-8" else other
     return text if bad < worse else other
@@ -781,16 +817,44 @@ def compile_replacements(items) -> list[tuple[re.Pattern, str]]:
     return out
 
 
-def compile_filter(spec) -> tuple[bool, re.Pattern] | None:
+class _AnyOf:
+    """Expressions looked for one after the other, for those that cannot be put into one:
+    ``search`` says whether a line has any of them, as that of one expression does."""
+
+    def __init__(self, patterns: list[re.Pattern]):
+        self.patterns = patterns
+
+    def search(self, line: str):
+        for pattern in self.patterns:
+            if (found := pattern.search(line)) is not None:
+                return found
+        return None
+
+
+def compile_filter(spec) -> tuple[bool, re.Pattern | _AnyOf] | None:
     """(keep, pattern) for lines to keep or drop, or None."""
     if not spec:
         return None
     words = [w for w in (spec.get("words") or [])[:MAX_WORDS] if w]
     if not words:
         return None
+    keep = spec.get("mode", "keep") != "drop"
     flags = re.IGNORECASE if spec.get("ignore_case") else 0
-    body = "|".join(f"(?:{w})" if spec.get("regex") else re.escape(w) for w in words)
-    return spec.get("mode", "keep") != "drop", re.compile(body, flags)
+    if not spec.get("regex"):
+        return keep, re.compile("|".join(re.escape(w) for w in words), flags)
+    own = [re.compile(w, flags) for w in words]
+    # The words put into one expression are looked for in one go. Not the words with groups:
+    # there a group is numbered after those of the words before it, so that "(.)\1", a
+    # character twice, would mean another word's group, and two words may name a group alike.
+    alone = [pattern for pattern in own if pattern.groups]
+    joined = [pattern for pattern in own if not pattern.groups]
+    if len(joined) > 1:
+        try:
+            joined = [re.compile("|".join(f"(?:{pattern.pattern})" for pattern in joined), flags)]
+        except re.error:  # a word with flags of its own ("(?i)admin"): allowed only at its start
+            pass
+    patterns = joined + alone
+    return keep, patterns[0] if len(patterns) == 1 else _AnyOf(patterns)
 
 
 def check_steps(params: dict) -> None:
@@ -905,8 +969,8 @@ def check_steps(params: dict) -> None:
     if params.get("each_mode", "new") not in ("new", "replace"):
         raise ValueError("each file goes to a new file or replaces it")
     suffix_name = params.get("name_suffix")
-    if suffix_name is not None and (len(suffix_name) > 50 or "/" in suffix_name or "\n" in suffix_name):
-        raise ValueError("the name suffix has at most 50 characters and no slash")
+    if suffix_name is not None and (len(suffix_name) > 50 or any(c in suffix_name for c in "/\n\0")):
+        raise ValueError("the name suffix has at most 50 characters, no slash, line break or NUL")
     if (params.get("case") or "none") not in CASES:
         raise ValueError("case is none, upper or lower")
     if (params.get("sort") or "none") not in SORTS:
@@ -1636,13 +1700,16 @@ def _tidy(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, int]]
     return write_lines(out, lines, newline, ctx.check)
 
 
-def _no_fit(stats: Stats, params: dict) -> None:
+def _no_fit(stats: Stats, params: dict, files: list[tuple[str, int]]) -> None:
     """Into one file, keeping the lines of a structure: a file none of whose lines fit is
-    listed as skipped (and so not moved to the trash with ``trash_sources``)."""
+    listed as skipped (and so not moved to the trash with ``trash_sources``). In the order
+    of ``files``: ``stats.fits`` is in the order the helper processes got done with them,
+    another one each time, and only the first fifty are listed."""
     spec = params.get("structure") or None
     if not spec or (spec.get("mode") or "keep") != "keep":
         return
-    for path, (lines, dropped) in stats.fits.items():
+    for path in dict.fromkeys(path for path, _size in files):
+        lines, dropped = stats.fits.get(path, (0, 0))
         if lines and dropped >= lines:
             stats.skip(path, "no_line_fit")
 
@@ -1745,7 +1812,7 @@ def _merge_into_one(ctx: JobContext, location: Location, adapter: StorageAdapter
     if by_length:
         made = _lengths(ctx, adapter, files, total, params, stats, dest, wanted, on_bytes,
                         lambda staging: ctx.checkpoint({**moved, "staging": [dest, staging]}))
-        _no_fit(stats, params)
+        _no_fit(stats, params, files)
         if not made:
             raise TextError(dest, "no line was left to write", "no_lines_left")
         for _n, item, _lines_in_it in made:
@@ -1766,7 +1833,7 @@ def _merge_into_one(ctx: JobContext, location: Location, adapter: StorageAdapter
         raise
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    _no_fit(stats, params)
+    _no_fit(stats, params, files)
     first_bytes = done
     created(ctx, location, info)
     extra: dict = {}
@@ -1827,7 +1894,7 @@ def _lengths(ctx: JobContext, adapter: StorageAdapter, files: list[tuple[str, in
         made: list[tuple[int | None, EntryInfo, int]] = []
         for item in sorted(counts, key=lambda k: (k == "other", int(k) if k != "other" else 0)):
             tail = params["other_suffix"] if item == "other" else params["length_suffix"].replace("{n}", item)
-            final = free_name(adapter, folder, f"{stem}{tail}{ext}", False)
+            final = free_name(adapter, folder, fit_name(stem, tail, ext), False)
             made.append((None if item == "other" else int(item),
                          adapter.adopt_staging(folder, staging, item, final), counts[item]))
         return made
@@ -2127,6 +2194,7 @@ class _EachFile:
             now = self.adapter.stat(work.path)
             if file_identity(now) != file_identity(work.before):
                 raise TextError(work.path, "the file changed while it was read", "changed", 409)
+            _same_permissions(work.fd, now)
             trash_path = self.adapter.move_to_trash(work.path)
             try:
                 info = self.adapter.adopt_staging(work.folder, staging, item, work.name)
@@ -2136,8 +2204,9 @@ class _EachFile:
             self.replaced(work, trash_path, info)
             self.trashed += 1
         else:
+            _same_permissions(work.fd, work.before)
             stem, ext = _stem(work.name)
-            name = free_name(self.adapter, work.folder, f"{stem}{self.suffix}{ext}", False)
+            name = free_name(self.adapter, work.folder, fit_name(stem, self.suffix, ext), False)
             info = self.adapter.adopt_staging(work.folder, staging, item, name)
             created(self.ctx, self.location, info)
         self.add(work.index, work.path, info.path, stats)
@@ -2334,3 +2403,26 @@ class _EachFile:
 def _stem(name: str) -> tuple[str, str]:
     stem, ext = os.path.splitext(name)
     return (stem, ext) if stem else (name, "")
+
+
+def _same_permissions(fd: int, original: EntryInfo) -> None:
+    """Gives the file made of ``original`` alone, in its place or beside it, the permissions
+    of that one, as a saved file and a copy have them: a file only its owner could read is
+    not one everybody can read once it is tidied. Never set-user-ID and the like."""
+    with contextlib.suppress(OSError):
+        os.fchmod(fd, stat.S_IMODE(original.mode) & 0o777)
+
+
+NAME_BYTES = 255  # a file name is no longer, on the file systems in use
+
+
+def fit_name(stem: str, tail: str, ext: str = "") -> str:
+    """``stem + tail + ext``, a name made from the name of a file that is there, with less
+    of ``stem`` when it would be longer than a name may be: "a (tidy).txt" of a name that
+    is 250 bytes itself could not be made, and the job failed on it. Room is left for the
+    number a name gets when it is taken (" (2)")."""
+    room = NAME_BYTES - len(" (9999)") - len(f"{tail}{ext}".encode("utf-8", "replace"))
+    whole = stem.encode("utf-8", "replace")
+    if len(whole) > room > 0:
+        stem = whole[:room].decode("utf-8", "ignore") or stem[:1]
+    return f"{stem}{tail}{ext}"
