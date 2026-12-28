@@ -311,6 +311,15 @@ def test_web_interface_is_served(db, settings, tmp_path):
     assert c.get("/favicon.svg").text == "<svg/>"
     assert c.get("/api/nope").json()["error"]["code"] == "not_found"
     assert c.get("/api/health").json()["status"] == "ok"
+    # Monitoring tools ask with HEAD, which was answered 405: the same answer without the page.
+    for page in ("/", "/files/1/a/b", "/favicon.svg", "/assets/app-1234.js"):
+        r = c.head(page)
+        assert r.status_code == 200 and r.content == b"", page
+        assert r.headers["content-length"] == c.get(page).headers["content-length"]
+    assert c.head("/api/health").status_code == 200
+    # Nothing else changed: the API does not take HEAD, and a page only GET and HEAD.
+    assert [c.head(p).status_code for p in ("/api/nope", "/api/auth/me", "/api/jobs")] == [405] * 3
+    assert c.post("/").status_code == 405 and c.head("/api/nope").headers["allow"] == "GET"
 
 
 def test_path_limits(db, setup):

@@ -9,7 +9,8 @@
 #   4. Open http://127.0.0.1:8000 and add a location (for example /srv/files).
 #
 # The containers run as uid 1000. The mounted folders must be readable (and writable, for
-# uploads and other changes) by that user, or set DIRHIVE_UID / DIRHIVE_GID to their owner.
+# uploads and other changes) by that user, or set DIRHIVE_UID / DIRHIVE_GID to their owner
+# (DirHive's own data volume is handed to that user by the "data-owner" service below).
 #
 # PostgreSQL instead of SQLite: set DIRHIVE_DATABASE_URL as shown and start with
 #   docker compose --profile postgres up -d
@@ -30,16 +31,35 @@ x-dirhive: &dirhive
     # DIRHIVE_MAX_UPLOAD_MB: "0"           # 0 = no limit
     # DIRHIVE_ALLOWED_ROOTS: "/srv:/mnt:/media"  # the image's default; "" = any folder
   volumes:
-    - dirhive-data:/data
+    - &data dirhive-data:/data
     - /srv/files:/srv/files
 
 services:
+  # Runs before the others and ends at once. A new data volume belongs to uid 1000, as /data
+  # does in the image, where no other DIRHIVE_UID can write: this gives it to the user the
+  # others run as. The only container that is root, with that volume and nothing else.
+  data-owner:
+    <<: *dirhive
+    user: "0:0"
+    restart: "no"
+    network_mode: none
+    volumes: [*data]
+    entrypoint: ["sh", "-c"]
+    command:
+      - '[ "$$(stat -c %u /data)" = "$$0" ] || chown -R "$$0:$$1" /data'
+      - "${DIRHIVE_UID:-1000}"
+      - "${DIRHIVE_GID:-1000}"
+    healthcheck:
+      disable: true
+
   api:
     <<: *dirhive
     command: ["serve", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "127.0.0.1:8000:8000"   # use "8000:8000" to reach it from other machines
     depends_on:
+      data-owner:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy   # migrations need the database up
         required: false              # only there with --profile postgres

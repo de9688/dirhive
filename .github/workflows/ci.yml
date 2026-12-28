@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Checks for every pull request, on one Python version to save Actions minutes.
+# Checks for every pull request and for every commit that reaches main (a merge, or a push
+# that went around a pull request), on one Python version to save Actions minutes.
 # A release runs them on every supported version (release.yml calls this file), and
 # "Run workflow" on the Actions page does the same for any branch.
 name: CI
 
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_call:
     inputs:
       python:
@@ -22,8 +25,10 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request ends the run of the older one. Every commit on main, and
+# a release tag on the same commit, keeps its own run, so that each has a result.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -95,7 +100,9 @@ jobs:
         with:
           context: .
           load: true
-          tags: dirhive:ci
+          tags: |
+            dirhive:ci
+            dirhive:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Start the image and check that it answers
@@ -108,4 +115,20 @@ jobs:
             sleep 2
           done
           docker logs dirhive
+          exit 1
+      - name: Start it with Compose as another user and check that it answers
+        run: |
+          docker rm -f dirhive
+          export DIRHIVE_UID=1234 DIRHIVE_GID=2345 DIRHIVE_COOKIE_SECURE=false
+          docker compose up -d --no-build
+          for i in $(seq 60); do
+            if curl -sf http://127.0.0.1:8000/api/health \
+               && docker compose ps --services --status running | grep -qx worker; then
+              # The database is the user's own, in a data volume that was made for uid 1000.
+              test "$(docker compose exec -T api stat -c %u:%g /data/dirhive.db)" = 1234:2345 && exit 0
+            fi
+            sleep 2
+          done
+          docker compose ps -a
+          docker compose logs
           exit 1

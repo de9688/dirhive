@@ -26,8 +26,8 @@ import mimetypes
 import os
 import re
 import uuid
-import xml.etree.ElementTree as ET  # nosec B405 - documents with a DTD are refused first (see _parse_xml)
-import xml.parsers.expat as expat  # nosec B406 - used to refuse them
+import xml.etree.ElementTree as ET  # nosec B405 # documents with a DTD are refused first (see _parse_xml)
+import xml.parsers.expat as expat  # nosec B406 # used to refuse them
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -483,7 +483,7 @@ def _parse_xml(body: bytes) -> ET.Element | None:
     except expat.ExpatError:
         raise DavError(400, "the request body is not valid XML") from None
     try:
-        return ET.fromstring(body)  # nosec B314 - without a DTD there are no entities to expand
+        return ET.fromstring(body)  # nosec B314 # without a DTD there are no entities to expand
     except ET.ParseError:
         raise DavError(400, "the request body is not valid XML") from None
 

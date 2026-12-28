@@ -28,7 +28,7 @@ The entry point's name must be the plugin's `name`; a plugin that calls itself s
 else is not loaded.
 
 ```bash
-pip install dirhive-example
+pip install ./examples/dirhive-example   # the example, from a clone of the DirHive repository
 export DIRHIVE_PLUGINS=example
 dirhive migrate     # creates or upgrades the plugin's tables too
 dirhive plugins     # shows what is installed and enabled

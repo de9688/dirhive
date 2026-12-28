@@ -89,6 +89,7 @@ downloaded from, but uploads and other changes fail.
 | `DIRHIVE_UPLOAD_EXPIRE_HOURS` | `24` | Unfinished resumable uploads idle this long are removed |
 | `DIRHIVE_TRASH_DAYS` | `30` | Trash older than this is deleted for good by the worker; `0` keeps it until emptied |
 | `DIRHIVE_AUDIT_DAYS` | `0` | Audit events older than this many days are deleted by the worker; `0` keeps them all. Failed sign-ins and wrong share passwords are audit events too, and anyone can cause those |
+| `DIRHIVE_JOB_DAYS` | `0` | Jobs that ended more than this many days ago are deleted by the worker, with their events; `0` keeps them all. What a job found goes with it, such as the result of the last duplicate search |
 
 ## Previews and thumbnails
 
@@ -137,7 +138,7 @@ followed.
 |---|---|---|
 | `DIRHIVE_WEBDAV` | `true` | Serve WebDAV at `/dav/`, for using DirHive as a network drive. Clients sign in with WebDAV passwords made on the account page; wrong ones count against limits like `DIRHIVE_LOGIN_MAX_FAILURES` |
 
-See [WebDAV](webdav.md) for clients and reverse proxies. `DIRHIVE_MAX_UPLOAD_BYTES`
+See [WebDAV](webdav.md) for clients and reverse proxies. `DIRHIVE_MAX_UPLOAD_MB`
 applies to WebDAV uploads too.
 
 ## Web interface

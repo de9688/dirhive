@@ -9,10 +9,12 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 from collections import Counter
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -550,6 +552,17 @@ def test_the_data_folder_and_database_are_private(tmp_path):
     Database(s.database_url).dispose()
     assert stat.S_IMODE(data.stat().st_mode) == 0o700
     assert stat.S_IMODE((data / "dirhive.db").stat().st_mode) == 0o600
+
+
+def test_settings_of_the_machine_do_not_reach_the_tests(tmp_path):
+    """Run inside the Docker image, which sets DIRHIVE_ALLOWED_ROOTS, the test above that
+    adds a location with the command line was refused its folder."""
+    env = {**os.environ, "DIRHIVE_ALLOWED_ROOTS": "/srv:/mnt:/media", "DIRHIVE_DATA_DIR": str(tmp_path),
+           "DIRHIVE_PLUGINS": "*", "DIRHIVE_TEST_PG_URL": "kept"}
+    code = "import os, conftest; print(sorted(n for n in os.environ if n.startswith('DIRHIVE_')))"
+    done = subprocess.run([sys.executable, "-c", code], env=env, cwd=Path(__file__).parent,
+                          capture_output=True, text=True)
+    assert done.stdout.strip() == "['DIRHIVE_TEST_PG_URL']", done.stderr
 
 
 def test_helpers_do_not_get_the_servers_environment(monkeypatch):

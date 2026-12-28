@@ -35,7 +35,7 @@ a lost one can be revoked without touching the others. The password is shown onc
 - **Read**: list folders, download, and read parts of files (byte ranges, so downloads
   resume and media players can seek).
 - **Write**: upload (streamed to disk under a hidden temporary name, and in place only once
-  complete), new folders, rename and move, copy, delete. `DIRHIVE_MAX_UPLOAD_BYTES` applies.
+  complete), new folders, rename and move, copy, delete. `DIRHIVE_MAX_UPLOAD_MB` applies.
 - **Deleted and replaced files go to the trash**, so they can be restored from the web
   interface. Exceptions, deleted for good: empty files (clients make them to hold a name
   before writing) and the notes systems leave in every folder: `.DS_Store`, `._*`,

@@ -175,7 +175,9 @@ dirhive serve --port 8000           # web interface and API on 127.0.0.1:8000
 
 Put a reverse proxy with HTTPS in front of `dirhive serve`: session cookies are sent over
 HTTPS only unless `DIRHIVE_COOKIE_SECURE=false`. [Installation](https://github.com/de9688/dirhive/blob/main/docs/installation.md) has
-systemd units, nginx and Caddy examples, backups and upgrades.
+systemd units, nginx and Caddy examples, backups and upgrades. PyPI and the image registry
+hold [releases](https://github.com/de9688/dirhive/releases) only; it also says how to
+install from a clone of the repository.
 
 ## Documentation
 

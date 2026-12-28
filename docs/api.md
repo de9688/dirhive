@@ -47,7 +47,7 @@ attempts, and from the requests that ask for the password again (a new password,
 sign-in) after too many wrong passwords or codes. `422 invalid_request` is a request
 that does not have the shape it should, also an id too large to be one. A request body
 that is not an upload may be 16 MiB (`413 too_large`); uploads are streamed and have
-their own limit (`DIRHIVE_MAX_UPLOAD_BYTES`).
+their own limit (`DIRHIVE_MAX_UPLOAD_MB`).
 
 Paths are always relative to the location's top folder, with `/` between parts and no
 leading slash (`""` is the top folder itself).

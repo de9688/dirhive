@@ -46,12 +46,12 @@ import hashlib
 import heapq
 import itertools
 import os
-import pickle  # nosec B403 - only between the job and its own helper processes
+import pickle  # nosec B403 # only between the job and its own helper processes
 import random
 import selectors
 import socket
 import struct
-import subprocess  # nosec B404 - starts this module as helper processes
+import subprocess  # nosec B404 # starts this module as helper processes
 import sys
 import time
 import traceback
@@ -194,7 +194,7 @@ def task_read(fds, *, pieces, params, workdir, piece_id, groups, deduping, direc
                       [len(idx[g]) for g in range(groups)])
         del idx, keys
     if sample and lines:
-        rng = random.Random()  # nosec B311 - only where to cut the sort into ranges
+        rng = random.Random()  # nosec B311 # only where to cut the sort into ranges
         picked = sorted(rng.sample(range(len(lines)), min(sample, len(lines))))
         result["sample"] = [(i, lines[i]) for i in picked]
     _save_lines(os.path.join(workdir, f"l-{piece_id}"), lines)
@@ -219,7 +219,7 @@ def _saved_lines(path: str) -> list[str]:
     with open(path, "rb") as f:
         as_text = f.read(1) == b"T"
         lines = f.read().decode("utf-8", "surrogatepass").split("\n") if as_text else \
-            pickle.load(f)  # nosec B301 - written by an earlier step of this same job
+            pickle.load(f)  # nosec B301 # written by an earlier step of this same job
     os.unlink(path)
     return lines
 
@@ -304,7 +304,7 @@ def task_route(fds, *, piece_id, position, groups, workdir, params, bounds, rang
     lines = _load_lines(workdir, piece_id, position, groups)
     out: list[list] = [[] for _ in range(ranges)]
     if params.get("sort") == "shuffle":
-        rng = random.Random(seed)  # nosec B311 - seeded from os.urandom by the job
+        rng = random.Random(seed)  # nosec B311 # seeded from os.urandom by the job
         for line in lines:
             out[rng.randrange(ranges)].append(line)
     else:
@@ -323,9 +323,9 @@ def task_order(fds, *, rng_id, pieces, workdir, params, newline, prefix, suffix,
     for piece in pieces:
         data, n = _read_block(os.path.join(workdir, f"r-{piece}"), rng_id)
         if n:
-            items.extend(pickle.loads(data))  # nosec B301 - written by step 3 of this same job
+            items.extend(pickle.loads(data))  # nosec B301 # written by step 3 of this same job
     if params.get("sort") == "shuffle":
-        random.Random(seed).shuffle(items)  # nosec B311 - seeded from os.urandom by the job
+        random.Random(seed).shuffle(items)  # nosec B311 # seeded from os.urandom by the job
         lines = items
     else:
         items.sort(key=lambda item: item[0], reverse=params.get("sort") == "desc")
@@ -429,7 +429,7 @@ def task_against(fds, *, group, look, keep, workdir, want_in, deduping):
 def _load_keyed(workdir: str, piece_id: int) -> tuple[list[str], array.array]:
     path = os.path.join(workdir, f"l-{piece_id}")
     with open(path, "rb") as f:
-        lines, raw = pickle.load(f)  # nosec B301 - written by task_lines of this same job
+        lines, raw = pickle.load(f)  # nosec B301 # written by task_lines of this same job
     os.unlink(path)
     nokey = array.array("I")
     nokey.frombytes(raw)
@@ -482,7 +482,7 @@ def task_match(fds, *, group, table, a, workdir):
         data, n = _read_block(os.path.join(workdir, f"t-{p}"), group)
         if not n:
             continue
-        pays = pickle.loads(data[16 * n:])  # nosec B301 - written by task_table of this same job
+        pays = pickle.loads(data[16 * n:])  # nosec B301 # written by task_table of this same job
         for j in range(n):
             found.setdefault(data[16 * j:16 * j + 16], pays[j])
     blocks, counts = [], []
@@ -508,7 +508,7 @@ def task_joined(fds, *, piece_id, position, groups, workdir, newline, joiner, ke
     for g in range(groups):
         data, n = _read_block(os.path.join(workdir, f"m-{g}"), position)
         if n:
-            raw, extra = pickle.loads(data)  # nosec B301 - written by task_match of this same job
+            raw, extra = pickle.loads(data)  # nosec B301 # written by task_match of this same job
             idx = array.array("I")
             idx.frombytes(raw)
             hits.update(zip(idx, extra, strict=True))
@@ -580,7 +580,7 @@ def task_tally(fds, *, group, pieces, workdir, keep_at, top, least, save):
             continue
         ns = array.array("Q")
         ns.frombytes(data[16 * n:24 * n])
-        tx = pickle.loads(data[24 * n:])  # nosec B301 - written by task_count of this same job
+        tx = pickle.loads(data[24 * n:])  # nosec B301 # written by task_count of this same job
         for j in range(n):
             k = data[16 * j:16 * j + 16]
             before = counts.get(k, 0)
@@ -787,7 +787,7 @@ def _recv(sock: socket.socket):
             os.close(fd)
         raise EOFError
     (n,) = _LEN.unpack(_recv_exact(sock, _LEN.size))
-    return pickle.loads(_recv_exact(sock, n)), fds  # nosec B301 - from the job or its own helpers
+    return pickle.loads(_recv_exact(sock, n)), fds  # nosec B301 # from the job or its own helpers
 
 
 def _tell(what) -> None:
@@ -838,7 +838,7 @@ class Helpers:
             for _ in range(count):
                 mine, theirs = socket.socketpair()
                 try:
-                    proc = subprocess.Popen(  # nosec B603 - this module, by the running Python
+                    proc = subprocess.Popen(  # nosec B603 # this module, by the running Python
                         [sys.executable, "-P", "-m", "dirhive.textparallel", str(theirs.fileno()),
                          str(tm.PATTERN_SECONDS)],
                         pass_fds=(theirs.fileno(),), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -1419,7 +1419,7 @@ def write_counts(workdir: str, groups: int, pending, check) -> None:
     for g in range(groups):
         data, n = _read_block(os.path.join(workdir, f"n-{g}"), 0)
         if n:
-            big.extend(pickle.loads(data))  # nosec B301 - written by task_tally of this same job
+            big.extend(pickle.loads(data))  # nosec B301 # written by task_tally of this same job
     big.sort(key=lambda r: -r[1])
     tm.write_lines(pending, (f"{text}\t{n}" for text, n in big), "\n", check)
     del big

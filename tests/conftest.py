@@ -17,6 +17,12 @@ from dirhive.db import Database
 from dirhive.models import Base, Location, User
 from dirhive.security import hash_password
 
+# The tests make their own settings. What this machine sets for a DirHive of its own (the
+# Docker image sets DIRHIVE_ALLOWED_ROOTS and DIRHIVE_DATA_DIR) would reach every test that
+# runs a command or starts the app from the environment, and change what it does.
+for _name in [n for n in os.environ if n.startswith("DIRHIVE_") and not n.startswith("DIRHIVE_TEST_")]:
+    del os.environ[_name]
+
 PG_URL = os.environ.get("DIRHIVE_TEST_PG_URL")
 BACKENDS = ["sqlite"] + (["postgresql"] if PG_URL else [])
 PASSWORD = "correct horse battery"

@@ -381,3 +381,40 @@ def test_maintenance_clears_what_killed_jobs_left_in_the_work_folder(db, setting
         s.get(Job, job_id).state = "failed"
         s.commit()
     assert maintenance.run(db.sessions, settings)["temp_removed"] == 2 and os.listdir(tmp) == []
+
+
+def test_old_jobs_go_when_a_time_to_keep_them_is_set(db, settings, monkeypatch):
+    """Jobs and their events were kept for ever, and every scheduled index run is one."""
+    import pytest
+
+    from dirhive import jobs, maintenance
+    from dirhive.config import Settings
+
+    assert settings.job_days == 0
+    assert Settings.from_env({"DIRHIVE_JOB_DAYS": "30"}).job_days == 30
+    with pytest.raises(ValueError):
+        Settings.from_env({"DIRHIVE_JOB_DAYS": "-1"})
+    now, ids = utcnow(), {}
+    with db.sessions() as s:
+        for name, state, days in (("new", "succeeded", 29), ("old", "succeeded", 31), ("failed", "failed", 40),
+                                  ("cancelled", "cancelled", 400), ("no end", "failed", 50),
+                                  ("waiting", "queued", 90), ("running", "running", 90)):
+            j = enqueue(s, "demo", {})
+            j.state = state
+            j.created_at = j.updated_at = now - timedelta(days=days, minutes=1)
+            if state not in ("queued", "running") and name != "no end":
+                j.finished_at = j.updated_at
+            ids[name] = j.id
+        s.commit()
+    kept = {ids[name] for name in ("new", "waiting", "running")}
+
+    def left():
+        with db.sessions() as s:
+            return set(s.scalars(select(Job.id))), set(s.scalars(select(JobEvent.job_id)))
+
+    assert maintenance.run(db.sessions, settings)["jobs_purged"] == 0 and left() == (set(ids.values()),) * 2
+    monkeypatch.setattr(jobs, "_PURGE_ROWS", 3)  # a part at a time
+    assert jobs.purge(db.sessions, 30, seconds=0) == 0  # and no longer than it is given
+    assert maintenance.run(db.sessions, dataclasses.replace(settings, job_days=30))["jobs_purged"] == 4
+    assert left() == (kept, kept)
+    assert maintenance.run(db.sessions, dataclasses.replace(settings, job_days=30))["jobs_purged"] == 0

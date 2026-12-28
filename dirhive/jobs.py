@@ -24,7 +24,7 @@ from typing import Any
 from collections import Counter
 from collections.abc import Callable, Iterable
 
-from sqlalchemy import false, func, literal, or_, select, true, update
+from sqlalchemy import delete, false, func, literal, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -224,6 +224,28 @@ def retry(session: Session, job: Job, created_by: int | None, secrets: dict[str,
     add_event(session, new.id, f"retry of job {job.id}")
     add_event(session, job.id, f"retried as job {new.id}")
     return new
+
+
+_PURGE_ROWS = 1000
+
+
+def purge(sessions: sessionmaker[Session], days: int, seconds: float = 20.0) -> int:
+    """Deletes the jobs that ended more than ``days`` ago (0 keeps them all), a part at a
+    time and for about ``seconds``: the rest waits for the next round. Their events go
+    with them (the database deletes those). Returns how many went."""
+    if days <= 0:
+        return 0
+    cutoff, until, gone = utcnow() - timedelta(days=days), time.monotonic() + seconds, 0
+    ended = (Job.state.in_(FINISHED), func.coalesce(Job.finished_at, Job.updated_at) < cutoff)
+    while time.monotonic() < until:
+        with sessions() as s:
+            ids = s.scalars(select(Job.id).where(*ended).order_by(Job.id).limit(_PURGE_ROWS)).all()
+            if not ids:
+                break
+            gone += s.execute(delete(Job).where(Job.id.in_(ids), *ended)
+                              .execution_options(synchronize_session=False)).rowcount
+            s.commit()
+    return gone
 
 
 def visible_to(session: Session, user, job: Job) -> bool:
