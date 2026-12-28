@@ -70,6 +70,25 @@ docker rm -f dirhive-test-pg
   text; add the Chinese one too if you can, or say in the pull request that it is missing.
 - **Tests come with the change**: a bug fix with a test that fails without it.
 
+## Releases
+
+A release is made by pushing a tag. `.github/workflows/release.yml` does the rest, one
+after the other: the checks on every supported Python version, the packages, the image for
+both platforms, PyPI, and the GitHub release with the changelog entry.
+
+1. Set the version in `dirhive/__init__.py` (`web/package.json` and its lock file carry it
+   too). In `CHANGELOG.md`, put what is under `[Unreleased]` under a heading with the
+   version and the day, and add the link for it at the end.
+2. Once that is on main, rehearse: **Actions → Release → Run workflow**. It does all of
+   that but publishing.
+3. Tag that commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+
+A run that fails before the image is pushed has published nothing: put it right on main,
+move the tag there (`git tag -f v0.2.0`, `git push -f origin v0.2.0`) and it starts anew.
+When a later job fails (PyPI, the GitHub release), put the cause right and run the failed
+jobs again from the page of the run: a version that is on PyPI cannot be uploaded a second
+time.
+
 ## Licence of contributions
 
 DirHive is licensed under the GNU AGPL v3.0 only. By sending a contribution you agree

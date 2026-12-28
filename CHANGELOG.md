@@ -6,6 +6,358 @@ upgrades the database).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-29
+
+The first release. The sections up to "Server" say what DirHive does. Those after it list
+what was added, changed and fixed between 19 December 2026, when this page was first
+written, and the release, for those who ran DirHive from a clone of the repository in
+between.
+
+### Files and folders
+
+- Web interface in English and Chinese, light and dark, for desktops and phones: browse
+  with folder sizes, sort, select, list or thumbnail grid.
+- Upload files and whole folders (button or drag and drop), with resumable uploads in
+  parts for large files; download files with resumable ranges, or several as a zip.
+- New folder, rename, move, copy (also between disks and locations, in the background,
+  with progress and cancel), trash with restore, emptying and a retention period.
+- Rename many items of a folder at once: find and replace (text or a regular
+  expression), add text, numbering or letter case, with every new name shown first.
+- Edit text files up to 2 MB in the browser, keeping their encoding (UTF-8, GB18030,
+  UTF-16) and line endings. A save made after someone else changed the file asks first,
+  and the version from before each editing session goes to the trash.
+- Favourites in the sidebar and a list of recently opened files, for each user; both
+  follow renames and moves.
+- Nothing is replaced unless asked; new files are written under hidden temporary names
+  and appear only when complete. A new version of a file keeps the old one's permissions.
+
+### Finding things
+
+- Search by name in a location or a folder: every word must appear in the name, with
+  filters for type, size and date, sorting and counts.
+- Space analysis: a folder's contents by size, the disk's free space, totals by type and
+  extension, the largest files and files not changed for years.
+
+### Previews, archives, duplicates
+
+- Previews of images, video, audio, PDF and text (encoding detected: UTF-8, UTF-16,
+  GB18030), and thumbnails of images and videos made in limited child processes.
+- Archives: zip and tar read directly; 7z, RAR and split archives with 7-Zip. Browse
+  inside, preview text and images, extract in the background into a new folder or the
+  current one. Links, special files and unsafe names are left out; encrypted archives are
+  reported and not opened.
+- Duplicate files: a search by content that reads only files sharing a size; extra copies
+  can be moved to the trash or replaced with hard links after a byte-by-byte check.
+
+### Sharing and access
+
+- Share links to a file or folder for people without an account, with an expiry date, a
+  password and a download limit if wanted; or links that collect files into a folder,
+  with a space limit, where visitors see nothing of what is there and nothing is
+  overwritten. Links follow renames and moves, and stop when their owner loses access;
+  each location can turn sharing off.
+- WebDAV at `/dav/` (RFC 4918, classes 1 and 2), to use DirHive as a network drive in
+  Windows, macOS, Linux, phone apps and rclone. Clients sign in with WebDAV passwords
+  made on the account page (read and write, or read only), never the account password.
+  Deleted and replaced files go to the trash.
+- Two-step sign-in with an authenticator app and ten recovery codes; administrators can
+  require it (`DIRHIVE_TWO_FACTOR`) and reset it. The account page lists the browsers
+  signed in and signs out any of them.
+- Notifications on Telegram (through your own bot) or at a webhook (DirHive JSON or
+  Slack-style, signed if wanted), when jobs fail, finish after running a while or are
+  cancelled, and when files arrive through a share link.
+
+### Server
+
+- Locations (local folders) added by administrators; users with read, write or manage
+  access per location; sessions with CSRF protection, API tokens, sign-in limits and an
+  audit log.
+- Incremental indexer that writes only what changed, with folder totals, and scheduled
+  indexing per location: quick runs skip folders whose times show no change, and a full
+  run comes at least once a day (`DIRHIVE_FULL_INDEX_HOURS`).
+- Job queue in the database with leases, heartbeats, cancel, retry and recovery after a
+  worker stops.
+- REST API with an OpenAPI description and cursor pagination.
+- SQLite or PostgreSQL, with migrations.
+- Plugins: API routes, menu pages, job kinds, permissions, event handlers and tables of
+  their own; an example plugin.
+- Docker image for linux/amd64 and linux/arm64, and a Compose file.
+
+### Locations
+
+- Administrators can browse the server's folders when adding a location
+  (`GET /api/locations/server-folders`): folders only, with whether DirHive can read and
+  write each one and which are locations already.
+- `DIRHIVE_ALLOWED_ROOTS` limits locations (and browsing) to some folders, separated by
+  `:`. The Docker image sets it to `/srv:/mnt:/media`; unset means no limit.
+- A location can be moved to another folder (`root` in `PATCH /api/locations/{id}`): its
+  index is built again from the new folder; its trash must be empty and no job running.
+- When a folder cannot be used, the error says why (`details.reason`: `not_absolute`,
+  `not_found`, `not_allowed`, `not_readable`, `data_dir`, `overlap`); for a folder DirHive
+  cannot read, which account it runs as and who owns the folder.
+- Administrators see `root_writable` for each location: `false` when DirHive cannot write
+  to its folder.
+
+### Files
+
+- The trash opens at once however much is in it: the list comes a page at a time (200,000
+  items: 0.4 seconds instead of 10), with the number of items and their size, and can be
+  searched by name or folder. `GET /api/locations/{id}/trash` takes `q`, `limit` (200, at most
+  1,000) and `before_id`, and answers `next_before_id`, `total` and `size`: programs that read
+  the whole list must follow the pages.
+- Emptying the trash answers at once and deletes the files afterwards.
+- Old trash is deleted as fast as it comes in: the housekeeping took at most 200 items every ten
+  minutes, less than a job can put there.
+- A right click on a file or folder opens a menu with what the selection bar offers: open,
+  edit, download, share, favourite, copy to, rename, move to, and move to the trash. A file
+  not ticked becomes the selection on its own; a ticked one keeps the selection, so the menu
+  acts on all of it. The menu key and Shift+F10 open it too; Shift with a right click shows
+  the browser's own menu.
+- Moving or trashing more than 1,000 selected items in the web interface failed with
+  "a field is not filled in correctly" (the API takes 1,000 paths a request): the page now
+  sends them in parts of 1,000. Copying, a background job, takes up to 10,000 items, and a
+  bigger selection is told so.
+- Copying or moving a big selection is much faster: a job saved its whole list of items after
+  every item, and now does so about once a second. After a crash, items finished since the last
+  save are recognised instead of being copied a second time or reported missing.
+- A folder loads all of itself without scrolling or a "Load more" button: the first 200
+  entries show at once and the rest follow in pages of 1,000, with a note of how many are
+  in so far. Ticking, select all, select by type, the tools and the selection's actions
+  wait until the whole folder is in, so "all" always means the whole folder. The rows are
+  drawn 500 at a time as the list is scrolled, so a folder of 50,000 entries stays quick.
+
+### Archives and text files
+
+- Selecting several files or a folder in **By structure** now shows column checkboxes
+  for each detected format. Files with the same separator and column count share the
+  selection. The API accepts `structure.picks` when keeping each file's own structure.
+- By structure can now move unmatched text files to a new folder before tidying the
+  rest. The job checks all files, including those beyond the preview, keeps subfolders
+  and reports how many files moved with a link to the folder. Choose where to create
+  this folder independently of the output file. The API accepts `structure.unmatched_folder`
+  and an optional `structure.unmatched_parent` in the same location.
+
+- Tidying many files each on its own ("each file separately", as new files or in place) is
+  much faster: files are worked on at the same time by helper processes
+  (`DIRHIVE_TEXT_WORKERS`) instead of one after the other, and lines many at a time. On
+  generated files with 16 helpers: files of 1 MB from 9 to 79 MB/s, files of 70 MB from 12 to
+  86 MB/s; the files written are the same. After a restart such a job keeps to its list of
+  files, so new files are not taken for more input, and its counts go on.
+- A merge no longer refuses to start for lack of space when there is enough: what its
+  temporary files need is worked out from how long the lines are, not taken as four to six
+  times the input.
+- The jobs page shows how much of a text job is done, its speed now and about how long it
+  will take; times over an hour are shown in hours and minutes.
+- The structure of lines is found in more files: signs such as `---`, `--`, `||`, `::`, `#`,
+  `=`, `/`, `~`, `=>`, `#|#` and ` - ` are tried too; columns of plain text split by a clear
+  sign (`----`, `|`, Tab, ...) are found when 60% of the lines have them, 90% before, so long
+  notes at the start or end are no hindrance. With one structure for several files, lines of up
+  to 20 files from all over the selection are looked at, not only the first big one, and files
+  of another format are named (`others`).
+- A text with a few zero bytes in it, or in UTF-16 without a byte order mark, is no longer
+  skipped as "binary" by the text tools. Archives, images, databases and the like still are.
+- The jobs page says how many files a text job skipped, and why.
+- When no structure is found for sure, the likely separators can be chosen with a click, with
+  how many lines fit each; one chosen by hand is taken from 20% of the lines on, with a note
+  of how many do not fit.
+- By structure: the separator, columns and column types are found from lines of the start,
+  the middle and the end of a file with more than is read (5000 lines or 8 MB, or with each
+  file by its own structure 500 lines or 256 KB; a third from each), where before only its
+  first lines were read. A file whose first lines are a header, notes or another format had
+  the wrong structure found, or none and was skipped when each file has its own. Only whole
+  lines are read, in UTF-8, GB18030 and UTF-16 alike; the sample lines shown come from all
+  three places too.
+- Text tools: files whose encoding is not the same all the way are read right. The encoding
+  was told from the first 64 KB alone, so in a GB18030 file that starts with plain English
+  text every Chinese character after that was lost, and one wrong byte near the start of a
+  UTF-8 file turned all of its Chinese into other characters. It is now told from the start,
+  the middle and the end, and each line that is not in it is read in the other one (UTF-8 or
+  GB18030); a wrong byte costs only the character it is in. Reading UTF-8 files is faster too.
+- By structure: the separator can be typed straight into a box beside the list (up to 20
+  characters, such as `##` or `#|#`; `\t` is a Tab), with no need to pick "another
+  separator" first. The lines are looked at again a moment after the last key (or on Enter),
+  for one file, all files by one structure, or each file by its own; picking from the list
+  clears what was typed, and emptying the box goes back to finding it. When no line has the
+  separator typed, the page says so.
+- By structure into one file, keeping the lines of one structure: a file none of whose lines
+  fit is now listed as skipped (`no_line_fit`) and, with "originals to the trash", left where
+  it is; before, it was counted as merged and moved to the trash with the others. Merge
+  results give `skipped_why`, the files skipped by why, and the page says which were left out
+  for having no line of the structure instead of calling them "not text".
+- Copy with more than 10,000 items ticked: sent as several copy jobs of 10,000 each, with the
+  same result as fewer, where before it said to select fewer.
+- Pack and add to archive with more than 10,000 items ticked: greyed, saying how many they
+  take and to pack the folder instead, where before the request failed with "a field is not
+  right".
+- Text tools on a folder with more than 10,000 items all ticked no longer fail with "a field
+  is not right": merge, by structure and stats take the folder itself, and say so; compare,
+  join and append, which need the files one by one, say how many they take.
+- By structure with several files: each file is now checked against a structure of its own
+  (`structure: {"each": true}`), the default when more than one file or a folder is chosen.
+  Before, all the files were checked against one structure found in their first 5000 lines
+  together, so files of different formats chosen together had none found, or only that of
+  the first file and the others' lines were all dropped. The dialog shows the structures
+  found by separator and number of columns, with some lines and files of each, and the
+  files where none was found: those are skipped and left as they are. The lines kept can be
+  written with one separator for all (`out`), for one merged file of one format; "the types
+  found" checks each file's columns against the types found in it. One structure for all
+  the files is still available for a shared format. Detect with `each: true` returns
+  the structures of the first 300 files.
+- Full-width punctuation now works as a column separator, like its ASCII twin: a
+  full-width colon (`：`), semicolon (`；`) and comma (`，`), common in Chinese text,
+  are tried when a structure is detected and offered in the separator drop-downs. Before
+  this, lines such as `姓名：张三` were found to have no structure.
+- A `:` column separator keeps a leading web address whole: its `://` and port no longer
+  count as separators, so `URL:user:password` lines split into the right columns and are
+  detected by structure. Applies wherever a `:` separator is used.
+- Clearer "Merge and tidy" and "By structure" dialogs: options in groups, shorter notes next to
+  the option they belong to, the names of the files a split by length will make, a warning
+  when moving the originals to the trash would leave lines only there, and the reason when
+  the start button is disabled.
+- Merging, tidying each file, and extracting by structure can write a file for each line length (`by_length`), such
+  as "merged-8 chars.txt" and "merged-9 chars.txt", with the lines outside a range together
+  in one more file.
+- Merging, and extracting by structure into one file, can move the original files to the
+  trash afterwards (`trash_sources`). Files that could not be read or changed meanwhile
+  stay, and nothing is moved when no line was written.
+- Tidying or extracting each file on its own (`each`) now skips a file whose lines are all
+  dropped (none fit the structure, say) and keeps its original untouched, instead of
+  replacing it with, or writing next to it, an empty file. Such files are listed as skipped.
+- Merging (and comparing, counting, packing) more than about a thousand small files could fail
+  at once with "Too many references: cannot splice": more open files were handed to the
+  helper processes than the system lets wait. The job now waits for them to take some.
+- By structure: the columns to keep are ticked above the sample lines, or chosen from
+  drop-downs in the order they are written (they could only be typed as numbers).
+- Merging can keep the lines of another length instead of dropping them: with a shortest or
+  longest length set, "Save the lines of another length to a new file" (`length_rest` in
+  the API) writes them to a second new file, such as only 8-character lines in the merged
+  file and the longer ones in "merged (other lengths).txt". They go through the same steps
+  (repeats removed among them, sorting); the files are read twice for it.
+- Large merges (more than 64 MB of text, also removing the repeats of one file, sorting,
+  shuffling and tidying each file on its own) run on several processes at once: the files
+  are cut into pieces between lines, each piece is read and tidied by a helper process,
+  repeats are found by groups of keys, and the pieces are written back in their order. The
+  new file is the same, byte for byte, as before. `DIRHIVE_TEXT_WORKERS` sets how many
+  processes (half the processors by default; `1` for the old way). On a 96-processor
+  server, removing the repeats of 6.4 GB (530 million lines) went from about 40 minutes
+  to under 2.
+- Comparing, joining, adding to a master file and counting run on several processes the
+  same way when their files hold more than 64 MB, with the same file and result as before.
+  On 1 GB against 0.5 GB of passwords (130 million lines), on 48 processes: comparing
+  from 12 minutes to 30 seconds, joining from 17 minutes to 36 seconds, counting with
+  every value saved from 13 minutes to 51 seconds.
+- Splitting is faster. By lines, size or number of parts, the file is copied in large
+  chunks instead of line by line (1 GB into 88 parts of a million lines: 68 s to 6 s).
+  By a rule, a file of more than 64 MB is sorted into its groups by several processes
+  (1 GB by first letter: 182 s to 11 s; by domain: 106 s to 8 s). The files made are the
+  same as before.
+- Packing a zip archive of more than 64 MB is done by several processes: each file is cut
+  into 8 MB parts, deflated at the same time, and put together into one stream per file
+  (1.25 GB: 61 s to 4 s, the archive about 3% larger). A file that changes while it is
+  packed makes the job fail instead of giving a broken archive. Stored zips (level 0),
+  encrypted zips and 7z are made as before.
+- A duplicate scan with many files (or bytes) to read hashes them in several processes,
+  some files at a time (40,000 files, 8.9 GB read: 30 s to 9 s). The duplicates found
+  are the same.
+- Extracting a zip with more than 64 MB in it fills its files with several processes: the
+  folders and files are first made, empty, in the archive's order (so names that repeat or
+  are unsafe are dealt with as before), then the processes each write a share of them
+  (1.4 GB in 2,012 files: 7.6 s to 1.5 s, the same files). One very large file is still
+  read by one process. An uncompressed tar is extracted the same way, each member read
+  from where its data starts (1.4 GB: 3–4 s to 0.6 s). Compressed tars (.tar.gz, .tar.bz2,
+  .tar.xz) are one stream that can only be read from the start, and are extracted as
+  before; so are encrypted zips.
+- A 7z archive with more than 64 MB in it whose files are packed in several blocks (one
+  block a file, when it is not solid) is extracted by several 7-Zips at once, each given
+  whole blocks (2.0 GB in 2,000 files packed one a block: 52 s to 2.2 s, the same files).
+  A solid archive of one block is still read by one 7-Zip, which decodes it with several
+  threads itself. No more 7-Zips run than free memory holds at 3 GB each.
+- RAR archives that are not solid are extracted the same way, each file on its own (2.0 GB
+  in 2,000 files: 18 s to 1.1 s; split into volumes, 22 s to 1.2 s); in a solid RAR each
+  file needs the ones before it, and it is still read by one 7-Zip.
+- The Docker image can extract RAR archives: Debian's 7-Zip lists them but cannot decode
+  them, so every file failed with "Unsupported Method". The image now installs 7zip-rar,
+  from Debian's non-free section (the unRAR licence allows extracting; it is not an open
+  source licence); `--build-arg TOOLS="ffmpeg 7zip"` leaves it out.
+- A **Toolbox** page in the left menu lists every text and archive tool with what it does
+  and what it works on; picking one opens the file page with a banner saying what to tick,
+  and starts the tool from there.
+- The tools are easier to find: a **Tools** menu on the file page lists every text and
+  archive tool with a line on what it does, greys out the ones that cannot be used yet and
+  says what to tick first; with nothing ticked, the text tools work on the folder shown. In
+  the selection bar the archive and text tools are grouped into two menus, each text tool
+  tab has a line on what it does, and "Select by type" has a label.
+- Extract or remove the lines of one structure, such as `address|account|password`
+  (`structure` in the merge), optionally writing only some of the columns. The separator
+  and number of columns are found from the first lines (`POST .../text/detect`), shown
+  with examples and the likely type of each column; the tool starts once one is found.
+- A format for addresses with any scheme or none (`address`).
+- Format checks in the merge (`check`): keep the lines whose columns are a valid e-mail
+  address, phone number, number, web address, IPv4 address, date or match a regular
+  expression, or only the ones that are not.
+- Saved settings of the text tools, per user (`/api/text-presets`), shown as "Saved
+  settings" in each tab of the dialog.
+- Join two text files by a column (`POST /api/locations/{id}/text/join`): every line of A
+  with B's other columns (or B's whole line) added.
+- Add only the new lines to a master file, by whole lines or by some columns
+  (`POST /api/locations/{id}/text/append`).
+- Compare by some columns only (`key`), such as the lines of A whose e-mail is in B.
+- Count the values of some columns or the e-mail domains instead of whole lines
+  (`group`), and save every value with its count (`save`).
+- Search results: text files found can be chosen (all of them across pages too) and
+  handed to the text tools.
+- Extract only some files of an archive, chosen by extension or by name and path
+  patterns, with a preview of what will be extracted and an option to put every file side
+  by side without the archive's folders. What macOS adds to archives (`__MACOSX`,
+  `._name` files, `.DS_Store`) is skipped when extracting, unless asked for.
+- Remove files from an archive by the same rules (`POST /api/locations/{id}/archive/clean`).
+  A new archive is written and checked before anything changes; the original goes to the
+  trash or is kept next to it. zip and tar are rewritten by DirHive, 7z by 7-Zip, and RAR
+  and split archives are packed again as 7z or zip.
+- Merge text files and folders into a new UTF-8 file, removing repeated lines, empty
+  lines and spaces at the ends of lines (`POST /api/locations/{id}/text/merge`); also
+  for removing the repeats of a single file. Large inputs go through bucket files on
+  disk, so memory stays bounded.
+- While merging, lines can also be cut down to some columns, changed by find and replace,
+  kept or dropped by words or regular expressions and by length, and sorted (A to Z or
+  back, numbers by value; large inputs through sorted runs on disk).
+- Split a text file by lines, size or number of parts into a new folder
+  (`POST /api/locations/{id}/text/split`); compare two sets of text files
+  (`POST /api/locations/{id}/text/compare`); count lines, distinct lines and the most
+  repeated ones (`POST /api/locations/{id}/text/stats`). In the web interface these are
+  the tabs of one "Text tools" dialog.
+- Tick files and folders in the archive browser and extract only those (`entries`).
+- When extracting, names that are taken can be numbered (as before), skipped, or replaced,
+  what was there going to the trash (`on_conflict`); with skip or replace an existing
+  folder named after the archive is extracted into. The archive, every volume of it, can
+  go to the trash once it is extracted (`trash_source`).
+- Pack files and folders into a new zip or 7z archive on the server
+  (`POST /api/locations/{id}/archive/create`), checked before it gets its name; links
+  and special files are left out.
+- Encrypted archives: give the password in the archive browser to list (also 7z and RAR
+  archives with encrypted names) and preview them (`POST .../archive/unlock`), or with an
+  extraction. Passwords are handed to 7-Zip on its input and never stored: jobs get them
+  through a file in the data folder that is removed when the job ends. Packing can
+  encrypt (7z with names, zip with AES-256).
+- Extract the archives inside an archive too, up to three levels (`nested`).
+- Rename files and folders inside an archive and add files and folders to it
+  (`POST /api/locations/{id}/archive/edit`); remove the ticked entries of the archive
+  browser (`entries` for `archive/clean`). Encrypted archives cannot be changed.
+- Pack an archive again (`POST /api/locations/{id}/archive/convert`): as 7z or zip, with
+  its password kept, changed or taken away, split into 7z volumes, or rescuing the files
+  of a damaged archive that can still be read (the damaged ones are left out and listed).
+- When merging text: make lines upper or lower case, add a prefix and a suffix to each
+  line, and shuffle the lines (large inputs through bucket files on disk).
+- Repeats by some columns only, keeping whole lines (`dedupe_key`), and keeping the last
+  copy instead of the first (`keep`).
+- Tidy each chosen text file on its own (`each`): into a new file next to it, or in its
+  place with the original in the trash.
+- Selecting files: "Select everything in this folder" loads the rest of a long folder; a
+  toolbar button selects files by extension; the text tools leave out chosen files that
+  are not text instead of hiding themselves.
+- Split a text file by a rule: one file per first letter, per e-mail or web domain, or
+  per value of a column (`"by": "rule"` for `text/split`).
+
 ### Fixes: files that could be lost or changed
 
 - A move to another disk deleted the whole original folder once the copy was made, also
@@ -400,353 +752,5 @@ upgrades the database).
   also runs for every commit that reaches main, and starts the image with Compose as
   another user.
 
-### Locations
-
-- Administrators can browse the server's folders when adding a location
-  (`GET /api/locations/server-folders`): folders only, with whether DirHive can read and
-  write each one and which are locations already.
-- `DIRHIVE_ALLOWED_ROOTS` limits locations (and browsing) to some folders, separated by
-  `:`. The Docker image sets it to `/srv:/mnt:/media`; unset means no limit.
-- A location can be moved to another folder (`root` in `PATCH /api/locations/{id}`): its
-  index is built again from the new folder; its trash must be empty and no job running.
-- When a folder cannot be used, the error says why (`details.reason`: `not_absolute`,
-  `not_found`, `not_allowed`, `not_readable`, `data_dir`, `overlap`); for a folder DirHive
-  cannot read, which account it runs as and who owns the folder.
-- Administrators see `root_writable` for each location: `false` when DirHive cannot write
-  to its folder.
-
-### Files
-
-- The trash opens at once however much is in it: the list comes a page at a time (200,000
-  items: 0.4 seconds instead of 10), with the number of items and their size, and can be
-  searched by name or folder. `GET /api/locations/{id}/trash` takes `q`, `limit` (200, at most
-  1,000) and `before_id`, and answers `next_before_id`, `total` and `size`: programs that read
-  the whole list must follow the pages.
-- Emptying the trash answers at once and deletes the files afterwards.
-- Old trash is deleted as fast as it comes in: the housekeeping took at most 200 items every ten
-  minutes, less than a job can put there.
-- A right click on a file or folder opens a menu with what the selection bar offers: open,
-  edit, download, share, favourite, copy to, rename, move to, and move to the trash. A file
-  not ticked becomes the selection on its own; a ticked one keeps the selection, so the menu
-  acts on all of it. The menu key and Shift+F10 open it too; Shift with a right click shows
-  the browser's own menu.
-- Moving or trashing more than 1,000 selected items in the web interface failed with
-  "a field is not filled in correctly" (the API takes 1,000 paths a request): the page now
-  sends them in parts of 1,000. Copying, a background job, takes up to 10,000 items, and a
-  bigger selection is told so.
-- Copying or moving a big selection is much faster: a job saved its whole list of items after
-  every item, and now does so about once a second. After a crash, items finished since the last
-  save are recognised instead of being copied a second time or reported missing.
-- A folder loads all of itself without scrolling or a "Load more" button: the first 200
-  entries show at once and the rest follow in pages of 1,000, with a note of how many are
-  in so far. Ticking, select all, select by type, the tools and the selection's actions
-  wait until the whole folder is in, so "all" always means the whole folder. The rows are
-  drawn 500 at a time as the list is scrolled, so a folder of 50,000 entries stays quick.
-
-### Archives and text files
-
-- Selecting several files or a folder in **By structure** now shows column checkboxes
-  for each detected format. Files with the same separator and column count share the
-  selection. The API accepts `structure.picks` when keeping each file's own structure.
-- By structure can now move unmatched text files to a new folder before tidying the
-  rest. The job checks all files, including those beyond the preview, keeps subfolders
-  and reports how many files moved with a link to the folder. Choose where to create
-  this folder independently of the output file. The API accepts `structure.unmatched_folder`
-  and an optional `structure.unmatched_parent` in the same location.
-
-- Tidying many files each on its own ("each file separately", as new files or in place) is
-  much faster: files are worked on at the same time by helper processes
-  (`DIRHIVE_TEXT_WORKERS`) instead of one after the other, and lines many at a time. On
-  generated files with 16 helpers: files of 1 MB from 9 to 79 MB/s, files of 70 MB from 12 to
-  86 MB/s; the files written are the same. After a restart such a job keeps to its list of
-  files, so new files are not taken for more input, and its counts go on.
-- A merge no longer refuses to start for lack of space when there is enough: what its
-  temporary files need is worked out from how long the lines are, not taken as four to six
-  times the input.
-- The jobs page shows how much of a text job is done, its speed now and about how long it
-  will take; times over an hour are shown in hours and minutes.
-- The structure of lines is found in more files: signs such as `---`, `--`, `||`, `::`, `#`,
-  `=`, `/`, `~`, `=>`, `#|#` and ` - ` are tried too; columns of plain text split by a clear
-  sign (`----`, `|`, Tab, ...) are found when 60% of the lines have them, 90% before, so long
-  notes at the start or end are no hindrance. With one structure for several files, lines of up
-  to 20 files from all over the selection are looked at, not only the first big one, and files
-  of another format are named (`others`).
-- A text with a few zero bytes in it, or in UTF-16 without a byte order mark, is no longer
-  skipped as "binary" by the text tools. Archives, images, databases and the like still are.
-- The jobs page says how many files a text job skipped, and why.
-- When no structure is found for sure, the likely separators can be chosen with a click, with
-  how many lines fit each; one chosen by hand is taken from 20% of the lines on, with a note
-  of how many do not fit.
-- By structure: the separator, columns and column types are found from lines of the start,
-  the middle and the end of a file with more than is read (5000 lines or 8 MB, or with each
-  file by its own structure 500 lines or 256 KB; a third from each), where before only its
-  first lines were read. A file whose first lines are a header, notes or another format had
-  the wrong structure found, or none and was skipped when each file has its own. Only whole
-  lines are read, in UTF-8, GB18030 and UTF-16 alike; the sample lines shown come from all
-  three places too.
-- Text tools: files whose encoding is not the same all the way are read right. The encoding
-  was told from the first 64 KB alone, so in a GB18030 file that starts with plain English
-  text every Chinese character after that was lost, and one wrong byte near the start of a
-  UTF-8 file turned all of its Chinese into other characters. It is now told from the start,
-  the middle and the end, and each line that is not in it is read in the other one (UTF-8 or
-  GB18030); a wrong byte costs only the character it is in. Reading UTF-8 files is faster too.
-- By structure: the separator can be typed straight into a box beside the list (up to 20
-  characters, such as `##` or `#|#`; `\t` is a Tab), with no need to pick "another
-  separator" first. The lines are looked at again a moment after the last key (or on Enter),
-  for one file, all files by one structure, or each file by its own; picking from the list
-  clears what was typed, and emptying the box goes back to finding it. When no line has the
-  separator typed, the page says so.
-- By structure into one file, keeping the lines of one structure: a file none of whose lines
-  fit is now listed as skipped (`no_line_fit`) and, with "originals to the trash", left where
-  it is; before, it was counted as merged and moved to the trash with the others. Merge
-  results give `skipped_why`, the files skipped by why, and the page says which were left out
-  for having no line of the structure instead of calling them "not text".
-- Copy with more than 10,000 items ticked: sent as several copy jobs of 10,000 each, with the
-  same result as fewer, where before it said to select fewer.
-- Pack and add to archive with more than 10,000 items ticked: greyed, saying how many they
-  take and to pack the folder instead, where before the request failed with "a field is not
-  right".
-- Text tools on a folder with more than 10,000 items all ticked no longer fail with "a field
-  is not right": merge, by structure and stats take the folder itself, and say so; compare,
-  join and append, which need the files one by one, say how many they take.
-- By structure with several files: each file is now checked against a structure of its own
-  (`structure: {"each": true}`), the default when more than one file or a folder is chosen.
-  Before, all the files were checked against one structure found in their first 5000 lines
-  together, so files of different formats chosen together had none found, or only that of
-  the first file and the others' lines were all dropped. The dialog shows the structures
-  found by separator and number of columns, with some lines and files of each, and the
-  files where none was found: those are skipped and left as they are. The lines kept can be
-  written with one separator for all (`out`), for one merged file of one format; "the types
-  found" checks each file's columns against the types found in it. One structure for all
-  the files is still available for a shared format. Detect with `each: true` returns
-  the structures of the first 300 files.
-- Full-width punctuation now works as a column separator, like its ASCII twin: a
-  full-width colon (`：`), semicolon (`；`) and comma (`，`), common in Chinese text,
-  are tried when a structure is detected and offered in the separator drop-downs. Before
-  this, lines such as `姓名：张三` were found to have no structure.
-- A `:` column separator keeps a leading web address whole: its `://` and port no longer
-  count as separators, so `URL:user:password` lines split into the right columns and are
-  detected by structure. Applies wherever a `:` separator is used.
-- Clearer "Merge and tidy" and "By structure" dialogs: options in groups, shorter notes next to
-  the option they belong to, the names of the files a split by length will make, a warning
-  when moving the originals to the trash would leave lines only there, and the reason when
-  the start button is disabled.
-- Merging, tidying each file, and extracting by structure can write a file for each line length (`by_length`), such
-  as "merged-8 chars.txt" and "merged-9 chars.txt", with the lines outside a range together
-  in one more file.
-- Merging, and extracting by structure into one file, can move the original files to the
-  trash afterwards (`trash_sources`). Files that could not be read or changed meanwhile
-  stay, and nothing is moved when no line was written.
-- Tidying or extracting each file on its own (`each`) now skips a file whose lines are all
-  dropped (none fit the structure, say) and keeps its original untouched, instead of
-  replacing it with, or writing next to it, an empty file. Such files are listed as skipped.
-- Merging (and comparing, counting, packing) more than about a thousand small files could fail
-  at once with "Too many references: cannot splice": more open files were handed to the
-  helper processes than the system lets wait. The job now waits for them to take some.
-- By structure: the columns to keep are ticked above the sample lines, or chosen from
-  drop-downs in the order they are written (they could only be typed as numbers).
-- Merging can keep the lines of another length instead of dropping them: with a shortest or
-  longest length set, "Save the lines of another length to a new file" (`length_rest` in
-  the API) writes them to a second new file, such as only 8-character lines in the merged
-  file and the longer ones in "merged (other lengths).txt". They go through the same steps
-  (repeats removed among them, sorting); the files are read twice for it.
-- Large merges (more than 64 MB of text, also removing the repeats of one file, sorting,
-  shuffling and tidying each file on its own) run on several processes at once: the files
-  are cut into pieces between lines, each piece is read and tidied by a helper process,
-  repeats are found by groups of keys, and the pieces are written back in their order. The
-  new file is the same, byte for byte, as before. `DIRHIVE_TEXT_WORKERS` sets how many
-  processes (half the processors by default; `1` for the old way). On a 96-processor
-  server, removing the repeats of 6.4 GB (530 million lines) went from about 40 minutes
-  to under 2.
-- Comparing, joining, adding to a master file and counting run on several processes the
-  same way when their files hold more than 64 MB, with the same file and result as before.
-  On 1 GB against 0.5 GB of passwords (130 million lines), on 48 processes: comparing
-  from 12 minutes to 30 seconds, joining from 17 minutes to 36 seconds, counting with
-  every value saved from 13 minutes to 51 seconds.
-- Splitting is faster. By lines, size or number of parts, the file is copied in large
-  chunks instead of line by line (1 GB into 88 parts of a million lines: 68 s to 6 s).
-  By a rule, a file of more than 64 MB is sorted into its groups by several processes
-  (1 GB by first letter: 182 s to 11 s; by domain: 106 s to 8 s). The files made are the
-  same as before.
-- Packing a zip archive of more than 64 MB is done by several processes: each file is cut
-  into 8 MB parts, deflated at the same time, and put together into one stream per file
-  (1.25 GB: 61 s to 4 s, the archive about 3% larger). A file that changes while it is
-  packed makes the job fail instead of giving a broken archive. Stored zips (level 0),
-  encrypted zips and 7z are made as before.
-- A duplicate scan with many files (or bytes) to read hashes them in several processes,
-  some files at a time (40,000 files, 8.9 GB read: 30 s to 9 s). The duplicates found
-  are the same.
-- Extracting a zip with more than 64 MB in it fills its files with several processes: the
-  folders and files are first made, empty, in the archive's order (so names that repeat or
-  are unsafe are dealt with as before), then the processes each write a share of them
-  (1.4 GB in 2,012 files: 7.6 s to 1.5 s, the same files). One very large file is still
-  read by one process. An uncompressed tar is extracted the same way, each member read
-  from where its data starts (1.4 GB: 3–4 s to 0.6 s). Compressed tars (.tar.gz, .tar.bz2,
-  .tar.xz) are one stream that can only be read from the start, and are extracted as
-  before; so are encrypted zips.
-- A 7z archive with more than 64 MB in it whose files are packed in several blocks (one
-  block a file, when it is not solid) is extracted by several 7-Zips at once, each given
-  whole blocks (2.0 GB in 2,000 files packed one a block: 52 s to 2.2 s, the same files).
-  A solid archive of one block is still read by one 7-Zip, which decodes it with several
-  threads itself. No more 7-Zips run than free memory holds at 3 GB each.
-- RAR archives that are not solid are extracted the same way, each file on its own (2.0 GB
-  in 2,000 files: 18 s to 1.1 s; split into volumes, 22 s to 1.2 s); in a solid RAR each
-  file needs the ones before it, and it is still read by one 7-Zip.
-- The Docker image can extract RAR archives: Debian's 7-Zip lists them but cannot decode
-  them, so every file failed with "Unsupported Method". The image now installs 7zip-rar,
-  from Debian's non-free section (the unRAR licence allows extracting; it is not an open
-  source licence); `--build-arg TOOLS="ffmpeg 7zip"` leaves it out.
-- A **Toolbox** page in the left menu lists every text and archive tool with what it does
-  and what it works on; picking one opens the file page with a banner saying what to tick,
-  and starts the tool from there.
-- The tools are easier to find: a **Tools** menu on the file page lists every text and
-  archive tool with a line on what it does, greys out the ones that cannot be used yet and
-  says what to tick first; with nothing ticked, the text tools work on the folder shown. In
-  the selection bar the archive and text tools are grouped into two menus, each text tool
-  tab has a line on what it does, and "Select by type" has a label.
-- Extract or remove the lines of one structure, such as `address|account|password`
-  (`structure` in the merge), optionally writing only some of the columns. The separator
-  and number of columns are found from the first lines (`POST .../text/detect`), shown
-  with examples and the likely type of each column; the tool starts once one is found.
-- A format for addresses with any scheme or none (`address`).
-- Format checks in the merge (`check`): keep the lines whose columns are a valid e-mail
-  address, phone number, number, web address, IPv4 address, date or match a regular
-  expression, or only the ones that are not.
-- Saved settings of the text tools, per user (`/api/text-presets`), shown as "Saved
-  settings" in each tab of the dialog.
-- Join two text files by a column (`POST /api/locations/{id}/text/join`): every line of A
-  with B's other columns (or B's whole line) added.
-- Add only the new lines to a master file, by whole lines or by some columns
-  (`POST /api/locations/{id}/text/append`).
-- Compare by some columns only (`key`), such as the lines of A whose e-mail is in B.
-- Count the values of some columns or the e-mail domains instead of whole lines
-  (`group`), and save every value with its count (`save`).
-- Search results: text files found can be chosen (all of them across pages too) and
-  handed to the text tools.
-- Extract only some files of an archive, chosen by extension or by name and path
-  patterns, with a preview of what will be extracted and an option to put every file side
-  by side without the archive's folders. What macOS adds to archives (`__MACOSX`,
-  `._name` files, `.DS_Store`) is skipped when extracting, unless asked for.
-- Remove files from an archive by the same rules (`POST /api/locations/{id}/archive/clean`).
-  A new archive is written and checked before anything changes; the original goes to the
-  trash or is kept next to it. zip and tar are rewritten by DirHive, 7z by 7-Zip, and RAR
-  and split archives are packed again as 7z or zip.
-- Merge text files and folders into a new UTF-8 file, removing repeated lines, empty
-  lines and spaces at the ends of lines (`POST /api/locations/{id}/text/merge`); also
-  for removing the repeats of a single file. Large inputs go through bucket files on
-  disk, so memory stays bounded.
-- While merging, lines can also be cut down to some columns, changed by find and replace,
-  kept or dropped by words or regular expressions and by length, and sorted (A to Z or
-  back, numbers by value; large inputs through sorted runs on disk).
-- Split a text file by lines, size or number of parts into a new folder
-  (`POST /api/locations/{id}/text/split`); compare two sets of text files
-  (`POST /api/locations/{id}/text/compare`); count lines, distinct lines and the most
-  repeated ones (`POST /api/locations/{id}/text/stats`). In the web interface these are
-  the tabs of one "Text tools" dialog.
-- Tick files and folders in the archive browser and extract only those (`entries`).
-- When extracting, names that are taken can be numbered (as before), skipped, or replaced,
-  what was there going to the trash (`on_conflict`); with skip or replace an existing
-  folder named after the archive is extracted into. The archive, every volume of it, can
-  go to the trash once it is extracted (`trash_source`).
-- Pack files and folders into a new zip or 7z archive on the server
-  (`POST /api/locations/{id}/archive/create`), checked before it gets its name; links
-  and special files are left out.
-- Encrypted archives: give the password in the archive browser to list (also 7z and RAR
-  archives with encrypted names) and preview them (`POST .../archive/unlock`), or with an
-  extraction. Passwords are handed to 7-Zip on its input and never stored: jobs get them
-  through a file in the data folder that is removed when the job ends. Packing can
-  encrypt (7z with names, zip with AES-256).
-- Extract the archives inside an archive too, up to three levels (`nested`).
-- Rename files and folders inside an archive and add files and folders to it
-  (`POST /api/locations/{id}/archive/edit`); remove the ticked entries of the archive
-  browser (`entries` for `archive/clean`). Encrypted archives cannot be changed.
-- Pack an archive again (`POST /api/locations/{id}/archive/convert`): as 7z or zip, with
-  its password kept, changed or taken away, split into 7z volumes, or rescuing the files
-  of a damaged archive that can still be read (the damaged ones are left out and listed).
-- When merging text: make lines upper or lower case, add a prefix and a suffix to each
-  line, and shuffle the lines (large inputs through bucket files on disk).
-- Repeats by some columns only, keeping whole lines (`dedupe_key`), and keeping the last
-  copy instead of the first (`keep`).
-- Tidy each chosen text file on its own (`each`): into a new file next to it, or in its
-  place with the original in the trash.
-- Selecting files: "Select everything in this folder" loads the rest of a long folder; a
-  toolbar button selects files by extension; the text tools leave out chosen files that
-  are not text instead of hiding themselves.
-- Split a text file by a rule: one file per first letter, per e-mail or web domain, or
-  per value of a column (`"by": "rule"` for `text/split`).
-
-## [0.1.0] - 2026-12-19
-
-The first release.
-
-### Files and folders
-
-- Web interface in English and Chinese, light and dark, for desktops and phones: browse
-  with folder sizes, sort, select, list or thumbnail grid.
-- Upload files and whole folders (button or drag and drop), with resumable uploads in
-  parts for large files; download files with resumable ranges, or several as a zip.
-- New folder, rename, move, copy (also between disks and locations, in the background,
-  with progress and cancel), trash with restore, emptying and a retention period.
-- Rename many items of a folder at once: find and replace (text or a regular
-  expression), add text, numbering or letter case, with every new name shown first.
-- Edit text files up to 2 MB in the browser, keeping their encoding (UTF-8, GB18030,
-  UTF-16) and line endings. A save made after someone else changed the file asks first,
-  and the version from before each editing session goes to the trash.
-- Favourites in the sidebar and a list of recently opened files, for each user; both
-  follow renames and moves.
-- Nothing is replaced unless asked; new files are written under hidden temporary names
-  and appear only when complete. A new version of a file keeps the old one's permissions.
-
-### Finding things
-
-- Search by name in a location or a folder: every word must appear in the name, with
-  filters for type, size and date, sorting and counts.
-- Space analysis: a folder's contents by size, the disk's free space, totals by type and
-  extension, the largest files and files not changed for years.
-
-### Previews, archives, duplicates
-
-- Previews of images, video, audio, PDF and text (encoding detected: UTF-8, UTF-16,
-  GB18030), and thumbnails of images and videos made in limited child processes.
-- Archives: zip and tar read directly; 7z, RAR and split archives with 7-Zip. Browse
-  inside, preview text and images, extract in the background into a new folder or the
-  current one. Links, special files and unsafe names are left out; encrypted archives are
-  reported and not opened.
-- Duplicate files: a search by content that reads only files sharing a size; extra copies
-  can be moved to the trash or replaced with hard links after a byte-by-byte check.
-
-### Sharing and access
-
-- Share links to a file or folder for people without an account, with an expiry date, a
-  password and a download limit if wanted; or links that collect files into a folder,
-  with a space limit, where visitors see nothing of what is there and nothing is
-  overwritten. Links follow renames and moves, and stop when their owner loses access;
-  each location can turn sharing off.
-- WebDAV at `/dav/` (RFC 4918, classes 1 and 2), to use DirHive as a network drive in
-  Windows, macOS, Linux, phone apps and rclone. Clients sign in with WebDAV passwords
-  made on the account page (read and write, or read only), never the account password.
-  Deleted and replaced files go to the trash.
-- Two-step sign-in with an authenticator app and ten recovery codes; administrators can
-  require it (`DIRHIVE_TWO_FACTOR`) and reset it. The account page lists the browsers
-  signed in and signs out any of them.
-- Notifications on Telegram (through your own bot) or at a webhook (DirHive JSON or
-  Slack-style, signed if wanted), when jobs fail, finish after running a while or are
-  cancelled, and when files arrive through a share link.
-
-### Server
-
-- Locations (local folders) added by administrators; users with read, write or manage
-  access per location; sessions with CSRF protection, API tokens, sign-in limits and an
-  audit log.
-- Incremental indexer that writes only what changed, with folder totals, and scheduled
-  indexing per location: quick runs skip folders whose times show no change, and a full
-  run comes at least once a day (`DIRHIVE_FULL_INDEX_HOURS`).
-- Job queue in the database with leases, heartbeats, cancel, retry and recovery after a
-  worker stops.
-- REST API with an OpenAPI description and cursor pagination.
-- SQLite or PostgreSQL, with migrations.
-- Plugins: API routes, menu pages, job kinds, permissions, event handlers and tables of
-  their own; an example plugin.
-- Docker image for linux/amd64 and linux/arm64, and a Compose file.
-
+[Unreleased]: https://github.com/de9688/dirhive/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/de9688/dirhive/releases/tag/v0.1.0

@@ -3,4 +3,7 @@
 include CHANGELOG.md CONTRIBUTING.md SECURITY.md
 graft docs
 graft examples
+# setuptools adds tests/test_*.py by itself, without what they need to run: conftest.py and
+# files of the repository such as docker-compose.yml. The tests are run from a clone.
+prune tests
 global-exclude __pycache__ *.py[cod] *.egg-info
