@@ -4,6 +4,7 @@
 
 import codecs
 import dataclasses
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -91,10 +92,28 @@ def test_steps_on_single_lines():
     assert stats.by_length == 3 and stats.empty == 0  # "" is too short first
 
 
+def test_filter_words_are_each_looked_for_as_written():
+    """They were put into one expression. There a word cannot begin with flags of its own,
+    two cannot name a group alike (the job failed on both), and "\\1" in a word meant the
+    group of the word before it: its lines were not found, and nothing said so."""
+    step, _ = _steps(filter={"mode": "keep", "words": ["(?i)admin", "root"], "regex": True})
+    assert step("ADMIN:1") == "ADMIN:1" and step("root:2") == "root:2" and step("ROOT:3") is None
+    step, _ = _steps(filter={"mode": "keep", "words": ["(?P<x>foo)", "(?P<x>bar)"], "regex": True})
+    assert step("a bar") == "a bar" and step("baz") is None
+    step, stats = _steps(filter={"mode": "drop", "words": ["(foo|bar)baz", r"(\w)\1"], "regex": True})
+    assert step("hello") is None and step("foobaz") is None and step("abc") == "abc" and stats.filtered == 2
+    # Words without groups are still looked for in one go, next to the others.
+    assert isinstance(textmerge.compile_filter({"words": ["a+", "b"], "regex": True})[1], re.Pattern)
+    step, _ = _steps(filter={"mode": "keep", "words": ["a+b", r"(\d)\1", "c$"], "regex": True})
+    assert [step(x) for x in ["aab", "x77", "abc", "a1b2", "c d"]] == ["aab", "x77", "abc", None, None]
+    assert len(textmerge.compile_filter({"words": ["a+b", r"(\d)\1", "c$"], "regex": True})[1].patterns) == 2
+
+
 def test_merge_bad_steps_are_refused(client):
     c, loc = client
     for extra in [{"replace": [{"find": "(", "regex": True}]}, {"filter": {"words": ["["], "regex": True}},
                   {"column": {"separator": ":", "fields": "x"}}, {"min_length": 5, "max_length": 2},
+                  {"each": True, "name_suffix": "a\0b"},  # no file can be named so: the job failed
                   {"replace": [{"find": "a", "to": r"\2", "regex": True}]}]:
         r = c.post(f"/api/locations/{loc}/text/merge", json={"paths": ["a.txt"], "name": "x.txt", **extra})
         assert r.status_code == 400 and r.json()["error"]["code"] == "bad_steps", extra
@@ -168,7 +187,8 @@ def test_split_by_parts_and_bytes(client, db, settings, box):
     job = _job(c, db, settings, loc, "split", path="ten.txt", by="parts", count=3, name="three")
     parts = _parts(box / "three")
     assert len(parts) == 3 and b"".join(d for _, d in parts) == (box / "ten.txt").read_bytes()
-    assert [d.count(b"\n") for _, d in parts] == [4, 4, 2]
+    # Each part ends with the line that reaches its third of the file (20 and 40 of 60 bytes).
+    assert [d.count(b"\n") for _, d in parts] == [4, 3, 3]
     job = _job(c, db, settings, loc, "split", path="ten.txt", by="bytes", count=13)
     parts = _parts(box / job["result"]["path"])
     assert [d.count(b"\n") for _, d in parts] == [3, 3, 3, 1]
@@ -176,6 +196,101 @@ def test_split_by_parts_and_bytes(client, db, settings, box):
     job = _job(c, db, settings, loc, "split", path="u16.txt", by="lines", count=2)
     assert job["result"]["encoding"] == "utf-16"
     assert [d for _, d in _parts(box / "u16 (split)")] == [b"x1\ny2\n", b"z3\n"]
+    # By parts it is measured as it is in the file, the byte order mark and two bytes a character.
+    job = _job(c, db, settings, loc, "split", path="u16.txt", by="parts", count=3, name="u16-3")
+    assert [d for _, d in _parts(box / "u16-3")] == [b"x1\n", b"y2\n", b"z3\n"]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+def test_split_into_parts_makes_as_many_as_asked(client, db, settings, box, encoding):
+    """A part ends with a whole line, so it is a little longer than its share. Measured from
+    where each part began, the file ran out before the last ones were made (199 of 200);
+    and a UTF-16 file, measured in the UTF-8 bytes written, gave half of them."""
+    c, loc = client
+    text = "".join(f"user{i}@mail.com:{'p' * (4 + i * 7 % 17)}\n" for i in range(10_000))
+    (box / "many.txt").write_bytes(text.encode(encoding))
+    job = _job(c, db, settings, loc, "split", path="many.txt", by="parts", count=200)
+    parts = _parts(box / "many (split)")
+    assert job["result"]["files"] == len(parts) == 200
+    assert b"".join(d for _, d in parts).decode() == text
+    sizes = [len(d) for _, d in parts]
+    assert max(sizes) - min(sizes) < 100  # about the same size: they differ by a line or two
+
+
+def test_split_reads_damaged_utf16_as_merging_does(client, db, settings, box):
+    """With a replacement character for what is no character. The job failed on it."""
+    c, loc = client
+    text = "a1\nb2\n".encode("utf-16-le")
+    (box / "odd.txt").write_bytes(codecs.BOM_UTF16_LE + text + b"c")  # half a character at its end
+    job = _job(c, db, settings, loc, "split", path="odd.txt", by="lines", count=2)
+    assert job["state"] == "succeeded", job
+    assert [d for _, d in _parts(box / "odd (split)")] == [b"a1\nb2\n", "\ufffd".encode()]
+    (box / "lone.txt").write_bytes(codecs.BOM_UTF16_LE + b"\x00\xd8" + text)  # half a pair at its start
+    job = _job(c, db, settings, loc, "split", path="lone.txt", by="rule", rule="first_char")
+    assert job["state"] == "succeeded", job
+    assert dict(_parts(box / "lone (split)")) == {"other.txt": "\ufffda1\n".encode(), "b.txt": b"b2\n"}
+
+
+def test_split_by_a_long_value_makes_names_that_fit(client, db, settings, box):
+    """A name was cut to 100 characters, which may be 300 bytes or more: no file can be
+    named so, and the job failed."""
+    c, loc = client
+    long = "字" * 90
+    (box / "wide.txt").write_text(f"{long}:1\nshort:2\n{long}:3\n")
+    job = _job(c, db, settings, loc, "split", path="wide.txt", by="rule", rule="column", separator=":", field=1)
+    assert job["state"] == "succeeded", job
+    assert dict(_parts(box / "wide (split)")) == {
+        "short.txt": b"short:2\n", "字" * 83 + ".txt": f"{long}:1\n{long}:3\n".encode()}  # 253 bytes
+    assert texttools.group_name("\U0001f600" * 100, ".txt") == "\U0001f600" * 62 + ".txt"  # whole characters
+    assert texttools.group_name("a" * 300, ".txt") == "a" * 100 + ".txt"  # as before
+
+
+def test_names_made_of_a_long_name_are_cut_to_fit(client, db, settings, box):
+    """"name (tidy).txt", "name-001.txt", "name (split)", "name-8.txt" of a name that is as
+    long as a name may be are too long: the job failed on them."""
+    c, loc = client
+    long = "n" * 251 + ".txt"  # 255 bytes
+    (box / long).write_text("b:1\naa:22\nb:1\n")
+    job = _job(c, db, settings, loc, "merge", paths=[long], name="x", each=True)
+    assert job["state"] == "succeeded", job
+    tidy = job["result"]["outputs"][0][1]
+    assert tidy == "n" * 237 + " (tidy).txt" and (box / tidy).read_text() == "b:1\naa:22\n"
+    job = _job(c, db, settings, loc, "merge", paths=[long], name="x", each=True, by_length=True,
+               min_length=1, max_length=9)
+    assert job["state"] == "succeeded", job
+    assert sorted(p.name for p in box.iterdir() if p.name.startswith("nn") and p.name not in (long, tidy)) == [
+        "n" * 242 + "-3.txt", "n" * 242 + "-5.txt"]
+    job = _job(c, db, settings, loc, "split", path=long, by="lines", count=2)
+    assert job["state"] == "succeeded", job
+    assert job["result"]["path"] == "n" * 240 + " (split)"
+    assert job["result"]["names"] == ["n" * 240 + "-001.txt", "n" * 240 + "-002.txt"]
+    job = _job(c, db, settings, loc, "split", path=long, by="rule", rule="first_char", dest="")
+    assert job["state"] == "succeeded", job
+    assert job["result"]["path"] == "n" * 240 + " (split) (2)"
+    # Whole characters are left, and a name that fits is as it was.
+    assert textmerge.fit_name("名" * 100, "-0001", ".txt") == "名" * 79 + "-0001.txt"  # 239 bytes are left
+    assert textmerge.fit_name("short", " (tidy)", ".txt") == "short (tidy).txt"
+
+
+def test_names_no_file_can_have_are_refused_at_once(client):
+    """The job was started, and failed on them."""
+    c, loc = client
+    wide = "名" * 86 + ".txt"  # 262 bytes
+    writing = ".dirhive-" + "a" * 32 + ".part"  # the name of a file DirHive is still writing
+    for what, body in [
+        ("merge", {"paths": ["a.txt"], "name": wide}),
+        ("merge", {"paths": ["a.txt"], "name": writing}),
+        ("merge", {"paths": ["a.txt"], "name": "m.txt", "min_length": 4, "length_rest": wide}),
+        ("split", {"path": "a.txt", "name": "名" * 86}),
+        ("compare", {"a": ["a.txt"], "b": ["b.txt"], "name": "x\0y.txt"}),
+        ("join", {"a": ["a.txt"], "b": ["b.txt"], "key": {"separator": ":", "fields": "1"}, "name": wide}),
+        ("stats", {"paths": ["a.txt"], "save": writing}),
+    ]:
+        r = c.post(f"/api/locations/{loc}/text/{what}", json=body)
+        assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_path", (what, body, r.text)
+    # With each, every file has a name of its own and this one is not used.
+    r = c.post(f"/api/locations/{loc}/text/merge", json={"paths": ["a.txt"], "name": writing, "each": True})
+    assert r.status_code == 202, r.text
 
 
 def test_split_refusals(client, db, settings, box):

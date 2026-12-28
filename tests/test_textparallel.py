@@ -92,6 +92,7 @@ CASES = [
     {"column": {"separator": "|", "fields": "2-3"}, "case": "upper"},
     {"replace": [{"find": "a(p+)", "to": "A\\1", "regex": True}], "filter": {"mode": "drop", "words": ["zz"]}},
     {"min_length": 3, "max_length": 12, "filter": {"mode": "keep", "words": ["[a-z]"], "regex": True}},
+    {"filter": {"mode": "keep", "words": ["(?i)APPLE", "zz", r"(\d)\1"], "regex": True}},
     {"dedupe_key": {"separator": "|", "fields": "2"}, "keep": "last"},
     {"check": {"format": "email", "keep": "invalid"}},
     {"structure": {"separator": "|", "columns": 3, "mode": "keep"}},
@@ -116,6 +117,31 @@ def test_same_file_with_helpers(client, db, settings, box, extra):
     assert one["lines_in"] > 4000
     assert not list((settings.data_dir / "tmp").glob("merge-*"))
 
+
+
+def test_skipped_files_are_listed_in_the_order_of_the_files(client, db, settings, box, monkeypatch):
+    """The helper processes get done with the files in any order, and the files without a
+    line of the structure were listed in that one: another list each time, and with more
+    than fifty of them, other files."""
+    c, loc = client
+    body = {"paths": ["d"], "dest": "", "name": "out.txt", "structure": {"separator": "|", "columns": 3,
+                                                                         "mode": "keep"}}
+    one = _run(c, db, settings, loc, 1, body)
+    assert [why for _path, why in one["skipped"]].count("no_line_fit") > 5
+    real = textparallel.Helpers.run
+
+    def last_first(self, tasks, on_done, on_word=None):
+        if on_done.__name__ != "read_done":
+            return real(self, tasks, on_done, on_word)
+        done = []
+        real(self, tasks, lambda tag, result: done.append((tag, result)), on_word)
+        for tag, result in reversed(done):
+            on_done(tag, result)
+        return None
+
+    monkeypatch.setattr(textparallel.Helpers, "run", last_first)
+    many = _run(c, db, settings, loc, 3, body)
+    assert many["skipped"] == one["skipped"]
 
 
 @pytest.mark.parametrize("workers", [1, 3])
@@ -337,20 +363,21 @@ def _split_files(box, folder: str) -> dict[str, bytes]:
 
 
 def _old_split(data: bytes, by: str, count: int) -> list[bytes]:
-    """The parts the line-by-line loop made."""
+    """The parts the line-by-line loop makes. By parts, part k ends with the line that
+    reaches k of ``count`` shares of the whole file."""
     import io
 
-    part_bytes = -(-len(data) // count) if by == "parts" else count
     out: list[list[bytes]] = []
-    in_part = 0
+    in_part = at = 0
     for line in io.BytesIO(data):
-        full = (in_part >= count if by == "lines"
-                else in_part >= part_bytes and (by == "bytes" or len(out) < count))
+        full = (len(out) < count and at >= -(-len(out) * len(data) // count) if by == "parts"
+                else in_part >= count)
         if not out or full:
             out.append([])
             in_part = 0
         out[-1].append(line)
         in_part += 1 if by == "lines" else len(line)
+        at += len(line)
     return [b"".join(p) for p in out]
 
 

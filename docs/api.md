@@ -590,6 +590,8 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
   of processor time on one line fails the job with `slow_pattern`: some expressions, such
   as `(a+)+$`, take longer than anyone would wait on a line they almost match.
 - `filter`: `keep` only the lines containing one of `words`, or `drop` them (`filtered`).
+  With `regex` each word is an expression of its own: it may begin with flags (`(?i)admin`),
+  and its groups and `\1` are its own.
 - `structure`: `{"separator", "columns", "mode", "types"}`: a line has the structure when
   it splits into exactly `columns` columns of `separator` (and, with `types`, a list of a
   format or `null`/`"text"` per column, each column has its format). `mode` `keep` (the
@@ -637,7 +639,10 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
   `lengths`: [length or null, file, lines].
 - A `:` separator keeps a leading web address whole (its `://` and `:port` are not separators),
   so `URL:user:password` dumps split into the right columns. This holds wherever a `:` column
-  separator is used (structure, column, dedupe key, compare/join keys, stats). With `each` every file makes its own set
+  separator is used (structure, column, dedupe key, compare/join keys, stats). With another
+  separator, the scheme of a web address that it cut from its `//` gets its colon back
+  (`https<TAB>//a.com` is `https://a.com`; for http, https, ftp, ftps, sftp, ws, wss and
+  android only). With `each` every file makes its own set
   (`length_files` in all); both lengths are needed then, at most 100 apart.
 - `trash_sources`: once the new file is written, move the files merged to the trash (not
   with `each`). Files that were skipped or changed meanwhile stay, and all of them do when
@@ -652,7 +657,8 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["accounts.txt"],
 With `"each": true` the chosen files (and the files in the chosen folders) are tidied one
 by one instead of merged: `"each_mode": "new"` (the default) writes "stem" + `name_suffix`
 + ext next to each, `"replace"` puts the result in the file's place, written out of
-sight first, the original going to the trash. A file that changed after the job started
+sight first, the original going to the trash. Either way the new file has the
+permissions of its original. A file that changed after the job started
 is skipped (`changed`); a job that is started again after a crash passes over the files it
 had replaced already instead of tidying them a second time. These
 outputs ignore `name` and `dest`. The folder for unmatched files defaults to being created
@@ -721,7 +727,9 @@ curl -H "$H" -H "Content-Type: application/json" -d '{"paths": ["new.txt"], "tar
 `text/split` writes "stem-001.ext", "stem-002.ext", ... into a new folder (`name`, by
 default "stem (split)", numbered if taken) next to the file or in `dest`. Lines are never
 cut: with `bytes` a part ends after the line that reaches the size; with `parts` the file
-is cut into at most that many parts of about the same size. The bytes are copied as they
+is cut into that many parts of about the same size, each ending with the line that reaches
+its share of the file (fewer parts only when the file has fewer lines than that, or lines
+longer than a part near its end). The bytes are copied as they
 are, so the parts keep the file's encoding; UTF-16 files are written as UTF-8. The result
 has `path` (the folder), `files`, `names` (the first 20), `lines` and `encoding`; an empty
 file fails with `empty_file`, a binary one with `binary_file`.
@@ -730,7 +738,7 @@ file fails with `empty_file`, a binary one with `binary_file`.
 `first_char` (a.txt to z.txt, 0-9.txt), `domain` (an e-mail address's domain or a web
 address's host, in lower case: alice@Gmail.com goes into gmail.com.txt) or `column`
 (`separator` and `field`, counted from 1: "x:red" into red.txt). Lines in which the rule
-finds nothing go into other.txt. The lines are copied as they are, in their order; the
+finds nothing go into other.txt. A name is cut to fit a file name (255 bytes). The lines are copied as they are, in their order; the
 folder is filled out of sight and appears when it is complete. More than 1000 files fail
 with `too_many_files`. The result also has `groups`, the 20 biggest as [name, lines].
 

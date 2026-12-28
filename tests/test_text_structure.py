@@ -146,6 +146,22 @@ def test_structure_merge_keeps_a_scheme_split_by_its_separator(client, db, setti
     assert (box / "urls.txt").read_text().splitlines() == [f"https://site{i}.example" for i in range(12)]
 
 
+def test_only_the_scheme_of_a_web_address_gets_its_colon_back(client, db, settings, box):
+    """Any first column before one that begins with "//" was taken for a scheme, and the
+    two were made one column with a ":" nobody wrote."""
+    from dirhive.textmerge import split_fields
+    assert split_fields("logo,//cdn.example.com/logo.png", ",") == ["logo", "//cdn.example.com/logo.png"]
+    assert split_fields("note\t// to do\tx", "\t") == ["note", "// to do", "x"]
+    for scheme in ("http", "HTTPS", "ftp", "ftps", "sftp", "ws", "wss", "android"):
+        assert split_fields(f"{scheme}|//a.com/x|u|p", "|") == [f"{scheme}://a.com/x", "u", "p"]
+    c, loc = client
+    (box / "assets.csv").write_text("".join(f"logo{i},//cdn.example.com/{i}.png\n" for i in range(12)))
+    job = _job(c, db, settings, loc, "merge", paths=["assets.csv"], name="names.txt",
+               column={"separator": ",", "fields": "1"})
+    assert job["state"] == "succeeded", job
+    assert (box / "names.txt").read_text().splitlines() == [f"logo{i}" for i in range(12)]
+
+
 def test_merge_url_user_password_with_spaced_username(client, db, settings, box):
     c, loc = client
     rows = [f"https://1-king-450.online/:muhammed{i} amuri:kfw!ydt$9esah6a{i}" for i in range(12)]

@@ -6,7 +6,8 @@ text_split   {"location_id", "path", "by": "lines" | "bytes" | "parts", "count",
     The file is cut between lines into a new folder (``name``, numbered if taken) holding
     "stem-001.ext", "stem-002.ext", ... Lines are never cut, so with "bytes" a part can be
     a little larger when a line is longer than the rest of the part; with "parts" the file
-    is cut into that many parts of about the same size. The bytes are copied as they are
+    is cut into that many parts of about the same size, each ending with the line that
+    reaches its share of the file. The bytes are copied as they are
     (any encoding with ASCII line ends); only UTF-16 files are written out as UTF-8.
 
     With "by": "rule" each line goes to a file named after what the rule finds in it:
@@ -87,7 +88,7 @@ def part_names(name: str, expected: int):
     n = 0
     while True:
         n += 1
-        yield f"{stem}-{n:0{width}d}{ext}"
+        yield tm.fit_name(stem, f"-{n:0{width}d}", ext)
 
 
 @register(TEXT_SPLIT, access=in_location)
@@ -118,7 +119,7 @@ def split_file(ctx: JobContext, params: dict) -> dict:
             adapter.remove(old)
     stem = os.path.splitext(info.name)[0] or info.name
     folder = join(dest, free_name(adapter, dest, split(normalize(params.get("name") or ""))[1]
-                                  or f"{stem} (split)", True))
+                                  or tm.fit_name(stem, " (split)"), True))
     made = adapter.mkdir(folder)
     ctx.checkpoint({"folder": folder})
     names = part_names(info.name, expected)
@@ -136,21 +137,24 @@ def split_file(ctx: JobContext, params: dict) -> dict:
         if encoding is None:
             raise tm.TextError(path, "this does not look like a text file", "binary_file")
         reader = tm.counted(handle, on_bytes)
-        part_bytes = -(-total // count) if by == "parts" else count
         if not encoding.startswith("utf-16"):
-            lines = _split_chunks(ctx, path, reader, by, count, part_bytes, folder, adapter, names, parts,
+            lines = _split_chunks(ctx, path, reader, by, count, total, folder, adapter, names, parts,
                                   lambda: ctx.progress(done=done, total=max(total, done),
                                                        message=f"{len(parts)} files"))
             reader = iter(())
         else:  # its line ends are two bytes: read it as text
-            reader = io.BufferedReader(_Utf8(io.TextIOWrapper(reader, encoding=encoding, newline="")))
+            reader = io.BufferedReader(_utf16_as_utf8(reader, encoding))
         pending = None
         in_part = 0  # lines or bytes in the current part
+        # By parts: where the next line begins in the file, after its byte order mark. The
+        # parts are measured there, not in the UTF-8 bytes written, of which there are half
+        # as many for most text.
+        at = 2 if encoding == "utf-16" else 0
 
         def full() -> bool:
-            if by == "lines":
-                return in_part >= count
-            return in_part >= part_bytes and (by == "bytes" or len(parts) < count)
+            if by == "parts":
+                return len(parts) < count and at >= _part_end(len(parts), count, total)
+            return in_part >= count
 
         try:
             for line in reader:
@@ -169,6 +173,8 @@ def split_file(ctx: JobContext, params: dict) -> dict:
                 pending.write(line)
                 lines += 1
                 in_part += 1 if by == "lines" else len(line)
+                if by == "parts":
+                    at += len(line.decode("utf-8").encode("utf-16-le"))
             if pending is not None:
                 pending.commit()
                 pending = None
@@ -227,7 +233,15 @@ def _nth_line_end(chunk: bytes, blocks: list[int], start: int, n: int) -> tuple[
     return lo, 0
 
 
-def _split_chunks(ctx, path, reader, by: str, count: int, part_bytes: int, folder: str, adapter, names,
+def _part_end(part: int, count: int, total: int) -> int:
+    """Where part ``part`` (from 1) of ``count`` parts of a file of ``total`` bytes is to end:
+    with the line that reaches this offset. The offsets are fixed for the whole file. Counted
+    from where each part began, every part being a little longer than its share (it ends
+    with a whole line), the file ran out before the last parts were made."""
+    return -(-part * total // count)
+
+
+def _split_chunks(ctx, path, reader, by: str, count: int, total: int, folder: str, adapter, names,
                   parts: list[str], progress) -> int:
     """The parts of a split by lines, bytes or parts, copied in large chunks instead of line by
     line (for any encoding whose line ends are one b"\\n" byte); the same files as
@@ -237,6 +251,7 @@ def _split_chunks(ctx, path, reader, by: str, count: int, part_bytes: int, folde
     in_part = 0  # lines or bytes in the current part
     lines = 0
     last = b""
+    offset = 0  # of the chunk in the file
     try:
         while chunk := reader.read(_CHUNK):
             blocks = _block_counts(chunk)
@@ -268,7 +283,8 @@ def _split_chunks(ctx, path, reader, by: str, count: int, part_bytes: int, folde
                 elif by == "parts" and len(parts) >= count:
                     end = len(chunk)  # the last part takes the rest
                 else:
-                    at = chunk.find(b"\n", max(pos, pos + part_bytes - in_part - 1))
+                    goal = pos + count - in_part if by == "bytes" else _part_end(len(parts), count, total) - offset
+                    at = chunk.find(b"\n", max(pos, goal - 1))
                     if at < 0:
                         end = len(chunk)
                         in_part += end - pos
@@ -277,6 +293,7 @@ def _split_chunks(ctx, path, reader, by: str, count: int, part_bytes: int, folde
                         new_part = True
                 pending.write(chunk[pos:end])
                 pos = end
+            offset += len(chunk)
             ctx.check()
             progress()
         if pending is not None:
@@ -328,8 +345,12 @@ def rule_key(params: dict):
 
 
 def group_name(key: str | None, ext: str) -> str:
-    """A safe file name for a group: "gmail.com.txt", "a.txt", "other.txt"."""
-    text = _UNSAFE.sub("_", key or "").strip().lstrip(".")[:100].strip()
+    """A safe file name for a group: "gmail.com.txt", "a.txt", "other.txt". At most 100
+    characters of the key, and fewer when they would not fit a file name: a name is
+    measured in bytes, and a Chinese character takes three."""
+    text = _UNSAFE.sub("_", key or "").strip().lstrip(".")[:100]
+    room = max(0, tm.NAME_BYTES - len(ext.encode("utf-8", "replace")))
+    text = text.encode("utf-8", "replace")[:room].decode("utf-8", "ignore").strip()
     if not text or text.lower() in ("other", "con", "nul", "prn", "aux"):
         text = "other" if not key else f"_{text}"
     return text + ext
@@ -396,7 +417,7 @@ def _split_by_rule(ctx: JobContext, location, adapter, info, params: dict) -> di
                     shutil.rmtree(workdir, ignore_errors=True)
             else:
                 if utf16:
-                    reader = io.BufferedReader(_Utf8(io.TextIOWrapper(reader, encoding=encoding, newline="")))
+                    reader = io.BufferedReader(_utf16_as_utf8(reader, encoding))
                 buffers: dict[str, list[bytes]] = {}
                 buffered = 0
                 for raw in reader:
@@ -432,7 +453,7 @@ def _split_by_rule(ctx: JobContext, location, adapter, info, params: dict) -> di
         os.close(staging_fd)
         staging_fd = -1
         folder_name = free_name(adapter, dest, split(normalize(params.get("name") or ""))[1]
-                                or f"{stem} (split)", True)
+                                or tm.fit_name(stem, " (split)"), True)
         made = adapter.adopt_staging(dest, staging, None, folder_name)
     except BaseException:
         if staging_fd >= 0:
@@ -448,6 +469,13 @@ def _split_by_rule(ctx: JobContext, location, adapter, info, params: dict) -> di
     return {"path": made.path, "files": len(counts), "names": [n for n, _ in biggest[:20]],
             "groups": [[n, c] for n, c in biggest[:20]], "lines": lines, "bytes": total, "encoding": encoding,
             "rule": params.get("rule")}
+
+
+def _utf16_as_utf8(reader, encoding: str) -> _Utf8:
+    """A UTF-16 file as the UTF-8 bytes of its text. What is not UTF-16 in it (half of a
+    pair, a byte too many at the end) becomes the replacement character, as when the file
+    is merged: such a file is split all the same."""
+    return _Utf8(io.TextIOWrapper(reader, encoding=encoding, errors="replace", newline=""))
 
 
 class _Utf8(io.RawIOBase):

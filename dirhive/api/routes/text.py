@@ -197,6 +197,15 @@ class StatsIn(Sources):
     save: str | None = Field(default=None, max_length=255)  # also write every value and its count
 
 
+def _new_name(name: str) -> str:
+    """The name of a file or folder a job is to make. One the job could only fail on (longer
+    than 255 bytes, which 86 Chinese characters are; with a NUL; one of the names of the
+    files DirHive is still writing) is refused now, as ``invalid_path``."""
+    name = _name(name)
+    normalize(name)
+    return name
+
+
 def _key_checked(spec: ColumnIn | None, required: bool = False) -> None:
     try:
         check_key(spec.model_dump() if spec else None, required=required)
@@ -228,20 +237,18 @@ def start_merge(location_id: int, body: MergeIn, request: Request,
     location, _ = load_location(s, p, location_id, "write")
     paths = _paths(body.paths)
     dest = normalize(body.dest) if body.dest is not None else split(paths[0])[0]
-    params = {"location_id": location.id, "paths": paths, "dest": dest, "name": _name(body.name),
+    # With each, every file gets a name of its own and this one is not used.
+    params = {"location_id": location.id, "paths": paths, "dest": dest,
+              "name": _name(body.name) if body.each else _new_name(body.name),
               **body.model_dump(exclude={"paths", "dest", "name"})}
     if body.length_rest is not None:
-        params["length_rest"] = _name(body.length_rest)
+        params["length_rest"] = _new_name(body.length_rest)
     move: dict[str, str] = {}
     if body.structure and body.structure.unmatched_folder is not None:
         move["unmatched_folder"] = normalize(_name(body.structure.unmatched_folder))
         if body.structure.unmatched_parent is not None:
             move["unmatched_parent"] = folder_of(adapter_for(location), body.structure.unmatched_parent)
         params["structure"].update(move)
-        # Reject invalid output names before a worker can move any files.
-        if not body.each:
-            normalize(params["name"])
-            normalize(params.get("length_rest"))
     try:
         check_steps(params)
     except ValueError as exc:
@@ -338,7 +345,7 @@ def start_split(location_id: int, body: SplitIn, request: Request,
         raise ApiError(400, "bad_split", "say which rule (and for a column its separator and number)")
     params = {"location_id": location.id, "path": path, "by": body.by, "count": body.count,
               "dest": normalize(body.dest) if body.dest is not None else split(path)[0],
-              "name": _name(body.name) if body.name else None}
+              "name": _new_name(body.name) if body.name else None}
     if body.by == "rule":
         params.update(rule=body.rule, separator=body.separator, field=body.field)
     return _start(request, s, p, location, TEXT_SPLIT, params, "file.text_split", path,
@@ -354,7 +361,7 @@ def start_compare(location_id: int, body: CompareIn, request: Request,
     a, b = _paths(body.a), _paths(body.b)
     first = b if body.mode == "only_b" else a
     dest = normalize(body.dest) if body.dest is not None else split(first[0])[0]
-    params = {"location_id": location.id, "a": a, "b": b, "dest": dest, "name": _name(body.name),
+    params = {"location_id": location.id, "a": a, "b": b, "dest": dest, "name": _new_name(body.name),
               **body.model_dump(exclude={"a", "b", "dest", "name"})}
     return _start(request, s, p, location, TEXT_COMPARE, params, "file.text_compare", dest,
                   {"a": len(a), "b": len(b), "mode": body.mode, "name": params["name"],
@@ -370,7 +377,7 @@ def start_join(location_id: int, body: JoinIn, request: Request,
     _key_checked(body.key_b)
     a, b = _paths(body.a), _paths(body.b)
     dest = normalize(body.dest) if body.dest is not None else split(a[0])[0]
-    params = {"location_id": location.id, "a": a, "b": b, "dest": dest, "name": _name(body.name),
+    params = {"location_id": location.id, "a": a, "b": b, "dest": dest, "name": _new_name(body.name),
               **body.model_dump(exclude={"a", "b", "dest", "name"})}
     return _start(request, s, p, location, TEXT_JOIN, params, "file.text_join", dest,
                   {"a": len(a), "b": len(b), "key": body.key.fields, "name": params["name"]})
@@ -402,7 +409,7 @@ def start_stats(location_id: int, body: StatsIn, request: Request,
         _key_checked(body.column, True)
     paths = _paths(body.paths)
     params = {"location_id": location.id, "paths": paths, **body.model_dump(exclude={"paths", "save"}),
-              "save": _name(body.save) if body.save else None}
+              "save": _new_name(body.save) if body.save else None}
     return _start(request, s, p, location, TEXT_STATS, params, "file.text_stats", paths[0],
                   {"count": len(paths)})
 
