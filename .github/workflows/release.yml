@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Publish a release when a tag like v0.1.0 is pushed, once the checks pass on every
-# supported Python version: Python package to PyPI (trusted publishing, set up once on
-# pypi.org for this repository and the "pypi" environment), image to the GitHub container
-# registry, and a GitHub release with the changelog entry.
+# supported Python version: image to the GitHub container registry, Python package to PyPI
+# (trusted publishing, set up once on pypi.org for this repository and the "pypi"
+# environment), and a GitHub release with the changelog entry. One after the other, and
+# PyPI after all that can fail on its own: a version uploaded there can never be uploaded
+# again, while a tag can be moved and an image pushed anew.
+#
+# "Run workflow" on the Actions page is a rehearsal, for any branch: the same checks, the
+# packages and the image for both platforms, with nothing published.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -38,28 +44,30 @@ jobs:
         run: |
           pip install build
           python -m build
-      - name: Check the version and that the web interface is inside
+      - name: Check the version, what is inside, and that the changelog has this version
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          # A rehearsal has no tag: it goes by the version the package says it is.
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(python -c 'import dirhive; print(dirhive.__version__)')"
+          fi
           ls dist/dirhive-"$version"-py3-none-any.whl dist/dirhive-"$version".tar.gz
           python -m zipfile -l dist/dirhive-"$version"-py3-none-any.whl | grep -q 'dirhive/web/index.html'
+          # The tests need files of the repository that the source package leaves out.
+          if tar -tzf dist/dirhive-"$version".tar.gz | grep '/tests/'; then exit 1; fi
+          # The notes of the GitHub release. Made here, so that a changelog without this
+          # version stops the release before anything is published, not after.
+          awk -v v="$version" '/^## \[/{p = index($0, "[" v "]") > 0; next} /^\[[^]]*\]: /{p = 0} p' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md
       - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
-
-  pypi:
-    needs: build
-    runs-on: ubuntu-24.04
-    environment: pypi
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/upload-artifact@v7
         with:
-          name: dist
-          path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+          name: notes
+          path: notes.md
 
   image:
     needs: build
@@ -88,14 +96,29 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
+          # A rehearsal builds both and pushes neither.
+          push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  pypi:
+    needs: image
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
   github-release:
-    needs: [pypi, image]
+    needs: pypi
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -105,13 +128,14 @@ jobs:
         with:
           name: dist
           path: dist/
+      - uses: actions/download-artifact@v8
+        with:
+          name: notes
       - name: Create the release with this version's changelog entry
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          awk -v v="$version" '/^## \[/{p = index($0, "[" v "]") > 0; next} /^\[[^]]*\]: /{p = 0} p' CHANGELOG.md > notes.md
-          test -s notes.md
           flags=""
           case "$version" in *-*) flags="--prerelease" ;; esac
           gh release create "$GITHUB_REF_NAME" dist/* --title "DirHive $version" --notes-file notes.md $flags

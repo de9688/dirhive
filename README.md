@@ -64,7 +64,7 @@ web interface and a REST API, for several users with access per folder.
   `address|account|password`, can be extracted or removed: the separator and columns are
   found from lines of the start, middle and end of the files (or chosen), shown with examples,
   and used once found. With several files, tick the columns to keep for each format.
-  By structure can [move unmatched text files](docs/api.md#moving-unmatched-files-before-tidying)
+  By structure can [move unmatched text files](https://github.com/de9688/dirhive/blob/main/docs/api.md#moving-unmatched-files-before-tidying)
   to a new folder in a directory you choose before tidying the rest. GB18030 and UTF-16 files are read correctly,
   also when only part of a file is in GB18030, and memory
   stays bounded for files of any size.

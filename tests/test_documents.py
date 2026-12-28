@@ -49,3 +49,23 @@ def test_the_documents_name_the_image_a_release_publishes():
     assert "images: ghcr.io/${{ github.repository }}" in release
     images = {image for d in DOCUMENTS for image in re.findall(r"ghcr\.io/[\w./-]*\w", d.read_text(encoding="utf-8"))}
     assert images == {f"ghcr.io/{repository}"}
+
+
+def test_the_links_of_the_readme_lead_somewhere_on_pypi_too():
+    """PyPI shows the README as the page of the package. A link to a file of the repository,
+    written as docs/api.md, leads nowhere from there."""
+    links = re.findall(r"\]\(([^)\s]+)", (ROOT / "README.md").read_text(encoding="utf-8"))
+    assert links and not [link for link in links if not link.startswith("https://")]
+
+
+def test_a_release_uploads_to_pypi_after_all_that_can_fail_on_its_own():
+    """A version on PyPI can never be uploaded again. The upload ran beside the build of the
+    image for two platforms: had that failed, the version was used up with no image and no
+    release to it. A changelog without the version stopped the release after the upload."""
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    parts = re.split(r"^  ([\w-]+):\n", release.split("\njobs:\n", 1)[1], flags=re.M)
+    jobs = dict(zip(parts[1::2], parts[2::2], strict=True))
+    needs = {name: re.findall(r"^    needs: (.+)$", body, re.M) for name, body in jobs.items()}
+    assert needs == {"checks": [], "build": ["checks"], "image": ["build"], "pypi": ["image"],
+                     "github-release": ["pypi"]}
+    assert "CHANGELOG.md > notes.md" in jobs["build"] and "CHANGELOG.md" not in jobs["github-release"]
