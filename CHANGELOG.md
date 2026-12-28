@@ -369,6 +369,37 @@ upgrades the database).
   each time, and with more than 50 such files, other files. They are listed in the order
   of the files, as without helpers.
 
+### Fixes: installing and running
+
+- Docker Compose with `DIRHIVE_UID` or `DIRHIVE_GID` set to anything but 1000, as the
+  installation page says to do for folders that belong to someone else, did not start:
+  the data volume belongs to uid 1000, and only that user can write there. A service that
+  runs first, `data-owner`, now gives the volume to the user the others run as. It ends
+  at once and is the only one that runs as root, with that volume and no network; a
+  volume that is that user's already is left as it is.
+- `docker build` stopped at its first step ("failed to parse platform") on a Docker
+  without the buildx plugin, which Ubuntu's `docker.io` package does not bring. The
+  Dockerfile builds there too now.
+- The installation page named the image `ghcr.io/dirhive/dirhive`, an account that is
+  not this project's: a release publishes `ghcr.io/de9688/dirhive`. The plugin guide said
+  `pip install dirhive-example`, a package that is not on PyPI: the example is installed
+  from a clone, `pip install ./examples/dirhive-example`. The installation page now also
+  says how to install DirHive itself from a clone, for a version that is not released.
+- Three pages named the setting for the largest upload `DIRHIVE_MAX_UPLOAD_BYTES`. It is
+  `DIRHIVE_MAX_UPLOAD_MB`; set as the pages had it, it did nothing.
+- `HEAD` for the pages (`/`, share links) and for `/api/health` was answered `405`, so
+  monitoring tools that ask with it took DirHive for down. It is answered like `GET`,
+  without the body.
+- Jobs and their events were kept for ever, and every scheduled index run is a job. New:
+  `DIRHIVE_JOB_DAYS` deletes jobs that ended more than that many days ago, with their
+  events and what they found (default `0`: keep them all, as before).
+- For those who run the tests: `DIRHIVE_…` variables of the machine reached them, and one
+  failed inside the Docker image, which sets `DIRHIVE_ALLOWED_ROOTS`; extraction with
+  several 7-Zips was tested only where 9 GiB of memory were free, and failed elsewhere; a
+  test of thumbnails and one of WebDAV locks failed now and then on a busy machine. CI now
+  also runs for every commit that reaches main, and starts the image with Compose as
+  another user.
+
 ### Locations
 
 - Administrators can browse the server's folders when adding a location

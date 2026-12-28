@@ -10,7 +10,9 @@ ARG PYTHON_IMAGE=python:3.12-slim
 ARG TOOLS="ffmpeg 7zip 7zip-rar"
 
 # The built pages are the same for every platform: build them natively, not under emulation.
-FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web
+# BuildKit sets BUILDPLATFORM. The builder of a Docker without the buildx plugin (Ubuntu's
+# docker.io package) does not, and stopped here; "linux" alone means this machine there.
+FROM --platform=${BUILDPLATFORM:-linux} ${NODE_IMAGE} AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund

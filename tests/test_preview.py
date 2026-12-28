@@ -202,8 +202,11 @@ def test_a_thumbnail_nobody_waits_for_any_longer_is_not_made(client, media, monk
         go.wait(20)
         raise preview.NoThumbnail
 
+    # Long enough for five requests to be waiting at once and a sixth to be answered while
+    # they still are, also on a machine that is busy with something else.
+    wait = 2.0
     monkeypatch.setattr(preview, "_make", slow)
-    monkeypatch.setattr(preview, "THUMB_WAIT", 0.3)
+    monkeypatch.setattr(preview, "THUMB_WAIT", wait)
     monkeypatch.setattr(preview, "THUMB_QUEUE", 5)
     answers: list[tuple[int, str]] = []
 
@@ -215,11 +218,13 @@ def test_a_thumbnail_nobody_waits_for_any_longer_is_not_made(client, media, monk
     try:
         for t in threads:
             t.start()
+        began = time.monotonic()
         while len(made) < 2 or preview._asked < 5:
+            assert time.monotonic() - began < wait, "the five were never waiting at once"
             time.sleep(0.01)
         began = time.monotonic()
         thumb(5)  # five are waiting: the sixth is told at once
-        assert answers == [(503, "busy")] and time.monotonic() - began < 0.25
+        assert answers == [(503, "busy")] and time.monotonic() - began < wait / 2
         for t in threads:
             t.join(timeout=10)
         assert answers == [(503, "busy")] * 6  # none waited longer than it was willing to

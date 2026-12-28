@@ -68,6 +68,12 @@ def hrefs(r):
     return re.findall(r"<D:href>([^<]*)</D:href>", r.text)
 
 
+def lock_seconds(r) -> int:
+    """How long a lock has left, by the answer: a little less than it was given when the
+    answer took a while, as on a busy machine, so a test cannot ask for the number itself."""
+    return int(re.search(r"<D:timeout>Second-(\d+)</D:timeout>", r.text).group(1))
+
+
 def propfind(c, path, depth="1", body=None):
     return c.request("PROPFIND", path, headers={"Depth": depth}, content=body)
 
@@ -488,7 +494,7 @@ def test_locks(db, env, tree):
 
     r = dav.request("LOCK", "/dav/media/top.txt", headers={"Timeout": "Second-99999"},
                     content=LOCKINFO.format(scope="exclusive"))
-    assert r.status_code == 200 and "<D:timeout>Second-3600</D:timeout>" in r.text
+    assert r.status_code == 200 and 3600 - 60 < lock_seconds(r) <= 3600  # not the 99999 asked for
     token = r.headers["Lock-Token"].strip("<>")
     assert token.startswith("opaquelocktoken:") and "<D:owner><ns0:href" in r.text
     assert token in propfind(dav, "/dav/media/top.txt", "0").text  # lockdiscovery
@@ -502,7 +508,7 @@ def test_locks(db, env, tree):
     assert bob.request("UNLOCK", "/dav/media/top.txt", headers={"Lock-Token": f"<{token}>"}).status_code == 403
     # Refresh, then unlock.
     r = dav.request("LOCK", "/dav/media/top.txt", headers={"If": f"(<{token}>)", "Timeout": "Second-120"})
-    assert r.status_code == 200 and "Second-120" in r.text and "Lock-Token" not in r.headers
+    assert r.status_code == 200 and 120 - 60 < lock_seconds(r) <= 120 and "Lock-Token" not in r.headers
     assert dav.request("LOCK", "/dav/media/top.txt", headers={"If": "(<opaquelocktoken:x>)"}).status_code == 412
     assert dav.request("UNLOCK", "/dav/media/a", headers={"Lock-Token": f"<{token}>"}).status_code == 409
     assert dav.request("UNLOCK", "/dav/media/top.txt", headers={"Lock-Token": f"<{token}>"}).status_code == 204

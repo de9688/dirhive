@@ -452,9 +452,12 @@ def test_extract_7z_blocks_with_several_processes(client, db, settings, box, tmp
     import dataclasses
     import random
 
-    from dirhive import archives
+    from dirhive import archives, textparallel
 
     monkeypatch.setattr(archives, "PARALLEL_BYTES", 0)
+    # As many 7-Zips as asked for, however much memory this machine has free: these archives
+    # are small. (What free memory does to the number is tested by itself, below.)
+    monkeypatch.setattr(textparallel, "_available_memory", lambda: None)
     runs = []
     real = archives.limits.stream
 
@@ -500,3 +503,24 @@ def test_extract_7z_blocks_with_several_processes(client, db, settings, box, tmp
         one.pop(name), many.pop(name)
     assert one == many
     assert runs1 == 1 and runs3 == (1 if solid in ("-ms=on", "rar -s") else 3)
+
+
+@pytest.mark.parametrize("free, count", [(None, 3), (64 << 30, 3), (9 << 30, 3), (9 * (1 << 30) - 1, 2),
+                                         (6 << 30, 2), (6 * (1 << 30) - 1, None), (0, None)])
+def test_no_more_7zips_at_once_than_the_free_memory_holds(monkeypatch, free, count):
+    """Each 7-Zip may take up to its limit, 3 GiB; where the free memory cannot be read,
+    as many as asked for."""
+    from types import SimpleNamespace
+
+    from dirhive import archives, textparallel
+
+    monkeypatch.setattr(archives, "PARALLEL_BYTES", 0)
+    monkeypatch.setattr(textparallel, "_available_memory", lambda: free)
+    files = [{"path": f"d/f{i}.txt", "size": 1000 + i} for i in range(8)]
+    listing = SimpleNamespace(format="7z", blocks={e["path"]: i for i, e in enumerate(files)})
+    ctx = SimpleNamespace(settings=SimpleNamespace(text_workers=3))
+    shares = archives._sevenzip_shares(ctx, listing, files, sum(e["size"] for e in files))
+    assert (shares and len(shares)) == count
+    if shares:  # every file once, and the biggest share first
+        assert sorted(p for paths, _ in shares for p in paths) == [e["path"] for e in files]
+        assert [size for _, size in shares] == sorted((size for _, size in shares), reverse=True)

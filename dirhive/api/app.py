@@ -11,6 +11,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .. import __version__, plugins
 from ..config import Settings
@@ -73,6 +74,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         app.include_router(module.router)
     app.include_router(text.presets_router)
 
+    # HEAD too, here and for the pages below: what many monitoring tools ask with.
+    @app.api_route("/api/health", methods=["HEAD"], include_in_schema=False)
     @app.get("/api/health", tags=["meta"])
     def health():
         return {"status": "ok", "version": __version__}
@@ -116,9 +119,11 @@ def _serve_web(app: FastAPI, web_dir: Path) -> None:
         app.mount("/assets", StaticFiles(directory=web_dir / "assets"), name="assets")
     root = web_dir.resolve()
 
-    @app.get("/{page:path}", include_in_schema=False)
-    def web_page(page: str):
+    @app.api_route("/{page:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    def web_page(page: str, request: Request):
         if page in ("api", "plugins", "dav") or page.startswith(("api/", "plugins/", "dav/")):
+            if request.method == "HEAD":  # the pages take HEAD; the API is answered as before
+                raise StarletteHTTPException(405, headers={"Allow": "GET"})
             raise errors.ApiError(404, "not_found", "no such API endpoint")
         if page and "/" not in page:
             try:

@@ -23,7 +23,9 @@ Edit `docker-compose.yml`:
    it to `""` to allow any folder of the container).
 2. The containers run as uid and gid 1000. If the folders belong to someone else, set
    `DIRHIVE_UID` and `DIRHIVE_GID` (in the environment or a `.env` file next to the compose
-   file) to their owner.
+   file) to their owner. DirHive's own data volume is given to that user each time the
+   containers start, by the `data-owner` service: it ends at once, and is the only one that
+   runs as root, with that volume and no network.
 3. Sign-in cookies are sent over HTTPS only. Browsers such as Chrome keep them on
    http://localhost and http://127.0.0.1 as well, so the steps below work on the server
    itself. To try DirHive from another machine over plain HTTP on a trusted network, start
@@ -47,10 +49,12 @@ The `api` container brings the database up to date each time it starts (turn tha
 **PostgreSQL**: set `POSTGRES_PASSWORD` (in `.env`), uncomment `DIRHIVE_DATABASE_URL` in
 the compose file and start with `docker compose --profile postgres up -d --build`.
 
-**Prebuilt image**: releases are published as `ghcr.io/dirhive/dirhive` (tags `latest`,
-`0.1`, `0.1.0`, …) for `linux/amd64` and `linux/arm64` (64-bit Raspberry Pi OS, ARM
-servers, Docker Desktop on Apple silicon); Docker picks the right one. To use it instead of building, replace `build: .` and `image:` in the
-compose file with `image: ghcr.io/dirhive/dirhive:0.1`.
+**Prebuilt image**: each [release](https://github.com/de9688/dirhive/releases) is published
+as `ghcr.io/de9688/dirhive` (tags `latest`, `0.1`, `0.1.0`, …) for `linux/amd64` and
+`linux/arm64` (64-bit Raspberry Pi OS, ARM servers, Docker Desktop on Apple silicon); Docker
+picks the right one. To use it instead of building, replace `build: .` and `image:` in the
+compose file with `image: ghcr.io/de9688/dirhive:0.1`. While the releases page is empty
+there is no image to pull: build it as above.
 
 The image includes ffmpeg (video thumbnails) and 7-Zip (7z, RAR and split archives), and
 is about 240 MB to download, 930 MB on disk; most of that is ffmpeg and the libraries it
@@ -68,6 +72,12 @@ tonistiigi/binfmt --install arm64`), then
 10–15 minutes, since the system packages and Python dependencies install under emulation.
 
 ## With pip
+
+The Python package comes with each [release](https://github.com/de9688/dirhive/releases),
+as `dirhive` on PyPI. While the releases page is empty, or to run the code as it is in the
+repository, install from a clone instead: build the web interface into the package first
+(`cd web && npm ci && npm run build`, with Node 22), then give `pip` the folder in place
+of the name (`/opt/dirhive/bin/pip install '.[postgres]'`).
 
 ```bash
 sudo useradd --system --home-dir /var/lib/dirhive --create-home dirhive
@@ -215,6 +225,11 @@ If a location is on a disk of its own and that disk is not mounted, an index run
 taking the empty folder for the location with everything deleted: mount the disk and index
 again. For a folder that really was replaced by a new, empty one, run
 `dirhive index <location> --accept-empty` once.
+
+## Monitoring
+
+`/api/health` answers `200` with the version to anyone, signed in or not: point an uptime
+check at it, or at `/`. `GET` and `HEAD` both work there.
 
 ## Backups
 

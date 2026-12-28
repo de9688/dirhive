@@ -13,7 +13,7 @@
   and what killed jobs left in the data folder's ``tmp`` folder a day ago or longer. (What
   they left inside a location is removed by its next full index run: see indexer.)
 - Audit events older than ``DIRHIVE_AUDIT_DAYS`` days are deleted (0, the default, keeps
-  them all).
+  them all), and jobs that ended more than ``DIRHIVE_JOB_DAYS`` days ago (the same).
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from . import audit
+from . import audit, jobs
 from .indexer import another_folder, leftovers_before
 from .models import Job, Location, TrashItem, UploadSession
 from .paths import PathError
@@ -53,6 +53,7 @@ def run(sessions: sessionmaker[Session], settings) -> dict:
         "secrets_removed": _sweep_secrets(sessions, settings),
         "temp_removed": _sweep_work_folder(sessions, settings),
         "audit_purged": audit.purge(sessions, settings.audit_days),
+        "jobs_purged": jobs.purge(sessions, settings.job_days),
     }
 
 
