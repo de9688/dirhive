@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Publish a release when a tag like v0.1.0 is pushed, once the checks pass on every
 # supported Python version: image to the GitHub container registry, Python package to PyPI
-# (trusted publishing, set up once on pypi.org for this repository and the "pypi"
-# environment), and a GitHub release with the changelog entry. One after the other, and
-# PyPI after all that can fail on its own: a version uploaded there can never be uploaded
-# again, while a tag can be moved and an image pushed anew.
+# (with the API token kept as the secret PYPI_API_TOKEN of the "pypi" environment), and a
+# GitHub release with the changelog entry. One after the other, and PyPI after all that can
+# fail on its own: a version uploaded there can never be uploaded again, while a tag can be
+# moved and an image pushed anew.
 #
 # "Run workflow" on the Actions page is a rehearsal, for any branch: the same checks, the
 # packages and the image for both platforms, with nothing published.
@@ -107,15 +107,21 @@ jobs:
     needs: image
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
+    # The token is a secret of this environment: no other job is handed it.
     environment: pypi
-    permissions:
-      id-token: write
+    # Nothing of the repository is needed to upload what the build job made.
+    permissions: {}
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          # Attestations come with trusted publishing only: left on, the action warns
+          # that it ignores them.
+          attestations: false
 
   github-release:
     needs: pypi
