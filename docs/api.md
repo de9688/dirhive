@@ -42,12 +42,13 @@ Answers are JSON. Errors have one shape, with a stable `code` to act on:
 ```
 
 `503` with code `busy` means the server is busy making thumbnails or reading archives: try
-again a little later. `429` (`too_many_attempts`) comes from sign-in after too many failed
-attempts, and from the requests that ask for the password again (a new password, two-step
-sign-in) after too many wrong passwords or codes. `422 invalid_request` is a request
-that does not have the shape it should, also an id too large to be one. A request body
-that is not an upload may be 16 MiB (`413 too_large`); uploads are streamed and have
-their own limit (`DIRHIVE_MAX_UPLOAD_MB`).
+again a little later (a thumbnail that takes more than 20 seconds to make is answered this
+way too, and is there for the request that asks again). `429` (`too_many_attempts`) comes
+from sign-in after too many failed attempts, and from the requests that ask for the
+password again (a new password, two-step sign-in) after too many wrong passwords or codes.
+`422 invalid_request` is a request that does not have the shape it should, also an id too
+large to be one. A request body that is not an upload may be 16 MiB (`413 too_large`);
+uploads are streamed and have their own limit (`DIRHIVE_MAX_UPLOAD_MB`).
 
 Paths are always relative to the location's top folder, with `/` between parts and no
 leading slash (`""` is the top folder itself).

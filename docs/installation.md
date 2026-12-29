@@ -53,8 +53,7 @@ the compose file and start with `docker compose --profile postgres up -d --build
 as `ghcr.io/de9688/dirhive` (tags `latest`, `0.1`, `0.1.0`, …) for `linux/amd64` and
 `linux/arm64` (64-bit Raspberry Pi OS, ARM servers, Docker Desktop on Apple silicon); Docker
 picks the right one. To use it instead of building, replace `build: .` and `image:` in the
-compose file with `image: ghcr.io/de9688/dirhive:0.1`. While the releases page is empty
-there is no image to pull: build it as above.
+compose file with `image: ghcr.io/de9688/dirhive:0.1`.
 
 The image includes ffmpeg (video thumbnails) and 7-Zip (7z, RAR and split archives), and
 is about 240 MB to download, 930 MB on disk; most of that is ffmpeg and the libraries it
@@ -74,8 +73,8 @@ tonistiigi/binfmt --install arm64`), then
 ## With pip
 
 The Python package comes with each [release](https://github.com/de9688/dirhive/releases),
-as `dirhive` on PyPI. While the releases page is empty, or to run the code as it is in the
-repository, install from a clone instead: build the web interface into the package first
+as `dirhive` on PyPI. To run the code as it is in the repository, install from a clone
+instead: build the web interface into the package first
 (`cd web && npm ci && npm run build`, with Node 22), then give `pip` the folder in place
 of the name (`/opt/dirhive/bin/pip install '.[postgres]'`).
 
@@ -229,7 +228,8 @@ again. For a folder that really was replaced by a new, empty one, run
 ## Monitoring
 
 `/api/health` answers `200` with the version to anyone, signed in or not: point an uptime
-check at it, or at `/`. `GET` and `HEAD` both work there.
+check at it, or at `/`. `GET` and `HEAD` both work there. `dirhive --version` prints the
+version that is installed, without starting anything.
 
 ## Backups
 

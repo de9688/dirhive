@@ -6,6 +6,30 @@ upgrades the database).
 
 ## [Unreleased]
 
+### Added
+
+- `dirhive --version` prints the version that is installed. It starts nothing: no data
+  folder is made and no database is opened.
+
+### Fixed
+
+- Docker: on a slow machine the health check of the image took longer than the 10 seconds
+  Docker gives it (20 seconds on the ARM image under emulation, where the server itself
+  answered in a tenth of a second). The container was marked unhealthy and, with Compose,
+  the worker never started. The check now costs about as much as starting Python: it
+  loads one module more.
+- A thumbnail that took more than 20 seconds to make was answered `503 busy` with "too
+  many thumbnails are being made", also when it was the only one. The message now says
+  that it is still being made. Asking again, as the answer says to, had the same thumbnail
+  made a second time next to the first; the second request now waits for the one being
+  made.
+- The web interface showed the plain icon for such a thumbnail until the folder was opened
+  again. It now asks again by itself, a few times, and shows the picture once it is there.
+- The installation page still said that there is no image to pull and no package on PyPI
+  "while the releases page is empty".
+- The Chinese summary in the README said that encrypted archives are only reported, not
+  opened. They open with their password, as the English text says.
+
 ## [0.1.0] - 2026-12-29
 
 The first release. The sections up to "Server" say what DirHive does. Those after it list

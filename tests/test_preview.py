@@ -236,6 +236,52 @@ def test_a_thumbnail_nobody_waits_for_any_longer_is_not_made(client, media, monk
     assert preview._asked == 0 and len(made) == 2  # the three that only waited were dropped
 
 
+def test_a_thumbnail_that_takes_long_is_made_once_and_is_there_for_who_asks_again(client, media, monkeypatch):
+    """On a slow machine (the ARM image under emulation) the first picture took longer than a
+    request waits for it. The answer was "too many thumbnails are being made", with one, and
+    asking again, as it says, had the same picture made a second time next to the first."""
+    c, loc = client
+    go, started, made = threading.Event(), threading.Semaphore(0), []
+    real = preview._make
+
+    def slow(settings, source, fd):
+        made.append(fd)
+        started.release()
+        go.wait(30)
+        return real(settings, source, fd)
+
+    monkeypatch.setattr(preview, "_make", slow)
+    monkeypatch.setattr(preview, "THUMB_WAIT", 1.0)
+    answers: list = []
+
+    def thumb() -> None:
+        answers.append(c.get(f"/api/locations/{loc}/thumb", params={"path": "pics/red.png"}))
+
+    try:
+        thumb()
+        error = answers.pop().json()["error"]
+        assert error["code"] == "busy" and "still being made" in error["message"]
+        assert started.acquire(timeout=10)
+
+        monkeypatch.setattr(preview, "THUMB_WAIT", 30)
+        again = threading.Thread(target=thumb)
+        again.start()
+        began = time.monotonic()
+        while preview._asked < 2:
+            assert time.monotonic() - began < 10, "the second request never asked"
+            time.sleep(0.01)
+        assert not started.acquire(timeout=1.5)  # it waits for the one being made
+    finally:
+        go.set()
+    again.join(timeout=30)
+    assert [r.status_code for r in answers] == [200] and len(made) == 1
+    assert Image.open(io.BytesIO(answers[0].content)).size == (320, 240)
+    deadline = time.monotonic() + 10
+    while preview._asked and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert preview._asked == 0 and not preview._in_hand
+
+
 def test_a_changed_file_gets_a_new_thumbnail(client, media):
     c, loc = client
     first = c.get(f"/api/locations/{loc}/thumb", params={"path": "pics/red.png"}).content
