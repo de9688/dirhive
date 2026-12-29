@@ -89,6 +89,12 @@ When a later job fails (PyPI, the GitHub release), put the cause right and run t
 jobs again from the page of the run: a version that is on PyPI cannot be uploaded a second
 time.
 
+The upload to PyPI is made with an API token, kept as the secret `PYPI_API_TOKEN` of the
+`pypi` environment (**Settings → Environments**), which only the job that uploads is
+handed. A token for the project `dirhive` alone is enough once the first version is on
+PyPI: before that the project does not exist there, and only a token for the whole account
+can create it.
+
 ## Licence of contributions
 
 DirHive is licensed under the GNU AGPL v3.0 only. By sending a contribution you agree

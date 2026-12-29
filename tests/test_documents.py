@@ -62,10 +62,24 @@ def test_a_release_uploads_to_pypi_after_all_that_can_fail_on_its_own():
     """A version on PyPI can never be uploaded again. The upload ran beside the build of the
     image for two platforms: had that failed, the version was used up with no image and no
     release to it. A changelog without the version stopped the release after the upload."""
-    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-    parts = re.split(r"^  ([\w-]+):\n", release.split("\njobs:\n", 1)[1], flags=re.M)
-    jobs = dict(zip(parts[1::2], parts[2::2], strict=True))
+    jobs = _release_jobs()
     needs = {name: re.findall(r"^    needs: (.+)$", body, re.M) for name, body in jobs.items()}
     assert needs == {"checks": [], "build": ["checks"], "image": ["build"], "pypi": ["image"],
                      "github-release": ["pypi"]}
     assert "CHANGELOG.md > notes.md" in jobs["build"] and "CHANGELOG.md" not in jobs["github-release"]
+
+
+def test_the_upload_to_pypi_is_handed_the_token_and_no_other_job_is():
+    """Without a password the upload turns to trusted publishing, which nobody has set up on
+    PyPI for this repository: the release would stop there, with the image already out."""
+    jobs = _release_jobs()
+    assert "    environment: pypi\n" in jobs["pypi"]
+    assert "password: ${{ secrets.PYPI_API_TOKEN }}\n" in jobs["pypi"]
+    assert not [name for name, body in jobs.items() if name != "pypi" and "PYPI_API_TOKEN" in body]
+
+
+def _release_jobs() -> dict[str, str]:
+    """The jobs of the release workflow, each with the text under its name."""
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    parts = re.split(r"^  ([\w-]+):\n", release.split("\njobs:\n", 1)[1], flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
