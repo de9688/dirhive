@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ... import preview
 from ...paths import normalize
-from ...preview import TEXT_DEFAULT, TEXT_MAX, Busy, NoThumbnail, read_text
+from ...preview import TEXT_DEFAULT, TEXT_MAX, Busy, NoThumbnail, StillMaking, read_text
 from ...storage import adapter_for
 from ..deps import Principal, db_session, load_location, principal
 from ..errors import ApiError
@@ -53,7 +53,8 @@ async def thumb(location_id: int, path: str, request: Request,
     """A thumbnail of an image or video, at most 320 pixels on its longer side.
 
     404 no_thumbnail when there is none (an unknown or broken file); 503 busy when too many
-    are being made. Add the file's modification time to the URL: the answer is cached.
+    are being made, or when this one takes more than 20 seconds (it is made all the same:
+    ask again). Add the file's modification time to the URL: the answer is cached.
     """
     def found():
         location, rel = _file(s, p, location_id, path)
@@ -74,10 +75,14 @@ async def thumb_response(request: Request, location_id: int, adapter, rel: str) 
             asked = preview.ask_thumbnail(settings, location_id, adapter, rel)
             try:
                 made = await asyncio.wait_for(asyncio.wrap_future(asked), preview.THUMB_WAIT)
-            except TimeoutError:  # asked is cancelled with it, unless it is being made by now
-                raise Busy() from None
+            except TimeoutError:
+                # Its turn had not come: it is dropped, there are too many before it. Being
+                # made by now: it goes on, and is there for the request that asks again.
+                raise (Busy() if asked.cancel() else StillMaking()) from None
     except NoThumbnail:
         raise ApiError(404, "no_thumbnail", "there is no thumbnail for this file") from None
+    except StillMaking:
+        raise ApiError(503, "busy", "the thumbnail is still being made; try again") from None
     except Busy:
         raise ApiError(503, "busy", "too many thumbnails are being made; try again") from None
     file, media_type = made

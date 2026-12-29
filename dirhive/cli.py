@@ -14,6 +14,7 @@ import sys
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import select
 
+from . import __version__
 from .config import Settings
 from .db import Database
 from .security import MIN_PASSWORD_LENGTH, hash_password
@@ -50,7 +51,7 @@ def cmd_migrate(db: Database, settings: Settings, args) -> int:
 
 
 def cmd_plugins(db: Database, settings: Settings, args) -> int:
-    from . import __version__, plugins
+    from . import plugins
 
     installed = plugins.discover()
     if not installed:
@@ -185,6 +186,8 @@ def cmd_worker(db: Database, settings: Settings, args) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="dirhive", description="DirHive file manager")
+    # Answered while the arguments are read: no settings, data folder or database yet.
+    parser.add_argument("--version", action="version", version=f"dirhive {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("migrate", help="create or upgrade the database")
     p = sub.add_parser("create-admin",

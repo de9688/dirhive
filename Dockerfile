@@ -48,12 +48,14 @@ COPY dirhive/ dirhive/
 COPY --from=web /src/dirhive/web/ dirhive/web/
 RUN pip install ".[postgres]" && cd / && rm -rf /src
 COPY docker/entrypoint.sh /usr/local/bin/dirhive-entrypoint
+COPY docker/healthcheck.py /usr/local/share/dirhive/healthcheck.py
 WORKDIR /data
 USER dirhive
 VOLUME /data
 EXPOSE 8000
-# Generous limits so small ARM boards are not marked unhealthy (the Compose worker waits for this).
+# Generous limits so small ARM boards are not marked unhealthy (the Compose worker waits for
+# this), and a check that costs little more than starting Python: see docker/healthcheck.py.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4)"
+  CMD ["python", "-I", "-S", "/usr/local/share/dirhive/healthcheck.py"]
 ENTRYPOINT ["dirhive-entrypoint"]
 CMD ["serve", "--host", "0.0.0.0", "--port", "8000"]

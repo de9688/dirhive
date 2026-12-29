@@ -67,6 +67,20 @@ def test_health_headers_and_request_id(client_for):
     assert missing.status_code == 404 and missing.json()["error"]["code"] == "not_found"
 
 
+def test_the_command_says_which_version_it_is_and_starts_nothing(client_for, tmp_path, monkeypatch, capsys):
+    """There was no way to ask the installed program for its version: `dirhive --version`
+    was answered "the following arguments are required: command"."""
+    from dirhive.cli import main
+
+    monkeypatch.setenv("DIRHIVE_DATA_DIR", str(tmp_path / "not-set-up"))
+    with pytest.raises(SystemExit) as stopped:
+        main(["--version"])
+    assert stopped.value.code == 0
+    said = capsys.readouterr().out
+    assert said == f"dirhive {client_for().get('/api/health').json()['version']}\n"  # the same as the server's
+    assert not (tmp_path / "not-set-up").exists()
+
+
 def test_login_me_logout(db, client_for):
     add_user(db, "alice")
     c = client_for()

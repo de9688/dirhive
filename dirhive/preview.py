@@ -143,6 +143,10 @@ class Busy(Exception):
     pass
 
 
+class StillMaking(Busy):
+    """The thumbnail is being made and takes longer than a request waits for it."""
+
+
 # Thumbnails are made by a few threads of their own (``thumbnail_workers``), one at a time
 # each. A request for one that is not made yet asks them for it and waits for the answer,
 # which takes none of the threads that answer requests: with a folder of pictures open, those
@@ -151,6 +155,7 @@ THUMB_WAIT = 20  # seconds a request waits for its thumbnail before it is told t
 THUMB_QUEUE = 200  # thumbnails asked for and not made yet: the next request is told at once
 _makers: ThreadPoolExecutor | None = None
 _asked = 0
+_in_hand: dict[tuple[int, str], list] = {}  # being made: a lock, and how many hold or wait for it
 _makers_lock = threading.Lock()
 
 
@@ -164,9 +169,28 @@ def ask_thumbnail(settings, location_id: int, adapter, rel: str) -> Future:
         if _asked >= THUMB_QUEUE:
             raise Busy()
         _asked += 1
-        future = _makers.submit(_thumbnail, settings, location_id, adapter, rel, True)
+        future = _makers.submit(_make_once, settings, location_id, adapter, rel)
     future.add_done_callback(_answered)
     return future
+
+
+def _make_once(settings, location_id: int, adapter, rel: str) -> tuple[Path, str]:
+    """What a maker thread does. A thumbnail asked for again while it is being made waits
+    for that one and finds it made. A request that waited THUMB_WAIT is told to come back,
+    and one that did had it made a second time next to the first, on a machine that was
+    slow with one."""
+    key = (location_id, rel)
+    with _makers_lock:
+        hand = _in_hand.setdefault(key, [threading.Lock(), 0])
+        hand[1] += 1
+    try:
+        with hand[0]:
+            return _thumbnail(settings, location_id, adapter, rel, True)
+    finally:
+        with _makers_lock:
+            hand[1] -= 1
+            if not hand[1]:
+                del _in_hand[key]
 
 
 def _answered(_future: Future) -> None:
@@ -220,8 +244,7 @@ def thumbnail(settings, location_id: int, adapter, rel: str) -> tuple[Path, str]
     try:
         return future.result(timeout=THUMB_WAIT)
     except FutureTimeout:
-        future.cancel()
-        raise Busy() from None
+        raise (Busy() if future.cancel() else StillMaking()) from None
 
 
 def cached_thumbnail(settings, location_id: int, adapter, rel: str) -> tuple[Path, str] | None:
