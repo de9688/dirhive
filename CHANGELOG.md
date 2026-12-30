@@ -6,6 +6,8 @@ upgrades the database).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-30
+
 ### Added
 
 - `dirhive --version` prints the version that is installed. It starts nothing: no data
@@ -776,5 +778,6 @@ between.
   also runs for every commit that reaches main, and starts the image with Compose as
   another user.
 
-[Unreleased]: https://github.com/de9688/dirhive/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/de9688/dirhive/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/de9688/dirhive/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/de9688/dirhive/releases/tag/v0.1.0
