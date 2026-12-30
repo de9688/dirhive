@@ -6,6 +6,11 @@ Thumbnails are made in limited child processes (see limits.py) from a file the p
 opened, and kept in ``<data dir>/thumbs/<location id>/``, named after the file's path,
 inode, size and modification time, so a changed file gets a new one. The worker deletes
 thumbnails nobody asked for in ``thumbnail_days``.
+
+A thumbnail that could not be made leaves a mark next to where it would be (``.fail``), and
+is not tried again while the mark is fresh. An empty mark is for a file that has none: it
+is broken, or too large. A mark that holds a number is for one the machine could not make
+just then, that many times in a row: see _retry_seconds.
 """
 
 from __future__ import annotations
@@ -31,7 +36,8 @@ log = logging.getLogger("dirhive.preview")
 
 THUMB_SIZE = 320
 THUMB_VERSION = "1"  # change to make every thumbnail again
-_FAIL_RETRY_SECONDS = 24 * 3600
+_FAIL_RETRY_SECONDS = 24 * 3600  # a file that has no thumbnail is asked about again after a day
+_SLOW_RETRY_SECONDS = 600  # one the machine was too slow for: sooner, see _retry_seconds
 
 IMAGE = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "jfif": "image/jpeg", "png": "image/png",
          "gif": "image/gif", "webp": "image/webp", "avif": "image/avif", "bmp": "image/bmp",
@@ -273,25 +279,59 @@ def _thumbnail(settings, location_id: int, adapter, rel: str, make: bool) -> tup
                 _touch(cached)
                 return cached, media_type
         failed = folder / (key + ".fail")
-        if failed.is_file() and time.time() - failed.stat().st_mtime < _FAIL_RETRY_SECONDS:
+        try:
+            marked = failed.stat().st_mtime
+        except FileNotFoundError:
+            marked = None
+        if marked is not None and time.time() - marked < _retry_seconds(_slow_tries(failed)):
             raise NoThumbnail()
         if not make:
             return None
         try:
             data, suffix, media_type = _make(settings, source, handle.fileno())
         except (NoThumbnail, limits.LimitExceeded, OSError) as exc:
-            log.info("no thumbnail for %s:%s (%s)", location_id, rel, exc)
+            # Out of time, or the helper could not be started: that says the machine was
+            # slow or busy just then, not that the file is broken. Marked like a broken file
+            # it had no thumbnail for a day, on a server that was busy for a minute.
+            slow = isinstance(exc, OSError) or (isinstance(exc, limits.LimitExceeded) and exc.what == "time")
+            tries = _slow_tries(failed) + 1 if slow else 0
+            if slow:
+                log.warning("no thumbnail for %s:%s for now (%s): it is tried again after %d minutes",
+                            location_id, rel, exc, _retry_seconds(tries) // 60)
+            else:
+                log.info("no thumbnail for %s:%s (%s)", location_id, rel, exc)
             folder.mkdir(parents=True, exist_ok=True)
-            failed.touch()
+            failed.write_bytes(str(tries).encode() if slow else b"")
             raise NoThumbnail() from exc
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / (key + suffix)
         temp = folder / new_temp_name()
         temp.write_bytes(data)
         os.replace(temp, target)
+        if marked is not None:
+            failed.unlink(missing_ok=True)
         return target, media_type
     finally:
         handle.close()
+
+
+def _slow_tries(mark: Path) -> int:
+    """How many times in a row the machine could not make this thumbnail in time: what its
+    mark holds. 0 when the mark is that of a file that has none, and when there is no mark."""
+    try:
+        return max(0, int(mark.read_bytes()[:8] or b"0"))
+    except (OSError, ValueError):
+        return 0
+
+
+def _retry_seconds(slow_tries: int) -> int:
+    """How long a thumbnail that could not be made is left alone. A file that has none: a
+    day. One the machine was too slow for: ten minutes, then twice as long each time it
+    happens again, up to a day. A server that was busy for a while has its thumbnails soon
+    after; one that is always too slow for a file does not keep trying it."""
+    if not slow_tries:
+        return _FAIL_RETRY_SECONDS
+    return min(_FAIL_RETRY_SECONDS, _SLOW_RETRY_SECONDS * 2 ** min(slow_tries - 1, 16))
 
 
 def _touch(path: Path) -> None:
