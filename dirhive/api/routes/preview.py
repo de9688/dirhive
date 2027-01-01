@@ -52,9 +52,11 @@ async def thumb(location_id: int, path: str, request: Request,
                 p: Principal = Depends(principal), s: Session = Depends(db_session)):
     """A thumbnail of an image or video, at most 320 pixels on its longer side.
 
-    404 no_thumbnail when there is none (an unknown or broken file); 503 busy when too many
-    are being made, or when this one takes more than 20 seconds (it is made all the same:
-    ask again). Add the file's modification time to the URL: the answer is cached.
+    404 no_thumbnail when there is none: an unknown or broken file, or one the server could
+    not make in time (30 seconds for a picture, 45 for a video), which is tried again when
+    asked for ten minutes later. 503 busy when too many are being made, or when this one
+    takes more than 20 seconds (it is made all the same: ask again). Add the file's
+    modification time to the URL: the answer is cached.
     """
     def found():
         location, rel = _file(s, p, location_id, path)

@@ -101,6 +101,12 @@ downloaded from, but uploads and other changes fail.
 | `DIRHIVE_THUMBNAIL_DAYS` | `60` | Thumbnails not shown for this long are deleted |
 | `DIRHIVE_FFMPEG` | `ffmpeg` | The ffmpeg program for video thumbnails; `off` for none |
 
+A picture gets 30 seconds to become a thumbnail and a video 45. One that is not made in
+time, on a machine that is slow or busy just then, shows its icon and is tried again when
+asked for ten minutes later, then after twice as long each time it happens again, up to a
+day; the log has a warning for each. A file that cannot have one (broken, larger than
+`DIRHIVE_THUMBNAIL_MAX_MEGAPIXELS`) is asked about again after a day.
+
 ## Archives
 
 | Variable | Default | Meaning |

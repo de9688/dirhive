@@ -299,6 +299,79 @@ def test_files_without_a_thumbnail(client, settings):
     assert c.get(f"/api/locations/{loc}/thumb", params={"path": "nope.png"}).status_code == 404
 
 
+def _aged(mark, seconds):
+    """The mark of a thumbnail that could not be made, as if it were left that long ago."""
+    then = time.time() - seconds
+    os.utime(mark, (then, then))
+
+
+def _asking(c, loc, monkeypatch, make):
+    """ask() asks for the thumbnail of pics/red.png, which is made by ``make``, and says what
+    was answered and how many times making it was tried so far."""
+    tries = []
+
+    def counted(*args):
+        tries.append(1)
+        return make(*args)
+
+    monkeypatch.setattr(preview, "_make", counted)
+    return lambda: (c.get(f"/api/locations/{loc}/thumb", params={"path": "pics/red.png"}).status_code, len(tries))
+
+
+@pytest.mark.parametrize("failure", [limits.LimitExceeded("time"), OSError(12, "Cannot allocate memory")],
+                         ids=["out of time", "the helper could not be started"])
+def test_a_thumbnail_the_machine_was_too_slow_for_is_tried_again_soon(client, settings, monkeypatch, failure):
+    """It was marked like a broken file: no thumbnail for a day. On the ARM image under
+    emulation, on a busy host, a picture took 40 seconds where 30 are given."""
+    c, loc = client
+    real = preview._make
+
+    def too_slow(*args):
+        raise failure
+
+    ask = _asking(c, loc, monkeypatch, too_slow)
+    assert ask() == (404, 1)
+    (mark,) = (settings.data_dir / "thumbs" / str(loc)).rglob("*.fail")
+    assert ask() == (404, 1)  # not at once: every look at the folder asks for it
+    _aged(mark, 9 * 60)
+    assert ask() == (404, 1)
+    _aged(mark, 11 * 60)
+    assert ask() == (404, 2)  # ten minutes later it is tried
+    _aged(mark, 11 * 60)
+    assert ask() == (404, 2)  # too slow again: left alone twice as long
+    _aged(mark, 21 * 60)
+    assert ask() == (404, 3)
+    mark.write_bytes(b"40")  # a machine that is always too slow for it: once a day at most
+    _aged(mark, 23 * 3600)
+    assert ask() == (404, 3)
+    _aged(mark, 25 * 3600)
+    assert ask() == (404, 4)
+
+    ask = _asking(c, loc, monkeypatch, real)  # the machine has time again
+    _aged(mark, 25 * 3600)
+    assert ask() == (200, 1) and not mark.exists()
+
+
+@pytest.mark.parametrize("failure", [preview.NoThumbnail("cannot identify image file"),
+                                     limits.LimitExceeded("cpu"), limits.LimitExceeded("output")],
+                         ids=["broken", "out of processor time", "too much output"])
+def test_a_file_that_has_no_thumbnail_is_asked_about_again_after_a_day(client, settings, monkeypatch, failure):
+    c, loc = client
+    kinds = [limits.LimitExceeded("time"), failure, failure]
+
+    def fails(*args):
+        raise kinds.pop(0)
+
+    ask = _asking(c, loc, monkeypatch, fails)
+    assert ask() == (404, 1)  # out of time once, before
+    (mark,) = (settings.data_dir / "thumbs" / str(loc)).rglob("*.fail")
+    _aged(mark, 11 * 60)
+    assert ask() == (404, 2)
+    for hours, tried in ((1, 2), (23, 2), (25, 3)):
+        _aged(mark, hours * 3600)
+        assert ask() == (404, tried), hours
+
+
 def test_thumbnails_can_be_turned_off(db, settings, media):
     off = dataclasses.replace(settings, thumbnails=False)
     app = create_app(off, db)

@@ -6,6 +6,16 @@ upgrades the database).
 
 ## [Unreleased]
 
+### Fixed
+
+- A thumbnail that was not made in time (a picture gets 30 seconds, a video 45), or whose
+  helper program could not be started, was treated like a broken file: no thumbnail for a
+  day. That is the machine being slow or busy just then, not the file: on the ARM image
+  under emulation, on a busy host, one picture took 40 seconds. It is now tried again when
+  asked for ten minutes later, then after twice as long each time it happens again, up to
+  a day, and the log says so with a warning. A file that has no thumbnail (broken, too
+  large) is asked about again after a day, as before.
+
 ## [0.1.1] - 2026-12-30
 
 ### Added
