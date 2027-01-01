@@ -11,12 +11,12 @@
   },
   "dependencies": {
     "vue": "^3.5.48",
-    "vue-router": "^5.7.1"
+    "vue-router": "^5.7.7"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^6.1.2",
-    "typescript": "~5.9.3",
-    "vite": "^8.4.4",
-    "vue-tsc": "^3.4.3"
+    "typescript": "~7.1.2",
+    "vite": "^8.4.6",
+    "vue-tsc": "^3.4.5"
   }
 }
