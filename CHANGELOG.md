@@ -6,6 +6,8 @@ upgrades the database).
 
 ## [Unreleased]
 
+## [0.1.2] - 2027-01-02
+
 ### Fixed
 
 - A thumbnail that was not made in time (a picture gets 30 seconds, a video 45), or whose
@@ -788,6 +790,7 @@ between.
   also runs for every commit that reaches main, and starts the image with Compose as
   another user.
 
-[Unreleased]: https://github.com/de9688/dirhive/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/de9688/dirhive/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/de9688/dirhive/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/de9688/dirhive/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/de9688/dirhive/releases/tag/v0.1.0
